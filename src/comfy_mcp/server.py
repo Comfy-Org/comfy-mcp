@@ -3515,7 +3515,12 @@ def _freshness_report() -> Any:
 
     EVERY OTHER failure keeps the raw ``{"error": "<reason>"}`` passthrough — for
     a network failure, a timeout, or a decode error the underlying reason IS the
-    diagnostic, so relaying it is the useful thing to do. ``OSError`` is caught
+    diagnostic, so relaying it is the useful thing to do. A TIMEOUT additionally
+    carries ``"timed_out": True`` alongside that raw message: it is the only
+    failure here that is not comfy-cli misbehaving but this server killing the
+    child at its own deadline, and leaving it unmarked meant a client could tell
+    it from a real comfy-cli failure only by matching the message text — the
+    thing ``unsupported`` above exists to avoid. ``OSError`` is caught
     because a spawn failure on this second subprocess (the env probe already
     succeeded) is still just the freshness probe failing, never grounds to fail
     ``server_info``. ``UnicodeDecodeError`` is caught too: ``_run_comfy_raw``
@@ -3549,6 +3554,19 @@ def _freshness_report() -> Any:
                 ),
                 "unsupported": True,
             }
+        # A TIMEOUT keeps the raw message AND gets its own machine-readable
+        # marker, for the same reason `unsupported` has one: a client should not
+        # have to string-match to tell the two benign cases apart. It is the one
+        # failure here that is not comfy-cli misbehaving but us killing the
+        # child at our own deadline (`ComfyCliError.timed_out`, errors.py), and
+        # the server already knows that at the raise site -- `str(exc)` was
+        # throwing the flag away. An agent told to stop on anything unexpected
+        # reads an unmarked timeout as a fault; `comfy-mcp#336` is that report,
+        # from an install where a cold `comfy outdated` exceeds this 15s budget
+        # on every call. The marker says nothing about WHY it was slow and does
+        # not excuse the slowness -- it only lets the client branch.
+        if isinstance(exc, ComfyCliError) and exc.timed_out:
+            return {"error": str(exc), "timed_out": True}
         return {"error": str(exc)}
 
 
@@ -3581,7 +3599,9 @@ def server_info() -> dict[str, Any]:
           (``comfy update comfy`` for core, ``comfy node update <pack>`` for a
           pack) before concluding the catalog lacks something.
           ``{"unsupported": true}`` means this comfy-cli cannot answer —
-          nothing is broken.
+          nothing is broken. ``{"timed_out": true}`` means the probe was killed
+          at this server's own deadline — also not a broken install, so skip
+          staleness advice rather than reporting a fault.
         - ``comfy_target`` (host/port), only when a remote ComfyUI is
           configured (``COMFYUI_URL``/``COMFYUI_HOST``) — the submit/poll
           tools follow it; this call never probes it.

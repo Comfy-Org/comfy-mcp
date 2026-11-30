@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 from conftest import _FakeRunProc, _raises_at_spawn
 
-from comfy_mcp import server, target
+from comfy_mcp import errors, server, target
 
 # --- envelope-version assertion (_unwrap_envelope) --------------------------
 
@@ -1132,3 +1132,51 @@ def test_the_degrade_messages_name_the_release_that_carries_their_verb():
         # `ast.walk` yields the joined string AND the leading fragment it was
         # concatenated from, so take the longest — the fully assembled message.
         assert expected in max(matches, key=len)
+
+
+# --- the freshness TIMEOUT degrade (`timed_out` marker) ---------------------
+
+
+def test_freshness_timeout_is_marked_machine_readably(monkeypatch):
+    """A probe killed at our own deadline carries ``timed_out``, not just prose.
+
+    The timeout is the one failure in this degrade that is not comfy-cli
+    misbehaving — we killed the child. `ComfyCliError` already knows that at the
+    raise site, and `str(exc)` was the only thing reaching the client, so a
+    client could tell "we ran out of time" from "comfy-cli failed" only by
+    matching the message text. The raw reason stays: for a timeout the reason IS
+    the diagnostic, so the marker is additive.
+    """
+
+    def _timed_out(*args, **kwargs):
+        raise errors.ComfyCliError(
+            "comfy outdated timed out after 15.0s", timed_out=True
+        )
+
+    monkeypatch.setattr(server, "_run_comfy", _timed_out)
+
+    result = server._freshness_report()
+
+    assert result["timed_out"] is True
+    assert "timed out" in result["error"]
+    # NOT the capability gap: the verb exists and ran, it was just too slow.
+    assert "unsupported" not in result
+
+
+def test_freshness_non_timeout_failure_is_not_marked(monkeypatch):
+    """A comfy-cli failure that is not a timeout must NOT carry the marker.
+
+    `timed_out` asserts whose fault the failure is. Attaching it to an error
+    envelope would tell a client to skip staleness advice on a genuinely broken
+    install, which is the same masking the `unsupported` guard above refuses.
+    """
+
+    def _failed(*args, **kwargs):
+        raise errors.ComfyCliError("pack_probe_failed: git exited 128")
+
+    monkeypatch.setattr(server, "_run_comfy", _failed)
+
+    result = server._freshness_report()
+
+    assert "timed_out" not in result
+    assert "pack_probe_failed" in result["error"]
