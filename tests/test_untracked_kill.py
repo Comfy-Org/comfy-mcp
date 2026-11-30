@@ -34,6 +34,7 @@ import asyncio
 
 import pytest
 from conftest import envelope
+from mcp import types
 from mcp.server.elicitation import (
     AcceptedElicitation,
     CancelledElicitation,
@@ -66,11 +67,24 @@ class _FakeCtx:
     so a change to the spend or version prompt cannot silently retune these.
     """
 
-    def __init__(self, action="accept", approve=True, supports_elicitation=True):
+    def __init__(
+        self,
+        action="accept",
+        approve=True,
+        supports_elicitation=True,
+        protocol_version=None,
+    ):
         self.session = _FakeSession(supports_elicitation)
         self._action = action
         self._approve = approve
         self.elicitations: list[str] = []
+        # This gate fires MID-SEQUENCE, after the stop half has run, so it is the
+        # one gate that cannot round-trip an `InputRequiredResult` (a retry would
+        # re-run the stop). On 2026-07-28 it therefore fails closed rather than
+        # asking; these doubles carry the version so that path can be exercised.
+        self.protocol_version = protocol_version
+        self.input_responses = None
+        self.request_state = None
 
     async def elicit(self, message, schema):
         self.elicitations.append(message)
@@ -244,6 +258,46 @@ def test_a_foreign_command_line_cannot_redress_the_prompt(clash):
 # --- refusals: nothing is killed, and the error says what is on the port -----
 
 
+@pytest.mark.parametrize("confirm", [False, True])
+@pytest.mark.parametrize("volunteered_answer", [False, True])
+def test_input_required_transport_fails_the_kill_gate_closed(
+    clash, confirm, volunteered_answer
+):
+    """2026-07-28 cannot round-trip THIS gate — it fires after the stop half.
+
+    Every other gate on 2026-07-28 carries its question out as the tool's
+    `InputRequiredResult` and is answered on a retry; this one cannot, because a
+    retry would re-run the stop-then-launch sequence. So it fails CLOSED — the
+    identity is still read (the dry-run probe), nobody is asked, nothing is
+    killed, and the caller gets the port-clash error plus the terminal guidance,
+    exactly as a client that could not be prompted does today.
+    """
+    state = clash([_dry_run()])
+    ctx = _FakeCtx(protocol_version="2026-07-28")
+    if volunteered_answer:
+        # A client cannot pre-approve a prompt this server never issued: an
+        # accept on the gate's key (with any state) is not even read.
+        key = server._consent_channel_key(server._KILL_UNTRACKED_APPROVAL_WORDING)
+        ctx.input_responses = {
+            key: types.ElicitResult(action="accept", content={"approve": True})
+        }
+        ctx.request_state = "anything"
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _restart(confirm_kill_untracked=confirm, ctx=ctx)
+
+    message = str(excinfo.value)
+    assert _PORT_TAKEN in message
+    assert "comfy stop --port 8188" in message  # the terminal escape hatch
+    # No retry can ever ask, so the guidance must not send the agent round it.
+    assert "call restart_comfyui again" not in message
+    assert "Retrying restart_comfyui will not change that" in message
+    assert ctx.elicitations == []  # no back-channel prompt was attempted
+    # The identity was read, but nothing was killed or relaunched.
+    assert state["runs"] == [("stop", "--port", "8188", "--dry-run")]
+    assert len(state["launches"]) == 1
+
+
 def test_declining_leaves_the_server_running_and_names_it(clash):
     """A no keeps the process AND upgrades the error the caller gets."""
     state = clash([_dry_run()])
@@ -260,6 +314,25 @@ def test_declining_leaves_the_server_running_and_names_it(clash):
     # Nothing was killed and nothing was relaunched.
     assert state["runs"] == [("stop", "--port", "8188", "--dry-run")]
     assert len(state["launches"]) == 1
+
+
+def test_the_decline_does_not_assert_that_a_person_refused(clash):
+    """This gate reaches `decline` the same way every other one does.
+
+    `_elicit_approval` returns False on `action == "decline"` and raises on
+    everything else, so this refusal is the one shape a client can produce with
+    nobody in the room. It reports the refusal without naming who made it.
+    """
+    clash([_dry_run()])
+    ctx = _FakeCtx(action="decline")
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _restart(ctx=ctx)
+
+    message = str(excinfo.value)
+    assert "declined" in message  # still reports the refusal
+    assert "You declined" not in message  # but not who made it
+    assert "cannot display a prompt" in message
 
 
 def test_an_accept_that_never_said_yes_is_a_refusal(clash):
@@ -465,21 +538,23 @@ def test_a_probe_that_cannot_even_run_is_not_an_error_on_top_of_an_error(clash):
 
 
 @pytest.mark.parametrize(
-    ("var", "value"),
+    ("var", "value", "endpoint"),
     [
-        ("COMFYUI_URL", "http://comfy.example:8188"),
-        ("COMFYUI_HOST", "comfy.example"),
-        # Set but MALFORMED: `_comfy_target` raises, and that reads as
-        # "configured", never as "local" — an unreadable config must not unlock
-        # a kill.
-        ("COMFYUI_URL", "http://[::1"),
+        ("COMFYUI_URL", "http://comfy.example:8188", "comfy.example:8188"),
+        ("COMFYUI_HOST", "comfy.example", "comfy.example:8188"),
     ],
 )
-def test_a_remote_session_neither_probes_nor_prompts(clash, monkeypatch, var, value):
-    """The lifecycle verbs are local-only, so whose port this is stops being obvious.
+def test_a_remote_session_is_refused_before_any_lifecycle_action(
+    clash, monkeypatch, var, value, endpoint
+):
+    """A configured remote refuses the whole restart — it never reaches the kill gate.
 
-    `[]` as the reply list is the assertion: any `_run_comfy` call at all fails
-    the test.
+    The lifecycle verbs are local-only, so a restart while a remote is
+    configured would kill and relaunch the LOCAL server and report success for
+    a machine it never touched. The refusal fires at the top, before
+    the stop/launch and before the untracked-kill gate below, so nothing is
+    stopped, launched, probed, or prompted. `[]` as the reply list is the
+    assertion for the probe: any `_run_comfy` call at all fails the test.
     """
     monkeypatch.setenv(var, value)
     state = clash([])
@@ -488,9 +563,82 @@ def test_a_remote_session_neither_probes_nor_prompts(clash, monkeypatch, var, va
     with pytest.raises(server.ComfyCliError) as excinfo:
         _restart(ctx=ctx)
 
+    message = str(excinfo.value)
+    assert "LOCAL-ONLY" in message  # says it can only manage a local process
+    assert endpoint in message  # names the remote that was NOT touched
+    assert var in message  # ... and which knob selected it
+    assert "NOT touched" in message
     assert ctx.elicitations == []
     assert state["runs"] == []
+    assert state["launches"] == []
+
+
+def test_a_malformed_remote_config_fails_loudly_before_any_lifecycle_action(
+    clash, monkeypatch
+):
+    """A malformed COMFYUI_URL fails LOUDLY, exactly as it does for ``download_model``.
+
+    The caller opted into a remote, so an unparseable value is an error, not
+    something to shrug off and restart locally — the raise comes straight out of
+    ``_comfy_target``. Nothing is stopped, launched, or probed.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "http://[::1")  # unbalanced IPv6 -> malformed
+    state = clash([])
+    ctx = _FakeCtx()
+
+    with pytest.raises(server.ComfyCliError, match="malformed"):
+        _restart(ctx=ctx)
+
+    assert ctx.elicitations == []
+    assert state["runs"] == []
+    assert state["launches"] == []
+
+
+def test_a_lone_port_restarts_locally_but_never_unlocks_a_kill(clash, monkeypatch):
+    """A stray ``COMFYUI_PORT`` selects no remote, so the restart itself proceeds.
+
+    But ``_comfy_target`` still raises on it, and the kill gate reads that
+    unreadable config as "configured", never as "local" — so the launch's port
+    error comes back with no probe and no prompt. `[]` as the reply list is the
+    assertion: any `_run_comfy` call at all fails the test.
+    """
+    monkeypatch.setenv("COMFYUI_PORT", "8189")
+    state = clash([])
+    ctx = _FakeCtx()
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _restart(ctx=ctx)
+
+    assert "LOCAL-ONLY" not in str(excinfo.value)  # not refused as a remote
     assert "almost certainly started outside comfy-cli" in str(excinfo.value)
+    assert len(state["launches"]) == 1  # the restart really ran locally
+    assert ctx.elicitations == []
+    assert state["runs"] == []
+
+
+def test_a_comfy_desktop_discovered_target_still_probes_and_prompts(clash, monkeypatch):
+    """The Comfy Desktop fallback is same-machine, not remote — the gate must stay on.
+
+    `target._forward_target()` returns non-``None`` for this case (a discovered
+    Desktop port) while `target._comfy_target()` returns ``None`` — the split
+    that keeps the remote-only guards off it. Unlike an explicit
+    `COMFYUI_URL`/`COMFYUI_HOST` it names THIS machine's own instance. Treating it as remote would silently
+    disable the guided-restart recovery for exactly the sessions the Desktop
+    fallback exists for: nothing explicitly configured, ComfyUI launched via
+    Comfy Desktop. `COMFYUI_URL`/`COMFYUI_HOST` stay unset (the `_local_session`
+    fixture's baseline) — only Desktop discovery is patched to look live.
+    """
+    monkeypatch.setattr(server.target, "_discover_comfy_desktop_port", lambda: 8188)
+    state = clash([_dry_run(), _stopped()])
+    ctx = _FakeCtx()
+
+    assert _restart(ctx=ctx) == {"pid": 99, "port": 8188}
+
+    assert state["runs"] == [
+        ("stop", "--port", "8188", "--dry-run"),
+        ("stop", "--port", "8188"),
+    ]
+    assert ctx.elicitations != []
 
 
 def test_an_unreadable_port_is_never_guessed_at(clash):

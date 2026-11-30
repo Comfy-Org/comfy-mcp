@@ -28,7 +28,124 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # measurement so ordinary edits never trip it while real growth does. Ratchet
 # DOWN as the docstring diet lands; never bump without stating why in the same
 # PR.
-_BUDGET_TOKENS = 15_000
+#
+# 15,000 -> 15,250 when `nodes` documented `is_api_node` / `exclude_api`: that
+# paragraph is ~130 tokens and the tree was ALREADY at 14,984, so the slack the
+# ratchet was set with had been spent by intervening docstring growth rather
+# than by this change. Measured ~15,112 after it. Deliberately tight — the
+# point of this ceiling is that the next growth is a decision too, not that
+# there is room for one.
+#
+# 15,250 -> 15,400 for `generate_image`'s expired-wait contract (+~145 tokens
+# across its docstring and the long-generation flow in INSTRUCTIONS). Growth a
+# caller cannot do without: that a `wait=True` call is bounded by the CLIENT's
+# invisible transport cap as much as by `timeout_seconds`, and that an expired
+# wait returns the `prompt_id` of a job that is still running rather than
+# failing, is not inferable from any other tool's docs — and an agent that does
+# not know it re-runs a generation that is already on the GPU. Measured ~15,256
+# after the edit, itself already trimmed twice against this ceiling.
+#
+# 15,400 -> 15,650 when `billing_status` was added on top of that. This one is
+# a whole new TOOL, not docstring growth on an existing one: its description
+# is ~1,110 chars, which is the mean length of the 39 that were already here,
+# so there was no version of it that fit the slack left after the
+# `generate_image` bump. Measured ~15,596 after it (40 tool docstrings), so the
+# next growth is still a decision.
+#
+# 15,650 -> 15,750 for `launch_comfyui`'s remote-target refusal (+~110 tokens,
+# already trimmed twice against this ceiling). Growth a caller cannot do
+# without: that `launch_comfyui` is LOCAL-ONLY and, with a remote configured,
+# spawns NOTHING and returns a structured refusal (``launched: False``) rather
+# than starting a second local ComfyUI and reporting success, is not inferable
+# from any other tool's docs — and an agent that does not know it acts on a
+# launch that never touched the remote it meant to (re)start. Measured ~15,704
+# after the edit, so the next growth is still a decision.
+#
+# `restart_comfyui`'s matching remote-target refusal (it RAISES rather than kill
+# the local server) landed under the same ceiling, trimmed to one sentence and
+# offset by dropping its now-redundant "skipped with a remote" note. Measured
+# ~15,747 after it — the next growth is a decision.
+#
+# 15,750 -> 15,950 for the hand-written-workflow bullet in INSTRUCTIONS plus
+# one sentence on `run_workflow` (+~170 tokens). The tree was already at
+# ~15,747, so no useful version fit the 3 tokens of slack. Not inferable
+# elsewhere: an API-format graph dragged into ComfyUI is auto-arranged and
+# labelled by `_meta.title` (else a generic node-type name), so an agent that
+# omits it hands the user a canvas that doesn't say what each step does; and
+# its invented class_types need the `validate_workflow` pointer the existing
+# missing-nodes bullet doesn't cover. Measured ~15,916 after the edit.
+#
+# 15,950 -> 16,050 for `search_models`'s target-awareness contract (+~60 tokens,
+# the paragraph already trimmed twice against this ceiling). Growth a caller
+# cannot do without, and the same shape as the `launch_comfyui` /
+# `restart_comfyui` refusals above: that `search_models` now FOLLOWS
+# `COMFYUI_URL` / `COMFYUI_HOST` like `run` / `jobs` — reading the REMOTE
+# install's model catalog, and RAISING on a comfy-cli too old to accept the
+# forwarded `--host` rather than silently listing THIS machine's — is not
+# inferable from any other tool's docs, and an agent that does not know it
+# trusts a local catalog as the remote's (the exact wrong-machine bug the
+# forward fixes). The tree was already at ~15,916, so no useful version fit the
+# slack. Measured ~15,986 after the edit, so the next growth is still a decision.
+#
+# 16,050 -> 16,350 when `check_template` was added. A whole new TOOL, not
+# docstring growth on an existing one (same shape as the `billing_status` bump
+# above): its description is ~1,050 chars — near the ~1,140-char mean of the 41
+# already here — so there was no version of it that fit the slack left under the
+# prior ceiling. The verdict vocabulary it documents (`runnable` /
+# `missing-models` / `api-required` / `unknown`, and that `api-required` is the
+# same paid-node gate `run_template` enforces) is the agent contract, not
+# inferable from any other tool's docs. Measured ~16,294 after it (42 tool
+# docstrings); the review round's caveats (`runnable` is weights only, a remote
+# target gets a `comfy_target_note`) took it to ~16,342 within the same ceiling,
+# so the next growth is still a decision.
+#
+# 16,350 -> 16,450 when `list_workflow_slots` gained `node`. Docstring growth on
+# an existing tool rather than a new one, so the bar is the one the comment
+# above sets: the three sentences are the agent contract for the parameter
+# (what it selects, the comfy-cli 1.23.0 floor, that below the floor it is
+# REFUSED rather than silently answered unfiltered, and that an unknown id is
+# an error rather than an empty list). None of that is inferable from another
+# tool's docs, and an agent that assumes the filter applied when it did not
+# reads a whole graph's slots as one node's. The tree was already at ~16,337 of
+# 16,350, so no version of it fit the slack. Measured ~16,409 after the edit,
+# so the next growth is still a decision.
+# 16,450 -> 16,475 to correct a FALSE claim rather than to add a feature. Both
+# download docstrings said `completed` from `download(action="status")` was "the only
+# proof a model is usable". It is not: nothing on comfy-cli's download path reads the
+# response body or its content-type, so a URL answering `200 text/html` transfers
+# successfully and leaves the web page at `dest` under the caller's filename, reporting
+# `status: "completed"`, `percent: 100.0`, `error: null`. Measured 2026-11-23 against
+# comfy-cli main: 577 bytes of HTML saved as `notamodel.safetensors`, and 276,289 bytes
+# of model-card HTML as `flux1-dev.safetensors` from a bare `huggingface.co/<org>/<repo>`
+# link. That sentence is the one an agent acts on when it tells a user a model is
+# installed, and `search_models` cannot catch it either -- it lists filenames and never
+# content -- so the docstrings now name the size check instead.
+#
+# The true statement is longer than the false one and the tree was at ~16,448 of 16,450,
+# so no version of it fit the slack; it was trimmed to the agent contract first (the
+# measurements and the reasoning are in a comment above `download`, and
+# `download_model` gave up its duplicate copy of the mid-transfer note to pay for the
+# rest).
+#
+# 16,475 -> 16,500 in review. The first cut of this correction added the size check to
+# `download_model` only, while the CHANGELOG entry and the comment above `download` both
+# claimed BOTH docstrings named it -- and `download` is the tool that actually reports
+# `completed`, so it was the one that had to say it (2 of 6 panel reviewers). Adding the
+# clause there measures 16,472, which fits 16,475 with three tokens to spare: too thin to
+# leave, since the next unrelated word anywhere in the tree would then fail an innocent
+# PR on this test. 25 tokens is the smallest step that is not a trap. Rewording the two
+# proof clauses into one sentence paid 5 tokens back, so the measurement is 16,467 of
+# 16,500 after the edit, and the next growth is still a decision. `download`'s own
+# per-tool ceiling in `test_downloads.py` moved 245 -> 255 for the same clause.
+#
+# 16,500 -> 16,575 for three contract corrections a caller cannot work around by
+# reading elsewhere: `emit_partner_workflow` named `flux-pro` as emittable when
+# the alias with a node mapping is `flux-ultra`; `validate_workflow` never said
+# its report carries `spends_credits`, the only paid-vs-free signal before a run;
+# and `fetch_outputs` did not say `url` holds a filesystem path for a job that ran
+# on this machine. Each was cut to the contract sentence alone (the first drafts
+# measured 16,869) and together they measure 16,568.
+_BUDGET_TOKENS = 16_575
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

@@ -68,11 +68,39 @@ primitive is this repo's job. Project anchoring (`_project_root`, `COMFY_PROJECT
 `project` tool) is the same kind of adaptation: comfy-cli resolves its governing `project/1`
 by walking up from its own process cwd, assuming a persistent shell session an MCP client's
 arbitrary per-call cwd can't provide, so this server passes `cwd=` on its own spawns instead
-— the `status`/`init` verdicts stay entirely comfy-cli's own.
+— the `status`/`init` verdicts stay entirely comfy-cli's own. `search_models`' retry is the
+same kind: a `comfy models` predating `--host` gets the configured target through comfy-cli's
+own `COMFY_LOCAL_URL`, set in that child's env only (`_run_comfy(local_url=…)`).
 
 The second MCP-surface capability is the startup **machine snapshot**
 (`_machine_snapshot_block`): comfy-cli's own `hardware` payload, quoted verbatim into the
 handshake instructions, fail-open on any probe failure — no derived verdict, same guardrail.
+
+The third is the static **tool annotations** every `@mcp.tool()` carries
+(`types.ToolAnnotations`: `readOnlyHint` / `destructiveHint` / `idempotentHint` /
+`openWorldHint`, plus a `title` where the bare name is opaque — `which` / `discover` /
+`nodes`). They are `tools/list` metadata comfy-cli can't express, so a host stops confirming
+on the spec's destructive/open-world DEFAULTS before a harmless read like `server_info`. No
+product behavior — the hints DESCRIBE each passthrough, they don't gate it (the per-call
+confirmation above is the gate): `openWorldHint` is true only where comfy-cli reaches the
+open internet / Comfy Cloud / a partner API / a registry, NOT the local ComfyUI process or
+filesystem (so `search_models`, a ComfyUI-install read, is closed-world while `download_model`,
+an arbitrary-URL fetch, is open-world) — a ComfyUI the user points `COMFYUI_URL`/`HOST` at
+still counts as "the ComfyUI process", and a tool that MAY reach out (a partner node, a
+cold-cache registry or gallery fetch) is open-world. Multi-mode tools annotate for their
+worst action: `job` / `download` for `cancel`, and every tool that can replace a file at a
+caller-chosen path (`out_path` / `out_dir` / `overwrite=True`) is destructive. The pinned classification lives in `tests/test_tool_annotations.py` — add
+a new tool's row there with the tool.
+
+The fourth is the **MCP Apps output viewer** (`output_viewer`): a `ui://comfy-mcp/output-viewer`
+HTML resource, built as an `Apps()` extension and handed to `MCPServer(..., extensions=[...])`,
+with `_meta.ui.resourceUri` stamped on `fetch_outputs` and `preview_media` ONLY. An Apps host
+renders those tools' output inline; it adds NO product behavior — the resource and its pointer
+are advertised unconditionally, so a non-Apps host ignores `_meta.ui` and still gets the same
+text/image `content` the tools already return. The document renders the host-delivered tool
+result with `data:` URLs and `textContent` only — no `fetch`, no `tools/call`, no socket, no
+`file://`/loopback URL — so it needs no CSP widening past the ext-apps default. Same guardrail:
+this is a protocol surface comfy-cli can't express, not a derived verdict.
 
 The three *spend* gates — `partner_generate`, `run_template`, `run_workflow` — differ where
 the engine's own shape differs, and those differences are load-bearing: `comfy generate`
@@ -94,26 +122,16 @@ registry slugs, refusing a URL, since the prompt promises a REGISTRY pack.
 `restart_comfyui`'s kill gate is STATE-scoped instead, firing mid-sequence once a launch
 loses the port. Mirror the engine's contract per tool; never generalize one gate to another.
 
-The local differentiator: discovery (`nodes`, `search_models`) reads the **live install** —
-custom nodes included — not a static catalog.
+Local differentiators: discovery (`nodes`, `search_models`) reads the **live install**, custom nodes
+included (`nodes` can take a saved `object_info`); `preview_media` returns comfy-cli's PNG inline.
 
 ## Module layout
 
 `server.py` holds the wrapper core (`_run_comfy`, the envelope parser, the `--json-stream`
-machinery, the spend-consent plumbing) and every `@mcp.tool()`. Nine **leaf** modules sit
-under it — none imports `server`, so the dependency edges only ever point one way:
+machinery, the spend-consent plumbing) and every `@mcp.tool()`. Eleven **leaf** modules sit
+under it — none imports `server`, so the dependency edges only ever point one way.
 
-| Module | Owns |
-|---|---|
-| `textutil.py` | pure text helpers: `_tail` / `_stream_tail` (bounded stream tails) and `_redact_url` (userinfo masking) |
-| `tcc.py` | macOS protected-folder (TCC) detection + the guidance message |
-| `failure_log.py` | the opt-in `COMFY_MCP_DEBUG_LOG` failure log (its config, its module state, and `_log_failure`) **and the URL scrubbers** — `_scrub_text` / `_scrubbed_stream_tail` also mask credentials on the way to the MCP CLIENT, not just to disk |
-| `instructions.py` | the `INSTRUCTIONS` constant handed to `MCPServer(..., instructions=...)` — client-handshake text |
-| `errors.py` | `ComfyCliError`; the "nothing recorded to stop" detector; the `error.details` renderer + per-field char cap |
-| `clitext.py` | comfy-cli **human-output** parsing for verbs with no envelope — `Saved:`-block/install-failure extraction, `plain_ok` synthesis, missing-verb/-option probes, `install_node`'s per-pack verdict, echoed-argv forgery guards. Its extractors are the documented cm-cli contract (see architecture rule above) — move or edit byte-for-byte |
-| `argv.py` | argument-injection and OS-limit guards for every tool-facing string headed for `subprocess`: shared primitives plus per-domain guards (workflow path, prompt id, download id, extra args, version, node names, log port, model path/filename, upload paths) |
-| `target.py` | remote-target resolution/redaction/provenance for run/job tools — `COMFYUI_URL`/`HOST`/`PORT` parsing, `--host`/`--port` forwarding, the local-only `download_model` refusal, and divergence notes on `system_stats`/`free_memory` so an agent doesn't gate a remote run on local numbers |
-| `params.py` | param/slot marshaling into comfy-cli argv for `generate`/`run-template`/`set-slot`/`vary`, incl. the structured slot machinery — `SlotOverride`/`SlotVariants` are this module's public TYPES (carve-out below) |
+Who owns what, per module: [`docs/agents/module-layout.md`](docs/agents/module-layout.md).
 
 `server` reaches them **module-qualified** (e.g. `failure_log._log_failure(...)`) and
 re-exports no BEHAVIOR: patching a moved name on `server` would silently patch nothing.
@@ -126,7 +144,8 @@ wrong copy of, so that risk doesn't apply.
 ## Toolchain
 
 Python ≥ 3.10; pip + setuptools (no `uv.lock` here — comfy-cli bundles `uv` and may write a
-stray one into the working directory; gitignored).
+stray one into the working directory; gitignored). **comfy-cli is deliberately NOT a declared
+dependency** — don't "fix" that by adding one; `pyproject.toml`'s comment says why.
 
 ```bash
 pip install -e '.[dev]'   # install with dev extras (pytest, ruff)
@@ -146,41 +165,9 @@ and the parser are exercised directly (`test_wrapper.py`, `test_parser.py`); eac
 has its own file. Add a tool's test with it.
 
 **Mock comfy-cli via the shared fixtures in `tests/conftest.py`, never a hand-rolled stub.**
-They mirror how `server` spawns the CLI, so a spawn-signature change is one edit, not a
-sweep:
-
-- `envelope(ok=…, data=…, error=…)` — build an `envelope/1` body.
-- `patched_run(stdout=…, returncode=…, stderr=…, raises=…, on_spawn=…) -> calls` — the plain
-  `--json` path (`subprocess.run`); `calls` records `cmd`/`env`/`timeout`/`encoding` per
-  call for exact-argv checks; `on_spawn(cmd)` fires at spawn so the one verb whose answer is
-  a FILE writes its `--output`.
-- `patched_plain_run(returncode, stdout, stderr) -> calls` — same, for verbs that print
-  human text with no envelope (`launch`/`stop`/`generate`).
-- `patched_stream(stdout_text) -> procs` — the `--json-stream` NDJSON path
-  (`asyncio.create_subprocess_exec`). Its fake pipes are real `asyncio.StreamReader`s from
-  conftest's `stream_reader(text, limit)` helper — reuse it rather than hand-roll an
-  awaitable, so fakes exercise the buffer-limit behavior too.
-- `patched_async_run(stdout=…, returncode=…, stderr=…, hang=…, on_spawn=…) -> procs` — the
-  plain-JSON *async* path (`_run_comfy_async`): same spawn and real `StreamReader` pipes as
-  `patched_stream`, but parses the capture once at the end, not line-by-line. `hang=True`
-  leaves the pipes OPEN so the fake child never finishes (timeout/cancellation cases);
-  `kill()` closes them (mirroring the process-group kill so a post-kill drain reaches EOF),
-  records `killed`, and fires `on_spawn(cmd)` like `patched_run`'s.
-
-The two spawn paths differ deliberately: the plain `--json` path is synchronous
-(`subprocess.Popen` + a bounded `communicate`, off-loaded to a thread pool for async
-callers); anything STREAMING or long-lived spawns via `asyncio.create_subprocess_exec`
-instead — nothing blocking runs on the event loop, enforced by ruff's `ASYNC` select. Two
-async runners live there: `_run_comfy_streaming` (NDJSON + progress) and `_run_comfy_async`,
-a plain-JSON twin of `_run_comfy` for CANCELLATION — `asyncio.to_thread` is non-blocking,
-but cancellation never reaches the thread, so a client giving up left the child running. It
-carries the legacy foreground `model download`, `workflow_deps`' 300s resolve, and
-`upload_file`'s 300s transfer. Each stream keeps only a `_STDERR_MAX_CHARS` tail
-(`_drain_capped_into`; callers widen stdout via `stdout_cap=`), never `communicate()`'s full
-capture. `auth_login` (`_start_login`) is a third spawn site with its own browser flow.
-
-A local stub is justified only where the call genuinely differs — the `comfy --version`
-probe (its own kwargs) and multi-call sequenced replies.
+They mirror how `server` spawns the CLI, so a spawn-signature change is one edit, not a sweep.
+The fixture catalogue, the two spawn paths and the local-stub carve-out:
+[`docs/agents/testing.md`](docs/agents/testing.md).
 
 ## Destined-public hygiene
 

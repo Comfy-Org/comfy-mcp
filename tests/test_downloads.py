@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import subprocess
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -789,7 +790,13 @@ def _submit(download_id: str = "a1b2c3d4e5f6", **extra) -> dict:
 
 
 def _status(status: str, **extra) -> dict:
-    """A `model download-status` payload."""
+    """A `model download-status` payload, AS COMFY-CLI EMITS IT.
+
+    Note the handle is `id` here and `download_id` nowhere: that is comfy-cli's
+    own spelling, and it is what `_keyed` below wraps for the assertions, so
+    these fixtures keep saying what the engine says rather than what the
+    wrapper adds to it.
+    """
     return {
         "id": "a1b2c3d4e5f6",
         "status": status,
@@ -799,6 +806,17 @@ def _status(status: str, **extra) -> dict:
         "error": None,
         **extra,
     }
+
+
+def _keyed(payload: dict, download_id: str = "a1b2c3d4e5f6") -> dict:
+    """`payload` as a CALLER sees it — the handle echoed under `download_id`.
+
+    Every download tool takes its handle as `download_id`, so the wrapper adds
+    that spelling on the way out (comfy-cli's `id` stays put alongside it).
+    Without it an agent reading a handle out of a result had to know to rename
+    the key before passing it back.
+    """
+    return {**payload, "download_id": download_id}
 
 
 class _FakeClock:
@@ -890,6 +908,17 @@ def _sequenced(monkeypatch, replies: list, *, seconds_per_call: float = 0.0) -> 
             raise AssertionError(f"unexpected extra comfy-cli call: {args}") from None
 
     monkeypatch.setattr(server, "_run_comfy", fake_run)
+    # `download(action="cancel")` reads the envelope's `changed` flag as well as
+    # its data, so it spawns through `_run_comfy_with_changed`. Answer it from
+    # the SAME script — a sequenced reply is a `data` payload, and this stub
+    # reports `changed` as unknown, which is what an engine that omits the flag
+    # gives. Tests that care about the flag use `patched_run`, which fakes the
+    # subprocess and so carries a real envelope.
+    monkeypatch.setattr(
+        server,
+        "_run_comfy_with_changed",
+        lambda *args, **kwargs: (fake_run(*args, **kwargs), None),
+    )
     return calls
 
 
@@ -902,7 +931,7 @@ def test_download_model_submits_then_polls_to_completion(monkeypatch):
 
     result = _download_model("https://hf.co/x.safetensors")
 
-    assert result == _status("completed")
+    assert result == _keyed(_status("completed"))
     assert calls[0][:4] == ("model", "download", "--url", "https://hf.co/x.safetensors")
     assert calls[0][-1] == "--background"
     # Polls the id the submit handed back, and keeps polling past `downloading`.
@@ -928,7 +957,10 @@ def test_download_model_returns_a_timed_out_envelope_rather_than_raising(monkeyp
     assert result == {
         "timed_out": True,
         "download_id": "a1b2c3d4e5f6",
-        "status": _status("downloading"),
+        # The NESTED status is keyed the same way as the envelope around it —
+        # this payload used to carry `download_id` at the top and comfy-cli's
+        # raw `id` for the same value one level down.
+        "status": _keyed(_status("downloading")),
     }
     # A bound that expires before the first poll still reports a real status.
     assert len(calls) == 2
@@ -1280,6 +1312,48 @@ def test_download_model_legacy_wait_false_keeps_the_full_cap(monkeypatch):
     assert seen["bound"] == server._DOWNLOAD_SYNC_TIMEOUT
 
 
+def test_download_model_legacy_foreground_cancellation_kills_the_child(
+    patched_async_run, legacy_comfy_cli
+):
+    """A client that gives up on a legacy foreground download reaps the child.
+
+    The pre-`--background` fallback runs the whole multi-GB transfer in the
+    foreground, inside this call, on `_run_comfy_async`. That runner exists so a
+    cancel — a client disconnect, `notifications/cancelled`, a closing stdio
+    session — kills the `comfy model download` child and its whole process group
+    rather than orphaning it (and the half-written file) on a worker thread the
+    cancellation could never reach. Here the transfer is cancelled while still
+    "running" (hang=True holds its pipes open), and the runner's `finally` fires.
+    """
+
+    async def drive():
+        spawned = asyncio.Event()
+        procs = patched_async_run(hang=True, on_spawn=lambda _cmd: spawned.set())
+        task = asyncio.ensure_future(
+            server.download_model("https://hf.co/x.safetensors", wait=True)
+        )
+        # Pull the rug only once the foreground transfer is actually running.
+        await asyncio.wait_for(spawned.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return procs
+
+    procs = asyncio.run(drive())
+
+    # The child's whole process group was signalled on the way out — the
+    # acceptance the thread pool could not meet.
+    assert procs[0].killed is True
+    # ...and it was the foreground transfer (no `--background`), not the submit.
+    assert procs[0].cmd[4:8] == [
+        "model",
+        "download",
+        "--url",
+        "https://hf.co/x.safetensors",
+    ]
+    assert "--background" not in procs[0].cmd
+
+
 def test_download_model_does_not_fall_back_on_a_real_submit_failure(monkeypatch):
     """Only an unknown `--background` degrades — anything else must propagate.
 
@@ -1362,7 +1436,9 @@ def test_download_status_maps_command_and_returns_data(patched_run):
     payload = _status("downloading", percent=25.0)
     calls = patched_run(envelope(data=payload))
 
-    assert server.download(action="status", download_id="a1b2c3d4e5f6") == payload
+    assert server.download(action="status", download_id="a1b2c3d4e5f6") == _keyed(
+        payload
+    )
     assert calls[0]["cmd"][4:] == ["model", "download-status", "a1b2c3d4e5f6"]
     assert calls[0]["timeout"] == 60.0
 
@@ -1372,19 +1448,23 @@ def test_download_status_is_the_default_action(patched_run):
     payload = _status("downloading")
     calls = patched_run(envelope(data=payload))
 
-    assert server.download(download_id="a1b2c3d4e5f6") == payload
+    assert server.download(download_id="a1b2c3d4e5f6") == _keyed(payload)
     assert calls[0]["cmd"][4:] == ["model", "download-status", "a1b2c3d4e5f6"]
 
 
 def test_cancel_download_maps_command_and_returns_data(patched_run):
     """download(action="cancel") wraps `comfy model download-cancel <id>`."""
-    calls = patched_run(envelope(data=_status("cancelled")))
+    calls = patched_run(envelope(data=_status("cancelled"), changed=True))
 
     assert server.download(action="cancel", download_id="a1b2c3d4e5f6")["status"] == (
         "cancelled"
     )
     assert calls[0]["cmd"][4:] == ["model", "download-cancel", "a1b2c3d4e5f6"]
-    assert calls[0]["timeout"] == 60.0
+    # The cancel's OWN budget, not the family's generic 60s: cancelling is
+    # metadata plus a signal, and the bound is what makes "the cancel blocked
+    # for the rest of the transfer" impossible rather than merely unobserved.
+    assert calls[0]["timeout"] == server._DOWNLOAD_CANCEL_TIMEOUT
+    assert server._DOWNLOAD_CANCEL_TIMEOUT <= 30.0
 
 
 def test_cancel_download_unknown_id_raises_error_envelope(patched_run):
@@ -1399,6 +1479,313 @@ def test_cancel_download_unknown_id_raises_error_envelope(patched_run):
 
     with pytest.raises(server.ComfyCliError, match="download_not_found"):
         server.download(action="cancel", download_id="nope")
+
+
+# --- the cancel verdict ------------------------------------------------------
+#
+# comfy-cli answers `model download-cancel` with the download's status ROW,
+# which is the same shape a transfer nobody touched would produce. A cancel that
+# arrived too late therefore came back `status: "completed"`, `percent: 100.0`,
+# `error: null` — a success payload for a cancel that stopped nothing, with no
+# field an agent could branch on to find that out. These pin the two engine
+# answers this now reports separately (the resulting `status`, and the
+# envelope's own `changed` flag), in the shape `job(action="cancel")` already
+# uses: independent facts, reported independently.
+
+
+def _cancelled_at(status: str, *, changed=None, **extra) -> dict:
+    """A `download-cancel` reply: comfy-cli's status row + its `changed` flag."""
+    return envelope(data=_status(status, **extra), changed=changed)
+
+
+def test_cancel_of_a_starting_transfer_reports_the_abort(patched_run):
+    """The reported repro: cancel issued while the transfer reads "starting".
+
+    comfy-cli's own abort is real — `download-cancel` writes a cancel sentinel,
+    `killpg`s the detached worker, then reclaims the partial file — so the row
+    that comes back reads `cancelled`, and it says it changed state. Both halves
+    reach the caller.
+    """
+    patched_run(_cancelled_at("cancelled", changed=True, completed_bytes=0))
+
+    result = server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert result["cancelled"] is True
+    assert result["changed"] is True
+    assert result["note"].startswith("cancelled:")
+    # comfy-cli's own row is still there, unedited, beside the verdict.
+    assert result["status"] == "cancelled"
+    assert result["dest"] == "/models/x.safetensors"
+
+
+def test_a_cancel_that_stopped_nothing_is_never_a_success_payload(patched_run):
+    """The reported defect, verbatim: `completed` / 100% / `error: null`.
+
+    A transfer that finished before the cancel landed gives comfy-cli nothing
+    to stop, and its reply is indistinguishable from a healthy download's. That
+    payload must not read as a cancel: `cancelled` is the field to branch on,
+    and it is False here even though `status`/`error` say nothing is wrong.
+    """
+    patched_run(_cancelled_at("completed", changed=True, completed_bytes=4_000_000_000))
+
+    result = server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert result["cancelled"] is False
+    assert result["status"] == "completed"
+    assert result["error"] is None
+    assert "NOT cancelled" in result["note"]
+    # Names what is left to decide rather than dead-ending on the refusal.
+    assert "delete the file yourself" in result["note"]
+
+
+def test_cancel_on_an_already_terminal_id_says_so_rather_than_succeeding(
+    patched_run,
+):
+    """An id that had already completed: a no-op, and it says which kind."""
+    patched_run(_cancelled_at("completed", changed=False))
+
+    result = server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert result["cancelled"] is False
+    assert result["changed"] is False
+    assert "already finished" in result["note"]
+
+
+def test_cancel_on_an_already_failed_id_is_not_reported_as_a_cancel(patched_run):
+    """`failed` is terminal too — and it is not a transfer this call stopped."""
+    patched_run(_cancelled_at("failed", changed=True, error="connection reset"))
+
+    result = server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert result["cancelled"] is False
+    assert "ALREADY failed" in result["note"]
+    # `changed` is REPORTED, not interpreted: comfy-cli says that state moved,
+    # never what moved, so the note must not name a file disposition it would
+    # have had to guess (and would have guessed the opposite way one branch up).
+    assert "changed state, but not what it changed" in result["note"]
+    assert "partial file" not in result["note"]
+
+
+def test_the_changed_flag_is_never_read_as_a_file_disposition(patched_run):
+    """The same `changed: true` must not mean two opposite things.
+
+    A cancel that lost the race comes back `completed`; one against an id that
+    had already failed comes back `failed`. Both can carry `changed: true`, and
+    comfy-cli's flag says only THAT something moved. Naming the file's fate off
+    it told the caller the finished file was kept in one branch and the partial
+    reclaimed in the other — off one bit that distinguishes neither, while the
+    engine downloads to the final `dest` and a state-changing cancel may unlink
+    it. Neither branch claims a disposition now.
+    """
+    patched_run(_cancelled_at("completed", changed=True))
+
+    note = server.download(action="cancel", download_id="a1b2c3d4e5f6")["note"]
+
+    assert "changed state, but not what it changed" in note
+    assert "kept the completed file" not in note
+    # Still names the decision left to the caller, just without asserting the
+    # file is there: checking `dest` is the caller's step, not a claim of ours.
+    assert "check `dest`" in note
+
+
+def test_a_changed_cancel_with_a_live_status_does_not_contradict_the_engine(
+    patched_run,
+):
+    """The fallback branch reports `changed` instead of ignoring it.
+
+    A worker SIGKILLed before it could flip its state file leaves comfy-cli
+    saying it changed state while the status row still reads `downloading`.
+    Answering that with a bare "may still be running; re-issue the cancel"
+    contradicted the engine's own flag on the same call — so the flag is
+    relayed, and the re-issue is made conditional on the transfer still running.
+    """
+    patched_run(_cancelled_at("downloading", changed=True))
+
+    result = server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert result["cancelled"] is False
+    assert result["changed"] is True
+    assert "changed state, but not what it changed" in result["note"]
+    assert "re-issue the cancel if it is" in result["note"]
+
+
+def test_cancel_of_an_already_cancelled_id_reports_the_no_op(patched_run):
+    """The case `status` alone cannot tell from a fresh cancel.
+
+    A second cancel against the same id returns `cancelled` exactly as the
+    first did, so the status row is identical — only comfy-cli's `changed`
+    flag separates "this call stopped it" from "it was already stopped".
+    """
+    patched_run(_cancelled_at("cancelled", changed=False))
+
+    result = server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert result["cancelled"] is True
+    assert result["changed"] is False
+    assert "ALREADY cancelled" in result["note"]
+
+
+def test_a_cancel_the_engine_did_not_honor_is_reported_as_still_running(
+    patched_run,
+):
+    """`ok` from comfy-cli with a live status is NOT a cancel.
+
+    The one shape that must never be waved through: the command succeeded, and
+    the transfer it was asked to stop is still moving bytes.
+    """
+    patched_run(_cancelled_at("downloading", changed=False))
+
+    result = server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert result["cancelled"] is False
+    assert "may still be running" in result["note"]
+    assert 'download(action="status")' in result["note"]
+
+
+def test_a_missing_changed_flag_is_unknown_not_false(patched_run):
+    """An engine that omits the flag has not said the call changed nothing."""
+    patched_run(_cancelled_at("cancelled"))
+
+    result = server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert result["changed"] is None
+    assert result["cancelled"] is True
+    # Not the "ALREADY cancelled" no-op wording, which `changed is False` owns.
+    assert "ALREADY" not in result["note"]
+    # ...and not the `changed is True` wording either. `None` is the case the
+    # flag was ADDED to name — an engine that omits it leaves a repeat cancel of
+    # an already-cancelled id indistinguishable from a fresh abort — so falling
+    # through to "comfy-cli stopped the transfer's worker" would reintroduce the
+    # exact ambiguity. It gets its own hedged branch.
+    assert "emitted no `changed` flag" in result["note"]
+    assert "unknown" in result["note"]
+    assert "stopped the transfer's worker" not in result["note"]
+
+
+def test_a_non_boolean_changed_flag_is_unknown_too(patched_run):
+    """`changed` is a boolean in the schema; anything else is not an answer."""
+    patched_run(_cancelled_at("cancelled", changed="yes"))
+
+    assert (
+        server.download(action="cancel", download_id="a1b2c3d4e5f6")["changed"] is None
+    )
+
+
+def test_the_verdict_survives_a_payload_that_is_not_a_status_row(patched_run):
+    """A broken engine contract still gets a field to branch on."""
+    patched_run(envelope(data=None, changed=True))
+
+    result = server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert result["cancelled"] is False
+    assert result["data"] is None
+    assert "no status" in result["note"]
+
+
+def test_an_engine_supplied_status_is_scrubbed_and_capped_in_the_note(patched_run):
+    """`status` is comfy-cli's string, and it lands in client-facing prose.
+
+    Every other engine-derived field this server renders goes through
+    `failure_log._scrub_text` and `errors._MAX_ERROR_FIELD_CHARS`; the note's
+    fallback branch is the one place a raw `status` reached the caller. A
+    version-skewed engine or a tampered state file is all it takes to put a
+    credential-bearing URL or a blob where a one-word status belongs.
+    """
+    leaky = "https://<user>:<pass>@example.invalid/x " + "z" * 4_000
+    patched_run(_cancelled_at(leaky))
+
+    note = server.download(action="cancel", download_id="a1b2c3d4e5f6")["note"]
+
+    assert "<pass>" not in note
+    assert len(note) < 1_000
+
+
+def test_cancel_is_bounded_and_says_the_download_may_still_be_running(
+    patched_run,
+):
+    """The bound expiring is the one answer that must not claim anything.
+
+    The child's whole process group is killed at the deadline, so what happened
+    to the transfer is unknown from here — the error says that, and names the
+    way back to a real answer instead of reporting a cancel.
+    """
+    patched_run(
+        "",
+        raises=subprocess.TimeoutExpired(
+            cmd=[server.COMFY_BIN, "model", "download-cancel"],
+            timeout=server._DOWNLOAD_CANCEL_TIMEOUT,
+        ),
+    )
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    message = str(excinfo.value)
+    assert "nothing here claims the transfer stopped" in message
+    assert "may still be running" in message
+    assert "download(action='status'" in message
+    assert excinfo.value.timed_out is True
+
+
+def test_a_real_cancel_failure_is_not_swallowed_by_the_timeout_branch(patched_run):
+    """Only a TIMEOUT gets the re-worded raise; every other failure is raw."""
+    patched_run(
+        {
+            "type": "envelope",
+            "ok": False,
+            "error": {"code": "model_download_foreground_cancel", "message": "nope"},
+        }
+    )
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert excinfo.value.code == "model_download_foreground_cancel"
+    assert "nothing here claims" not in str(excinfo.value)
+
+
+def test_the_unsupported_degrade_carries_the_cancel_verdict(patched_run):
+    """A comfy-cli with no `download-cancel` cancelled nothing, and says so.
+
+    The degrade's message already points at the inline `download_model` that
+    still works there; this pins the machine-readable half, so an agent
+    branching on `cancelled` never has to read its ABSENCE as a cancel.
+    """
+    returncode, stdout, stderr = _NO_DOWNLOAD_CANCEL
+    patched_run(stdout, returncode=returncode, stderr=stderr)
+
+    result = server.download(action="cancel", download_id="a1b2c3d4e5f6")
+
+    assert result["unsupported"] is True
+    assert result["cancelled"] is False
+    # The WHOLE verdict, not just `cancelled`: the tool docstring tells callers
+    # that `changed` and `note` say what happened instead, so an agent that
+    # believed it and subscripted `result["note"]` here would have hit a
+    # `KeyError` — the read-the-absence failure the verdict exists to close.
+    assert result["changed"] is False
+    assert "NOT cancelled" in result["note"]
+    assert "no `model download-cancel`" in result["note"]
+
+
+def test_the_status_degrade_carries_no_cancel_verdict(patched_run):
+    """`download-status` is not a cancel and has no verdict to report."""
+    returncode, stdout, stderr = _NO_DOWNLOAD_STATUS
+    patched_run(stdout, returncode=returncode, stderr=stderr)
+
+    result = server.download(action="status", download_id="a1b2c3d4e5f6")
+
+    assert result["unsupported"] is True
+    assert "cancelled" not in result
+
+
+def test_only_cancel_grows_the_verdict_fields(patched_run):
+    """`status` is a READ — adding a cancel verdict there would be a lie."""
+    patched_run(envelope(data=_status("downloading"), changed=False))
+
+    result = server.download(action="status", download_id="a1b2c3d4e5f6")
+
+    assert "cancelled" not in result
+    assert "note" not in result
 
 
 # Click's usage error for a verb the installed comfy-cli does not have: exit 2,
@@ -1608,8 +1995,8 @@ def test_wait_for_download_returns_the_terminal_payload(monkeypatch):
     """download(action="wait") polls until terminal and returns that payload."""
     calls = _sequenced(monkeypatch, [_status("downloading"), _status("completed")])
 
-    assert server.download(action="wait", download_id="a1b2c3d4e5f6") == _status(
-        "completed"
+    assert server.download(action="wait", download_id="a1b2c3d4e5f6") == _keyed(
+        _status("completed")
     )
     assert calls[0] == ("model", "download-status", "a1b2c3d4e5f6")
     assert len(calls) == 2
@@ -1641,7 +2028,9 @@ def test_wait_for_download_times_out_cleanly(monkeypatch):
     assert server.download(action="wait", download_id="a1b2c3d4e5f6") == {
         "timed_out": True,
         "download_id": "a1b2c3d4e5f6",
-        "status": _status("downloading"),
+        # Nested and top-level agree — see the `download_model` twin of this
+        # assertion for the shape they used to disagree on.
+        "status": _keyed(_status("downloading")),
     }
 
 
@@ -2259,7 +2648,29 @@ def test_download_rejects_a_supplied_timeout_seconds_where_unused(no_spawn, acti
     assert "'wait'" in str(excinfo.value)
 
 
-# --- tool docstring budget (<=220 est. tokens) + R6 disambiguation ------------
+# --- tool docstring budget (<=245 est. tokens) + R6 disambiguation ------------
+
+# 220 -> 245 when the "cancel" bullet named the field a caller has to branch on.
+# The bullet used to end at "stop a running transfer and its partial file",
+# which is exactly the reading that made a no-op cancel look like a success: the
+# payload comfy-cli returns for a cancel that stopped nothing is a status row
+# reading `completed` / `error: null`, so an agent told only that the action
+# stops transfers has no reason to look past it. Naming `cancelled` (and
+# `changed` / `note`) is ~25 tokens, and it is the cheapest place to spend them
+# — this is the one text the model reads BEFORE it calls. Kept deliberately
+# tight, like the whole-payload ceiling in `test_payload_budget.py`: the next
+# growth is a decision too.
+#
+# 245 -> 255 for the size check, and this is that decision. The docstring sat at
+# 244 of 245, and the first cut of the `completed`-is-not-proof correction added
+# the size check to `download_model` alone while the CHANGELOG and the comment
+# above `download` both claimed BOTH said it. `download` is the tool that
+# REPORTS `completed`, so it is the one that has to name the only check
+# available against a transfer that completed with a web page in it (2 of 6
+# panel reviewers). The clause cost 12 tokens; rewording the two proof clauses
+# into one sentence paid 5 of them back, and the remaining 6 are bought here
+# rather than by dropping something an agent branches on. Measured 251 of 255.
+_DOWNLOAD_DOC_BUDGET_TOKENS = 255
 
 
 def test_download_tool_docstring_within_its_own_token_budget():
@@ -2269,7 +2680,9 @@ def test_download_tool_docstring_within_its_own_token_budget():
             doc = ast.get_docstring(node)
             assert doc is not None
             est_tokens = len(doc) // 4
-            assert est_tokens <= 220, f"download() docstring ~{est_tokens} est. tokens"
+            assert est_tokens <= _DOWNLOAD_DOC_BUDGET_TOKENS, (
+                f"download() docstring ~{est_tokens} est. tokens"
+            )
             return
     pytest.fail("download() tool not found in server.py")
 
@@ -2301,3 +2714,163 @@ def test_download_has_no_url_parameter():
     params = set(inspect.signature(server.download).parameters)
     assert "url" not in params
     assert params == {"action", "download_id", "timeout_seconds"}
+
+
+# --- the handle a caller reads BACK OUT --------------------------------------
+#
+# comfy-cli keys a download's handle `id` — in `model download-status` and in
+# its `model downloads` listing alike — while every tool here takes it as
+# `download_id`, the convention `instructions.INSTRUCTIONS` states outright.
+# The two used to disagree on the way OUT, so an agent that read a handle off
+# one result and fed it into the next call had to know to rename the key: a
+# discovery failure that fails quietly rather than loudly, because the value
+# was right and only the label was wrong. The sharpest instance was the
+# timed-out payload, which carried BOTH spellings for the SAME value at
+# different nesting levels. These tests pin the round trip.
+
+_HANDLE = "a1b2c3d4e5f6"
+
+
+def test_every_download_payload_hands_its_handle_back_unrenamed(monkeypatch):
+    """Read `download_id` out of ANY download payload; pass it straight back.
+
+    Covers every surface a handle can come from — the submit envelope, a
+    waited `download_model`, and the grouped tool's three actions — and then
+    actually feeds each handle into `download(action="status"/"cancel")`, so
+    the assertion is the round trip itself rather than a key's presence.
+    """
+    _sequenced(
+        monkeypatch,
+        [
+            _submit(),  # download_model(wait=False)
+            _submit(),  # download_model(wait=True): the submit
+            _status("completed"),  #                 ... then its poll
+            _status("completed"),  # download(action="wait")
+            _status("downloading"),  # download(action="status")
+            _status("cancelled"),  # download(action="cancel")
+        ],
+    )
+
+    payloads = [
+        _download_model("https://hf.co/x.safetensors", wait=False),
+        _download_model("https://hf.co/x.safetensors"),
+        server.download(action="wait", download_id=_HANDLE),
+        server.download(action="status", download_id=_HANDLE),
+        server.download(action="cancel", download_id=_HANDLE),
+    ]
+
+    # Subscript, not `.get("download_id") or .get("id")`: the documented key is
+    # simply there, on every one of them.
+    handles = [payload["download_id"] for payload in payloads]
+    assert handles == [_HANDLE] * len(payloads)
+
+    replayed = _sequenced(monkeypatch, [_status("completed")] * (2 * len(handles)))
+    for handle in handles:
+        server.download(action="status", download_id=handle)
+        server.download(action="cancel", download_id=handle)
+    assert [call[2] for call in replayed] == [_HANDLE] * (2 * len(handles))
+
+
+def test_comfy_clis_own_id_survives_alongside_the_documented_name(monkeypatch):
+    """The engine's `id` is KEPT, not renamed — this adds a spelling only."""
+    _sequenced(monkeypatch, [_status("completed")])
+
+    result = server.download(action="wait", download_id=_HANDLE)
+
+    assert result["download_id"] == _HANDLE
+    assert result["id"] == _HANDLE
+
+
+def test_the_timed_out_payload_agrees_with_itself_at_every_level(monkeypatch):
+    """One value, one spelling — the old shape's clearest symptom, closed.
+
+    The envelope's `download_id` is this wrapper's; the `id` nested under
+    `status` is comfy-cli's raw payload passed straight through. Both levels
+    now key the handle `download_id`, so neither can send a caller looking for
+    a key the other one uses.
+    """
+    _sequenced(monkeypatch, [_status("downloading")] * 10)
+    _install_clock(monkeypatch, start=0.0).tick_per_read(10.0)
+
+    result = server.download(action="wait", download_id=_HANDLE)
+
+    assert result["timed_out"] is True
+    assert result["download_id"] == _HANDLE
+    assert result["status"]["download_id"] == _HANDLE
+    assert result["status"]["id"] == _HANDLE
+
+
+def test_the_unsupported_degrade_carries_no_handle(patched_run):
+    """The one download payload that deliberately has NO `download_id`.
+
+    A comfy-cli without the verb group also rejects `--background`, so no id
+    can ever have been minted on it — the degrade's message says exactly that,
+    and hanging a handle-shaped key on it would contradict it.
+    """
+    returncode, stdout, stderr = _NO_DOWNLOAD_STATUS
+    patched_run(stdout, returncode=returncode, stderr=stderr)
+
+    result = server.download(action="status", download_id=_HANDLE)
+
+    assert result["unsupported"] is True
+    assert "download_id" not in result
+
+
+def test_the_legacy_foreground_fallback_carries_no_handle(
+    patched_async_run, legacy_comfy_cli
+):
+    """The OTHER download payload with deliberately no `download_id`.
+
+    A comfy-cli that predates `--background` runs the transfer in the
+    foreground, so nothing is ever detached and no id is minted — the payload
+    is marked `background_unsupported` instead. It never reaches
+    `_with_download_id`, which is exactly why the tool docstring and the
+    handshake hedge their otherwise-universal claim: an agent that subscripts
+    `result["download_id"]` on the strength of an unqualified promise would
+    raise `KeyError` right here.
+    """
+    patched_async_run(
+        '{"type": "envelope", "ok": true, "data": {"saved": "/models/x"}}\n'
+    )
+
+    result = _download_model("https://hf.co/x.safetensors")
+
+    assert result["background_unsupported"] is True
+    assert "download_id" not in result
+
+
+def test_the_handle_echoed_back_is_the_one_the_caller_used(monkeypatch):
+    """When the engine's `id` and the caller's handle DIFFER, the caller's wins.
+
+    Every other fixture here spells both the same, so this is the only case
+    that can tell `_with_download_id`'s unconditional write apart from one that
+    preferred the payload's own `id`. The choice is deliberate, not incidental:
+    `download_id` is documented as the handle you pass BACK, and the caller's
+    spelling is the one comfy-cli demonstrably just resolved, while reading the
+    engine's `id` instead would make the timed-out envelope disagree with
+    itself again — its outer level has no `id` to read, so the two nesting
+    levels would go back to carrying different values for one handle, the exact
+    defect this whole section closes.
+    """
+    caller_handle = "A1B2C3D4E5F6"  # same download, engine spells it lowercase
+    _sequenced(monkeypatch, [_status("completed"), _status("downloading")] * 5)
+
+    terminal = server.download(action="status", download_id=caller_handle)
+    assert terminal["download_id"] == caller_handle
+    assert terminal["id"] == _HANDLE  # comfy-cli's own, untouched beside it
+
+    _install_clock(monkeypatch, start=0.0).tick_per_read(10.0)
+    timed_out = server.download(action="wait", download_id=caller_handle)
+    assert timed_out["timed_out"] is True
+    # BOTH levels carry the caller's spelling — they cannot disagree.
+    assert timed_out["download_id"] == caller_handle
+    assert timed_out["status"]["download_id"] == caller_handle
+    assert timed_out["status"]["id"] == _HANDLE
+
+
+@pytest.mark.parametrize("payload", [None, "starting", 3, ["a1b2c3d4e5f6"]])
+def test_a_non_dict_payload_passes_through_untouched(payload):
+    """A comfy-cli answering with a non-object `data` has nowhere to hang the
+    key, and rewrapping it would change the result shape — the same position
+    the legacy fallback takes on its own non-object payload."""
+    assert server._with_download_id(payload, _HANDLE) is payload

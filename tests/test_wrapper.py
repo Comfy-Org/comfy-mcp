@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 
 import pytest
 from conftest import (
@@ -37,6 +38,7 @@ from conftest import (
     envelope,
     stream_reader,
 )
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from comfy_mcp import argv, clitext, errors, failure_log, server, tcc, textutil
 
@@ -507,6 +509,48 @@ def test_error_envelope_carries_structured_code(patched_run):
     assert excinfo.value.code == "server_not_running"
 
 
+def test_error_envelope_reaches_the_client_and_not_only_the_log(patched_run):
+    """Issue #267: the reason has to survive the SDK's crash/anticipated split.
+
+    MCP Python SDK 2.x forwards a ``ToolError``'s text to the client and drops
+    every other exception's — "the exception's own text stays on the server"
+    (``mcp/server/mcpserver/tools/base.py``). ``MCPServer.call_tool`` re-raises
+    the first as ``ToolError`` and the second as ``UnexpectedToolError``, whose
+    message is only ``Error executing tool <name>``; either way
+    ``_handle_call_tool`` puts ``str(exc)`` into the ``CallToolResult``. So the
+    exception class this raises IS the client's error surface, which is why the
+    negative assertion matters as much as the positive one: while
+    ``ComfyCliError`` was a plain ``RuntimeError``, every failure of this server
+    reached the model as that bare line, with no code, no hint and no way to
+    correct itself.
+    """
+    patched_run(
+        envelope(
+            ok=False,
+            error={
+                "code": "workflow_not_found",
+                "message": "/tmp/missing.json does not exist",
+                "hint": "pass a path to a frontend-format workflow JSON",
+            },
+        ),
+        returncode=1,
+    )
+
+    with pytest.raises(ToolError) as excinfo:
+        asyncio.run(
+            server.mcp.call_tool(
+                "list_workflow_slots", {"workflow_path": "/tmp/missing.json"}
+            )
+        )
+
+    assert not isinstance(excinfo.value, UnexpectedToolError), (
+        "an UnexpectedToolError is the masked one: the client would see only the tool name"
+    )
+    message = str(excinfo.value)
+    assert "workflow_not_found" in message
+    assert "pass a path to a frontend-format workflow JSON" in message
+
+
 def test_error_envelope_carries_its_data_payload(patched_run):
     """A negative verdict that IS a structured report reaches the caller intact.
 
@@ -668,6 +712,76 @@ def test_version_guard_fails_open_on_unparseable_version(monkeypatch):
     assert server._version_checked is True
 
 
+def test_version_guard_fails_open_on_the_unstamped_placeholder(monkeypatch):
+    """comfy-cli's `0.0.0` means "version unknown", so the floor must not refuse it.
+
+    `comfy-cli`'s `pyproject.toml` pins
+    `version = "0.0.0"` until its publish workflow rewrites it from the release
+    tag, so every source install and editable checkout reports `0.0.0` — and
+    `ConfigManager.get_cli_version` returns the same string when the
+    `importlib.metadata` lookup fails outright. `"0.0.0"` parses cleanly, so
+    `(0, 0, 0) < (1, 14, 0)` made this guard fail CLOSED on a build whose version
+    it could not establish, and every tool answered "too old, upgrade" on a
+    checkout that may well have been newer than the floor. The reported
+    workaround was hand-stamping `pyproject.toml` before testing.
+    """
+    monkeypatch.setattr(server, "_version_checked", False)
+    monkeypatch.setattr(server, "_comfy_cli_version", (9, 9, 9))  # a stale read
+    fake, _ = _fake_version("comfy-cli, version 0.0.0")
+    monkeypatch.setattr(server.subprocess, "run", fake)
+
+    server._check_comfy_version()  # no raise
+
+    assert server._version_checked is True
+    # Normalized to the SAME unknown every other reader already fails open on,
+    # rather than a second sentinel each of them would have to learn: a per-verb
+    # floor (`job(action="watch")`) reading `(0, 0, 0)` would refuse the build
+    # the server-wide floor just waved through. It must also clear the stale
+    # tuple above, not keep it.
+    assert server._comfy_cli_version is None
+
+
+def test_version_floor_still_refuses_releases_below_it(monkeypatch):
+    """The `0.0.0` exemption is that tuple and nothing around it.
+
+    `0.0.1` and `0.1.0` are versions somebody could really have published, so
+    they stay refusals — the leniency covers comfy-cli's placeholder, not the
+    whole pre-1.0 range, and a guard that stopped enforcing the floor below 1.0
+    would be a worse bug than the one it fixed.
+    """
+    for below in ("0.0.1", "0.1.0", "1.13.0"):
+        monkeypatch.setattr(server, "_version_checked", False)
+        fake, _ = _fake_version(f"comfy-cli, version {below}")
+        monkeypatch.setattr(server.subprocess, "run", fake)
+        with pytest.raises(server.ComfyCliError, match=r"too old"):
+            server._check_comfy_version()
+
+    assert server._UNSTAMPED_COMFY_CLI == (0, 0, 0)
+
+
+def test_detect_version_reports_the_unstamped_placeholder_as_unknown(monkeypatch):
+    """The second site the unstamped placeholder reaches: the version report.
+
+    `_detect_comfy_cli_version` parses `--version` on its own, so before the fix
+    an unstamped build (a) published `comfy_cli_version: "0.0.0"` in
+    `server_info` — a version the build does not have — and (b) raised
+    "comfy-cli 0.0.0 is older than the required minimum" for any deployment that
+    set `COMFY_CLI_MIN_VERSION`. Unknown takes the documented warn-and-continue
+    path instead.
+    """
+    monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
+    fake, _ = _fake_version("comfy-cli, version 0.0.0")
+    monkeypatch.setattr(server.subprocess, "run", fake)
+
+    assert server._detect_comfy_cli_version() is None
+
+    monkeypatch.setattr(server, "MIN_COMFY_CLI_VERSION", "1.20.0")
+    report = server._check_comfy_cli_version()  # no raise
+
+    assert report["comfy_cli_version"] is None
+    assert any("could not determine" in w for w in report["warnings"])
+
+
 def test_version_guard_fails_open_when_version_errors(monkeypatch):
     """A `comfy --version` that can't be spawned fails OPEN, not closed —
     and a transient spawn error is NOT latched, so a later call re-checks."""
@@ -689,6 +803,620 @@ def test_version_guard_latches_on_timeout(monkeypatch):
     monkeypatch.setattr(server.subprocess, "run", fake)
 
     server._check_comfy_version()  # no raise
+    assert server._version_checked is True
+
+
+def _passing_version_proc() -> subprocess.CompletedProcess:
+    """A `comfy --version` result at the floor, for the interlock tests below."""
+    return subprocess.CompletedProcess(
+        [server.COMFY_BIN, "--version"],
+        0,
+        stdout="comfy-cli, version 1.14.0",
+        stderr="",
+    )
+
+
+def _too_old_version_proc() -> subprocess.CompletedProcess:
+    """A `comfy --version` result below the floor — the guard's refusal case."""
+    return subprocess.CompletedProcess(
+        [server.COMFY_BIN, "--version"],
+        0,
+        stdout="comfy-cli, version 1.11.0",
+        stderr="",
+    )
+
+
+class _CountingLock:
+    """`_VERSION_CHECK_LOCK` that also reports how many callers have queued.
+
+    The herd tests need to know when every caller has SAMPLED
+    `_version_probe_starts`, and the only portable observation point is the
+    `acquire` immediately after it: a caller that has attempted to acquire has
+    necessarily already sampled. That turns the herd tests from "sleep long
+    enough and hope" into a real wait on a real condition — a fake probe holding
+    the lock for a fixed 200ms would still race a thread descheduled past it on
+    a loaded runner, and would race it in the direction that FAILS (a straggler
+    samples the already-bumped counter and probes again).
+
+    That same point is the only place a test can stage state for ONE caller with
+    no wall-clock race at all, so `acquire` also fires a one-shot `on_queue`
+    hook there. It runs in the caller's own thread, after it sampled
+    `_version_probe_starts` and BEFORE its bound starts running — an ordering,
+    not a race the staging thread has to win. `_waiter_that_gives_up` is the
+    user; see it for why that distinction decides whether the test is
+    deterministic. Popped under `_counter` so a herd cannot fire it twice, and
+    called outside that lock so a hook may touch this lock.
+
+    Only the three methods `server` and the tests use are forwarded; anything
+    else is an interlock change that should fail loudly here rather than be
+    silently absorbed by a `__getattr__`.
+    """
+
+    def __init__(self) -> None:
+        self._inner = threading.Lock()
+        self._counter = threading.Lock()
+        self.queued = 0
+        self.on_queue: Callable[[], None] | None = None
+
+    def acquire(self, *args, **kwargs):
+        with self._counter:
+            self.queued += 1
+            hook, self.on_queue = self.on_queue, None
+        if hook is not None:
+            hook()
+        return self._inner.acquire(*args, **kwargs)
+
+    def release(self) -> None:
+        self._inner.release()
+
+    def locked(self) -> bool:
+        return self._inner.locked()
+
+
+@pytest.fixture
+def version_guard(monkeypatch):
+    """Pristine, auto-restored version-guard state for the interlock tests.
+
+    Every one of these globals is process-wide, so without this the suite is
+    order-dependent on them, and a herd test whose thread outlived its join
+    would leave the real `_VERSION_CHECK_LOCK` held for the rest of the session
+    — later guard tests would then hit the acquire bound and pass VACUOUSLY,
+    asserting a fail-open they never probed for. `monkeypatch` restores the real
+    lock untouched no matter what this test's threads did to the substitute.
+    """
+    monkeypatch.setattr(server, "_version_checked", False)
+    monkeypatch.setattr(server, "_VERSION_CHECK_LOCK", _CountingLock())
+    monkeypatch.setattr(server, "_version_probe_starts", 0)
+    monkeypatch.setattr(server, "_version_probe_refusal", None)
+    return server._VERSION_CHECK_LOCK
+
+
+def _spawns_recorded(monkeypatch, outcome):
+    """Patch `_spawn_comfy_version`; `outcome(nth)` supplies the nth result.
+
+    Returns the list the fake appends to, so a test can count actual spawns.
+    """
+    spawns: list[int] = []
+    counter = threading.Lock()
+
+    def fake_spawn() -> subprocess.CompletedProcess:
+        with counter:
+            spawns.append(len(spawns) + 1)
+            nth = len(spawns)
+        return outcome(nth)
+
+    monkeypatch.setattr(server, "_spawn_comfy_version", fake_spawn)
+    return spawns
+
+
+def _release_herd_into_guard(lock, count: int) -> list[BaseException | None]:
+    """Queue ``count`` callers on a HELD lock, then release them together.
+
+    Holding the lock first is what makes the overlap deterministic rather than
+    timing-dependent: no probe can start — and so `_version_probe_starts` cannot
+    move — until every caller has sampled it and blocked. Returns each caller's
+    outcome in start order (the exception it raised, or ``None``), because the
+    spawn count alone does not show that the queued callers got the right answer.
+    """
+    lock.acquire()
+    lock.queued = 0  # this helper's own acquire is not one of the callers
+    outcomes: list[BaseException | None] = [None] * count
+
+    def caller(index: int) -> None:
+        try:
+            server._check_comfy_version()
+        except BaseException as exc:  # noqa: BLE001 - reported, not swallowed
+            outcomes[index] = exc
+
+    threads = [threading.Thread(target=caller, args=(i,)) for i in range(count)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 30
+    while lock.queued < count and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert lock.queued == count  # everyone sampled and queued before any probe
+    lock.release()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)  # no deadlock
+    return outcomes
+
+
+def _herd_inside_an_in_flight_probe(
+    lock, monkeypatch, count: int, verdict
+) -> tuple[list[int], list[BaseException | None]]:
+    """Queue ``count`` callers INSIDE a probe that is already running.
+
+    The other herd helper holds the lock before anything probes, so every caller
+    samples `_version_probe_starts` at its pre-bump value. This one stages the
+    scenario the interlock was actually written for — the startup snapshot probe
+    is already inside its cold `comfy --version` when the tool calls land — where
+    the callers instead sample the ALREADY-bumped value. Returns the spawn log
+    and each caller's outcome, the in-flight prober first.
+    """
+    spawns: list[int] = []
+    counter = threading.Lock()
+    probing = threading.Event()
+    finish = threading.Event()
+
+    def fake_spawn() -> subprocess.CompletedProcess:
+        with counter:
+            spawns.append(len(spawns) + 1)
+            nth = len(spawns)
+        if nth == 1:
+            probing.set()
+            assert finish.wait(timeout=30)
+        return verdict()
+
+    monkeypatch.setattr(server, "_spawn_comfy_version", fake_spawn)
+
+    outcomes: list[BaseException | None] = [None] * (count + 1)
+
+    def caller(index: int) -> None:
+        try:
+            server._check_comfy_version()
+        except BaseException as exc:  # noqa: BLE001 - reported, not swallowed
+            outcomes[index] = exc
+
+    threads = [threading.Thread(target=caller, args=(0,))]
+    threads[0].start()
+    assert probing.wait(timeout=30)  # the first probe is genuinely in flight
+
+    for index in range(1, count + 1):
+        thread = threading.Thread(target=caller, args=(index,))
+        thread.start()
+        threads.append(thread)
+    deadline = time.monotonic() + 30
+    while lock.queued < count + 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert lock.queued == count + 1  # all of them arrived DURING that probe
+
+    finish.set()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)  # no deadlock
+    return spawns, outcomes
+
+
+def test_version_guard_probes_once_for_a_herd_of_racing_first_calls(
+    monkeypatch, version_guard
+):
+    """Concurrent FIRST calls share ONE probe instead of spawning one each.
+
+    The memo alone only dedupes calls arriving after a probe has FINISHED. The
+    real first-call window is a slow one — the startup machine-snapshot probe
+    holds `comfy --version` for a full cold comfy-cli start — and every tool
+    call landing inside it used to read `_version_checked is False` and spawn
+    its own, N racing callers spawning N cold interpreters on exactly the
+    machine least able to afford them.
+    """
+    spawns = _spawns_recorded(monkeypatch, lambda _n: _passing_version_proc())
+
+    outcomes = _release_herd_into_guard(version_guard, 5)
+
+    assert outcomes == [None] * 5
+    assert len(spawns) == 1  # the whole point: one probe, not five
+    assert server._version_checked is True
+    assert not version_guard.locked()
+
+
+def test_version_guard_replays_a_refusal_to_the_herd_it_queued(
+    monkeypatch, version_guard
+):
+    """The queued callers get the too-old refusal itself, not a probe each.
+
+    Refusals are the worst case for a re-probing herd: they never latch, so each
+    woken caller would pay a full cold `comfy --version` only to reach the same
+    conclusion, and on a persistently too-old install that never self-resolves.
+    Each caller must still see the real error — a shared verdict that fell OPEN
+    for the waiters would admit a too-old install for four callers out of five.
+    """
+    spawns = _spawns_recorded(monkeypatch, lambda _n: _too_old_version_proc())
+
+    outcomes = _release_herd_into_guard(version_guard, 5)
+
+    assert len(spawns) == 1  # one probe for the whole herd, not five in a row
+    assert len(outcomes) == 5
+    for outcome in outcomes:
+        assert isinstance(outcome, server.ComfyCliError)
+        assert "too old" in str(outcome)
+    assert server._version_checked is False  # a too-old refusal never latches
+    assert not version_guard.locked()
+
+
+def test_version_guard_gives_each_waiter_a_distinct_refusal_object(
+    monkeypatch, version_guard
+):
+    """Replay rebuilds the error per caller rather than sharing one instance.
+
+    Re-raising a single exception from many threads mutates it: every `raise`
+    appends to `__traceback__` and sets `__context__` to whatever that thread
+    was handling, chaining an unrelated request's error — and its frame locals —
+    onto a process-global object that outlives the call.
+    """
+    _spawns_recorded(monkeypatch, lambda _n: _too_old_version_proc())
+
+    outcomes = _release_herd_into_guard(version_guard, 5)
+
+    assert len({id(outcome) for outcome in outcomes}) == 5
+    assert all(outcome.__context__ is None for outcome in outcomes)
+
+
+def test_version_guard_does_not_share_a_fail_open_with_the_herd(
+    monkeypatch, version_guard
+):
+    """A transient spawn failure fails open for THAT caller, not for the herd.
+
+    Its branch is documented as failing open "for THIS call": the failure is
+    transient, so the next probe is likely to get past it, and sharing the
+    fail-open would send the whole herd unguarded into exactly the cryptic
+    errors this guard exists to translate. So a queued caller with no refusal to
+    replay probes for itself — and that probe's success latches for everyone
+    behind it, which is what keeps the re-probing bounded here even though it is
+    unbounded on a persistently refusing install.
+    """
+
+    def outcome(nth: int) -> subprocess.CompletedProcess:
+        if nth == 1:
+            raise OSError("boom")
+        return _passing_version_proc()
+
+    spawns = _spawns_recorded(monkeypatch, outcome)
+
+    outcomes = _release_herd_into_guard(version_guard, 5)
+
+    assert outcomes == [None] * 5
+    assert len(spawns) == 2  # the transient failure, then one success for the rest
+    assert server._version_checked is True
+    assert not version_guard.locked()
+
+
+def test_version_guard_does_not_replay_a_probe_that_predates_the_caller(
+    monkeypatch, version_guard
+):
+    """A caller that arrives mid-probe re-checks; it does not inherit the verdict.
+
+    This is the upgrade-and-retry promise the refusing branches exist to keep.
+    An operator whose comfy-cli is too old upgrades it WHILE a probe is in
+    flight and retries; that retry began after the probe did, so the probe never
+    saw the upgrade and its refusal is not an answer to the retry's question.
+    Bumping the counter at probe START rather than at completion is what
+    distinguishes the two — on completion-bump this caller replays the stale
+    refusal.
+    """
+    probing = threading.Event()
+    finish = threading.Event()
+
+    def outcome(nth: int) -> subprocess.CompletedProcess:
+        if nth == 1:
+            probing.set()
+            assert finish.wait(timeout=30)
+            return _too_old_version_proc()  # the pre-upgrade install
+        return _passing_version_proc()  # the upgrade, seen by a fresh probe
+
+    spawns = _spawns_recorded(monkeypatch, outcome)
+
+    first: list[BaseException | None] = [None]
+
+    def in_flight() -> None:
+        try:
+            server._check_comfy_version()
+        except BaseException as exc:  # noqa: BLE001 - reported, not swallowed
+            first[0] = exc
+
+    holder = threading.Thread(target=in_flight)
+    holder.start()
+    assert probing.wait(timeout=30)  # the probe is genuinely in flight...
+
+    retry: list[BaseException | None] = [None]
+
+    def upgraded_retry() -> None:
+        try:
+            server._check_comfy_version()
+        except BaseException as exc:  # noqa: BLE001 - reported, not swallowed
+            retry[0] = exc
+
+    late = threading.Thread(target=upgraded_retry)
+    late.start()
+    deadline = time.monotonic() + 30
+    while version_guard.queued < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert version_guard.queued == 2  # ...and the retry arrived after it started
+
+    finish.set()
+    holder.join(timeout=30)
+    late.join(timeout=30)
+    assert not holder.is_alive() and not late.is_alive()
+
+    assert isinstance(first[0], server.ComfyCliError)  # the pre-upgrade caller
+    assert retry[0] is None  # the retry saw the upgrade rather than the refusal
+    assert len(spawns) == 2
+    assert server._version_checked is True
+
+
+def test_version_guard_bounds_a_herd_that_lands_inside_an_in_flight_probe(
+    monkeypatch, version_guard
+):
+    """The mid-probe herd costs TWO probes, not one per caller.
+
+    This is the production shape the interlock was written for, and the one the
+    other herd tests cannot stage: the callers arrive while the startup snapshot
+    probe is already inside its cold `comfy --version`, so they sample an
+    ALREADY-bumped `_version_probe_starts` and none of them may replay the
+    verdict of a probe that predates them — that refusal to replay is the
+    upgrade-and-retry promise, pinned next door.
+
+    What keeps that from degenerating into a probe per caller is that the FIRST
+    waiter's own probe starts after every one of the others arrived, so its
+    verdict is a legitimate answer to their question and they replay it. The
+    cost is therefore one re-probe per generation of arrivals, not one per
+    caller: two probes here for six callers, whatever the herd's size. Asserting
+    the exact count is the point — a change that made this N would restore the
+    serialization the lock exists to remove, while still passing every other
+    test in this group.
+    """
+    spawns, outcomes = _herd_inside_an_in_flight_probe(
+        version_guard, monkeypatch, 5, _too_old_version_proc
+    )
+
+    assert len(spawns) == 2  # the in-flight probe + ONE re-probe for the herd
+    assert len(outcomes) == 6
+    for outcome in outcomes:
+        # Bounded is not enough on its own: every caller still gets the real
+        # refusal, since a shared fail-open would admit a too-old install.
+        assert isinstance(outcome, server.ComfyCliError)
+        assert "too old" in str(outcome)
+    assert server._version_checked is False  # a too-old refusal never latches
+    assert not version_guard.locked()
+
+
+def _waiter_that_gives_up(lock, before_timeout) -> BaseException | None:
+    """Run one caller against a HELD lock, mutating state before it gives up.
+
+    `before_timeout()` fires from `_CountingLock.on_queue` — inside the caller's
+    OWN acquire, after it sampled `_version_probe_starts` and before its bound
+    starts running — so a test stages exactly what the caller finds when that
+    bound expires. Returns what the caller raised, or ``None``.
+
+    Staging it from this thread instead would be a race the stager has to WIN:
+    it can only observe that the caller queued, and every way to observe that
+    (a poll, an event) lands some time after the caller's clock already started.
+    Lose that race and the caller times out reading `_version_probe_starts`
+    unchanged, takes the wedge branch, and latches open — the very outcome both
+    callers of this helper assert against, so the failure is a false one. The
+    hook removes the clock from the question: the mutation is ORDERED before the
+    wait, so `_VERSION_LOCK_WAIT_S` can stay small enough to keep these tests
+    fast without buying determinism in seconds of slack.
+    """
+    outcome: list[BaseException | None] = [None]
+
+    def caller() -> None:
+        try:
+            server._check_comfy_version()
+        except BaseException as exc:  # noqa: BLE001 - reported, not swallowed
+            outcome[0] = exc
+
+    lock.acquire()
+    try:
+        lock.queued = 0  # this helper's own acquire is not the caller's
+        lock.on_queue = before_timeout
+        thread = threading.Thread(target=caller)
+        thread.start()
+        thread.join(timeout=30)
+        assert not thread.is_alive()
+        assert lock.queued == 1  # it really did sample, queue, and give up
+        assert lock.on_queue is None  # ...and the staging really did fire
+    finally:
+        lock.on_queue = None
+        lock.release()
+    return outcome[0]
+
+
+def test_version_guard_does_not_latch_open_when_it_only_lost_the_race(
+    monkeypatch, version_guard
+):
+    """Contention alone must never disable the version floor for the process.
+
+    The acquire bound measures total QUEUE time, not one holder's probe, and
+    `threading.Lock` grants no fairness — so a caller can exhaust it against a
+    chain of perfectly in-cap probes, or be starved by later arrivals, with
+    nothing wedged anywhere. Latching there would permanently disable the guard
+    on a machine whose comfy-cli may well be too old, on nothing but load. The
+    wedge is the case where NO probe started in all that time, and only it
+    latches.
+
+    Here a probe both started and refused while the caller waited, so the caller
+    is handed that refusal — it started after the caller arrived, which is the
+    same freshness test the in-lock replay applies.
+    """
+    monkeypatch.setattr(server, "_VERSION_LOCK_WAIT_S", 0.05)
+    spawns = _spawns_recorded(monkeypatch, lambda _n: _passing_version_proc())
+
+    def probe_ran_and_refused() -> None:
+        server._version_probe_starts += 1
+        server._version_probe_refusal = "comfy-cli 1.11.0 is too old"
+
+    outcome = _waiter_that_gives_up(version_guard, probe_ran_and_refused)
+
+    assert isinstance(outcome, server.ComfyCliError)
+    assert "too old" in str(outcome)
+    assert server._version_checked is False  # NOT latched: nothing was wedged
+    assert spawns == []  # it never got in, so it never probed
+
+
+def test_version_guard_fails_open_unlatched_when_it_loses_with_no_verdict(
+    monkeypatch, version_guard
+):
+    """Losing the race with no refusal to inherit fails open for THAT call only.
+
+    The sibling of the test above, for the interleaving where the probes that
+    ran left nothing to replay (they failed open, or a later one cleared the
+    slot as it started). The caller has no verdict, so it falls open — but still
+    does not latch, because the give-up was contention rather than a wedge. The
+    next call re-checks, which is what keeps a busy first second from costing
+    the guard permanently.
+    """
+    monkeypatch.setattr(server, "_VERSION_LOCK_WAIT_S", 0.05)
+    spawns = _spawns_recorded(monkeypatch, lambda _n: _passing_version_proc())
+
+    def probe_ran_and_left_nothing() -> None:
+        server._version_probe_starts += 1
+
+    outcome = _waiter_that_gives_up(version_guard, probe_ran_and_left_nothing)
+
+    assert outcome is None  # failed open
+    assert server._version_checked is False  # ...but did not latch
+    assert spawns == []
+
+    server._check_comfy_version()  # so the very next call still probes
+    assert len(spawns) == 1
+    assert server._version_checked is True
+
+
+def test_version_guard_does_not_replay_a_refusal_that_carries_more_than_a_message(
+    monkeypatch, version_guard
+):
+    """A structured verdict is re-probed rather than replayed lossily.
+
+    The replay rebuilds the error from a stored string, which is lossless only
+    because every refusal reachable today is a message-only `ComfyCliError`.
+    Nothing about the class enforces that, so `_replayable_refusal` checks it:
+    a verdict carrying `code`/`data`/`returncode` is not offered for replay, and
+    the callers behind it re-probe instead of receiving a copy with those fields
+    silently dropped. The cost of that fallback is a redundant cold start — time,
+    not correctness — which is what the guard did before the interlock existed.
+    """
+    probes: list[int] = []
+
+    def structured_refusal() -> None:
+        probes.append(len(probes) + 1)
+        raise server.ComfyCliError("engine said no", code="some_future_code")
+
+    monkeypatch.setattr(server, "_probe_comfy_version", structured_refusal)
+
+    outcomes = _release_herd_into_guard(version_guard, 3)
+
+    assert len(probes) == 3  # each caller re-derived it rather than replaying
+    for outcome in outcomes:
+        assert isinstance(outcome, server.ComfyCliError)
+        assert outcome.code == "some_future_code"  # the fields survive
+    assert server._version_probe_refusal is None  # never offered for replay
+
+
+def test_replayable_refusal_accepts_only_a_bare_message(monkeypatch):
+    """The predicate itself: message-only in, message out; anything else `None`."""
+    assert server._replayable_refusal(server.ComfyCliError("too old")) == "too old"
+
+    for structured in (
+        server.ComfyCliError("x", code="c"),
+        server.ComfyCliError("x", no_envelope=True),
+        server.ComfyCliError("x", returncode=2),
+        server.ComfyCliError("x", timed_out=True),
+        server.ComfyCliError("x", data={"valid": False}),
+        server.ComfyCliError("x", "y"),  # more than one arg: str() reshapes it
+        server.ComfyCliError(),  # no message at all
+    ):
+        assert server._replayable_refusal(structured) is None
+
+
+def test_version_guard_latches_open_when_the_lock_holder_overruns(
+    monkeypatch, version_guard
+):
+    """A holder wedged past the probe's cap costs the process ONE stall, not one each.
+
+    `_spawn_comfy_version` caps its subprocess, but the cap is not a guarantee:
+    on Windows the post-`kill()` `communicate()` blocks until a leaked
+    grandchild closes the inherited handles. An unbounded acquire would promote
+    the guard's historically per-call worst case into a process-wide hang. The
+    bound alone is not enough either — without latching, every later
+    `_run_comfy` would re-pay the full bound forever, which is worse than the
+    pre-lock behavior where whichever caller timed out first latched open for
+    everyone. So giving up latches, exactly as the `TimeoutExpired` branch does.
+    """
+    monkeypatch.setattr(server, "_VERSION_LOCK_WAIT_S", 0.05)
+    spawns = _spawns_recorded(monkeypatch, lambda _n: _passing_version_proc())
+
+    version_guard.acquire()  # a holder that never gives the lock back
+    try:
+        server._check_comfy_version()  # returns instead of blocking forever
+        assert spawns == []  # it never got in, so it never probed
+        assert server._version_checked is True  # ...and latched open for the rest
+
+        server._check_comfy_version()  # a later call: no second full-bound stall
+        assert spawns == []
+    finally:
+        version_guard.release()
+
+
+def test_version_guard_lock_does_not_latch_a_transient_failure(
+    monkeypatch, version_guard
+):
+    """The interlock serializes the probe; it must not change WHICH verdicts latch.
+
+    A transient spawn error still fails OPEN without latching, so the very next
+    call re-probes — the branch most at risk of being accidentally swallowed by
+    a "we already ran it" early return added under the lock.
+    """
+
+    def outcome(nth: int) -> subprocess.CompletedProcess:
+        if nth == 1:
+            raise OSError("boom")
+        return _passing_version_proc()
+
+    spawns = _spawns_recorded(monkeypatch, outcome)
+
+    server._check_comfy_version()  # no raise
+    assert server._version_checked is False  # transient error still not latched
+    assert len(spawns) == 1
+    assert not version_guard.locked()
+
+    server._check_comfy_version()  # re-probes rather than returning the memo
+    assert len(spawns) == 2
+    assert server._version_checked is True
+
+
+def test_version_guard_releases_the_lock_when_a_verdict_raises(
+    monkeypatch, version_guard
+):
+    """A raising verdict must leave the lock free, not wedge every later call.
+
+    Two of the guard's branches — a too-old version and a TCC-denied start —
+    raise from INSIDE the locked region, and neither latches, so the next call
+    is expected to take the lock again. If the raise leaked the lock, the first
+    upgrade-and-retry in the same process would stall for the acquire bound and
+    then latch open instead of re-checking; the `finally` prevents that.
+    """
+    _spawns_recorded(
+        monkeypatch,
+        lambda nth: _too_old_version_proc() if nth == 1 else _passing_version_proc(),
+    )
+
+    with pytest.raises(server.ComfyCliError, match="too old"):
+        server._check_comfy_version()
+    assert not version_guard.locked()
+    assert server._version_checked is False
+
+    server._check_comfy_version()  # the upgraded install: re-checked, not wedged
     assert server._version_checked is True
 
 
@@ -1658,6 +2386,25 @@ def test_validate_workflow_returns_results_for_valid(patched_run):
     assert calls[0]["cmd"][4:] == ["validate", "--workflow", "wf.json"]
 
 
+def test_validate_workflow_forwards_object_info_path(patched_run):
+    """A saved catalog reaches comfy-cli through its existing `--input` option."""
+    calls = patched_run(
+        {"type": "envelope", "ok": True, "data": {"valid": True, "nodes": 7}}
+    )
+
+    assert server.validate_workflow("wf.json", "catalog.json") == {
+        "valid": True,
+        "nodes": 7,
+    }
+    assert calls[0]["cmd"][4:] == [
+        "validate",
+        "--workflow",
+        "wf.json",
+        "--input",
+        "catalog.json",
+    ]
+
+
 def test_validate_workflow_raises_with_error_code(patched_run):
     """A failure with NO report payload keeps raising comfy-cli's error code.
 
@@ -2081,43 +2828,49 @@ def test_validate_workflow_does_not_mutate_the_engine_payload(patched_run):
 # always-polls-once, caps-each-poll, gives-full-budget,
 # deadline-poll-timeout-as-timed-out, the three reraise cases,
 # sleeps-the-shared-poll-interval) moved to tests/test_jobs.py as
-# `job(action="wait")`. Several were rewritten there to call
-# `_poll_until_terminal` directly rather than scripting `time.monotonic()`
-# through the tool: `job` now off-loads the "wait" branch onto a REAL
-# `anyio.to_thread.run_sync` worker thread (R2), and that thread hand-off
-# itself reads the process-global `time.monotonic()` — a scripted fake that
-# stops ADVANCING (a fixed final value, or `StopIteration`) livelocks the
-# hand-off, since it never observes time moving and never signals the
-# coroutine that the thread is done. See test_jobs.py's module docstring and
-# `test_job_wait_clamps_an_oversized_timeout`'s docstring for the confirmed
-# repro.
+# `job(action="wait")`. The one-poll-minimum / per-poll-budget / re-raise
+# invariants are exercised by calling the SYNC `_poll_until_terminal` directly
+# there, scripting `time.monotonic()` with no event loop or thread to perturb
+# the clock; `job(action="wait")` itself now runs the cancellable async twin
+# `_poll_until_terminal_async`. See test_jobs.py's module docstring.
 
 
-def test_the_two_bounded_polls_run_on_one_shared_loop(monkeypatch):
-    """`job(action="wait")` and `_poll_download` both route through the shared loop.
+def test_the_two_bounded_polls_share_one_loop_across_the_sync_async_twins(monkeypatch):
+    """`job(action="wait")` and `_poll_download` route through the twin loops.
 
     The two ran statement-for-statement identical loops — the one-poll minimum,
     the per-poll budget cap, the three-clause re-raise — and drifted apart in the
-    only place they were spelled twice. Re-inlining either one is what this
-    guards against; the loop's own behavior is covered by the tests around it.
+    only place they were spelled twice. The cancellation migration split that
+    into a sync/async TWIN pair (`_poll_until_terminal` / `_async`), so this now
+    pins that each caller reaches its twin with the identical argv, predicate and
+    extra-key contract — re-inlining or crossing either wiring is what it guards.
     """
-    calls: list[tuple[tuple, dict]] = []
+    async_calls: list[tuple[tuple, dict]] = []
+    sync_calls: list[tuple[tuple, dict]] = []
 
-    def fake_poll(*args, **kwargs):
-        calls.append((args, kwargs))
+    async def fake_poll_async(*args, **kwargs):
+        async_calls.append((args, kwargs))
         return {"status": "completed"}
 
+    def fake_poll(*args, **kwargs):
+        sync_calls.append((args, kwargs))
+        return {"status": "completed"}
+
+    monkeypatch.setattr(server, "_poll_until_terminal_async", fake_poll_async)
     monkeypatch.setattr(server, "_poll_until_terminal", fake_poll)
 
     asyncio.run(server.job(action="wait", prompt_id="pid", timeout_seconds=25.0))
     server._poll_download("a1b2c3d4e5f6", 25.0)
 
-    assert calls[0][0] == ("jobs", "status", "pid")
-    assert calls[0][1]["is_terminal"] is server._is_terminal
-    assert "timed_out_extra" not in calls[0][1]  # jobs add no extra key
-    assert calls[1][0] == ("model", "download-status", "a1b2c3d4e5f6")
-    assert calls[1][1]["is_terminal"] is server._is_download_terminal
-    assert calls[1][1]["timed_out_extra"] == {"download_id": "a1b2c3d4e5f6"}
+    # job(action="wait") -> the CANCELLABLE async twin, with the jobs-status cap.
+    assert async_calls[0][0] == ("jobs", "status", "pid")
+    assert async_calls[0][1]["is_terminal"] is server._is_terminal
+    assert "timed_out_extra" not in async_calls[0][1]  # jobs add no extra key
+    assert async_calls[0][1]["stdout_cap"] == server._JOB_STATUS_STDOUT_MAX_CHARS
+    # _poll_download -> the sync loop (the sync `download` tool depends on it).
+    assert sync_calls[0][0] == ("model", "download-status", "a1b2c3d4e5f6")
+    assert sync_calls[0][1]["is_terminal"] is server._is_download_terminal
+    assert sync_calls[0][1]["timed_out_extra"] == {"download_id": "a1b2c3d4e5f6"}
 
 
 def test_the_shared_poll_puts_its_extra_keys_before_the_status(monkeypatch):
@@ -2141,7 +2894,11 @@ def test_the_shared_poll_puts_its_extra_keys_before_the_status(monkeypatch):
     assert result == {
         "timed_out": True,
         "download_id": "a1b2c3d4e5f6",
-        "status": {"status": "running"},
+        # `_poll_download` keys the handle on the NESTED payload too, so the
+        # two levels of this envelope cannot spell the same value differently
+        # — see `_with_download_id`. It is added without disturbing the key
+        # order this test exists to pin.
+        "status": {"status": "running", "download_id": "a1b2c3d4e5f6"},
     }
 
 
@@ -2205,7 +2962,8 @@ def test_the_shared_poll_still_takes_an_expired_bound(monkeypatch, timeout_secon
     assert server._poll_download("a1b2c3d4e5f6", timeout_seconds) == {
         "timed_out": True,
         "download_id": "a1b2c3d4e5f6",
-        "status": {"status": "running"},
+        # The nested payload carries the handle under the documented name too.
+        "status": {"status": "running", "download_id": "a1b2c3d4e5f6"},
     }
 
 
@@ -2290,6 +3048,83 @@ def test_fetch_outputs_wraps_comfy_download(patched_run):
     assert calls[0]["env"]["COMFY_WHERE"] == "local"
 
 
+def test_fetch_outputs_omitted_out_dir_passes_no_dash_o(patched_run):
+    """No `out_dir` means no `-o`, so comfy-cli resolves the destination.
+
+    This tool used to REQUIRE `out_dir`, which made it stricter than the
+    command it wraps: `comfy download` resolves a project-aware default, and a
+    caller who had configured one still had to name a path on every call. The
+    passthrough is to leave the option off the argv entirely rather than to
+    reproduce comfy-cli's resolution here.
+    """
+    calls = patched_run(envelope(data={"files": []}))
+
+    server.fetch_outputs("pid")
+
+    cmd = calls[0]["cmd"]
+    assert cmd[1:4] == ["--json", "--where", "local"]
+    assert cmd[4:] == ["download", "pid"]
+    assert "-o" not in cmd
+
+
+@pytest.mark.parametrize("bad_id", ["--help", "-o", "", "p\x001"])
+def test_fetch_outputs_omitted_out_dir_still_guards_the_prompt_id(no_spawn, bad_id):
+    """Skipping the `out_dir` guards must not skip the id's.
+
+    The leading-dash case is the one that got sharper rather than softer: with
+    no `-o` on the argv, a dash-led id is now the FIRST option-shaped token
+    comfy-cli sees.
+    """
+    with pytest.raises(server.ComfyCliError, match="prompt_id"):
+        server.fetch_outputs(bad_id)
+
+
+def test_fetch_outputs_scopes_inline_media_to_the_reported_dir(patched_run, tmp_path):
+    """With no `out_dir`, the manifest is scoped by the payload's own `out_dir`.
+
+    comfy-cli reports the directory it resolved and wrote to, and has carried
+    that field since 1.14.0 — this server's floor — so the inline manifest is
+    read off the payload instead of guessing at a default this server does not
+    own.
+    """
+    written = tmp_path / "resolved"
+    written.mkdir()
+    (written / "gen.png").write_bytes(b"\x89PNG" + b"\x00" * 64)
+    patched_run(
+        envelope(
+            data={
+                "out_dir": str(written),
+                "files": [{"path": str(written / "gen.png")}],
+            }
+        )
+    )
+
+    result = server.fetch_outputs("pid", inline_images=True)
+
+    media = result.structured_content["media"]
+    assert [os.path.basename(entry["path"]) for entry in media] == ["gen.png"]
+
+
+def test_fetch_outputs_inline_media_skipped_when_the_dir_is_unknowable(
+    patched_run, tmp_path, monkeypatch
+):
+    """No `out_dir` argument and none in the payload: return metadata, not a guess.
+
+    `_collect_output_media` needs a containing directory to reject a same-named
+    file in this process's CWD, so with nothing to scope to the honest result is
+    the download's own metadata rather than a manifest built against the wrong
+    directory.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "gen.png").write_bytes(b"\x89PNG" + b"\x00" * 64)
+    patched_run(envelope(data={"files": [{"path": "gen.png"}]}))
+
+    result = server.fetch_outputs("pid", inline_images=True)
+
+    # The plain payload, not a `CallToolResult` carrying a media manifest.
+    assert result == {"files": [{"path": "gen.png"}]}
+
+
 def test_fetch_outputs_url_only_appends_flag(patched_run):
     """url_only=True adds --url-only so comfy emits URLs without downloading bytes."""
     calls = patched_run(envelope(data={"urls": []}))
@@ -2335,6 +3170,7 @@ def test_server_instructions_document_the_argument_naming_convention():
 
     for argument in (
         "workflow_path",
+        "media_path",
         "out_path",
         "out_dir",
         "name",
@@ -2353,9 +3189,12 @@ def test_tool_arguments_follow_the_naming_convention():
     outlier this test was written alongside). Clients introspect these schemas
     fresh each session, so the schema IS the contract.
     """
+    tool_parameters = {
+        tool.name: tool.parameters for tool in server.mcp._tool_manager.list_tools()
+    }
     schemas = {
-        tool.name: tool.parameters.get("properties", {})
-        for tool in server.mcp._tool_manager.list_tools()
+        name: parameters.get("properties", {})
+        for name, parameters in tool_parameters.items()
     }
 
     # Every tool that consumes a workflow FILE names it `workflow_path`.
@@ -2368,8 +3207,14 @@ def test_tool_arguments_follow_the_naming_convention():
     ):
         assert "workflow_path" in schemas[name]
 
+    # A saved node catalog has one spelling across both tools that consume it.
+    for name in ("nodes", "validate_workflow"):
+        assert "object_info_path" in schemas[name]
+        assert schemas[name]["object_info_path"].get("default") == ""
+        assert "object_info_path" not in tool_parameters[name].get("required", [])
+
     # Output file -> `out_path`; output directory -> `out_dir`.
-    for name in ("fetch_template", "partner_generate"):
+    for name in ("fetch_template", "partner_generate", "preview_media"):
         assert "out_path" in schemas[name]
     for name in ("fetch_outputs", "vary_workflow"):
         assert "out_dir" in schemas[name]
@@ -3382,40 +4227,7 @@ def test_run_workflow_stream_works_without_ctx(patched_stream):
 # The `watch_job`-specific tests (streams-progress, stream-error-envelope,
 # times-out-returns-payload, times-out-without-ctx, rejects-unusable-id,
 # rejects-embedded-nul, clamps-oversized-timeout, rejects-bad-timeout) moved
-# to tests/test_jobs.py as `job(action="watch")`. `_BlockingProc` below stays
-# — it is still used by `test_run_workflow_timeout_error_includes_snapshot_and_hint`
-# and `_BlockingProcWithStderr`.
-
-
-class _BlockingProc:
-    """A fake child whose stdout yields ``first_lines`` then blocks (forces a timeout).
-
-    ``returncode`` starts None (the child is running) so the timeout handler's
-    kill actually fires; carries no ``pid`` so the kill takes the ``proc.kill()``
-    fallback rather than signalling a made-up group. See conftest's ``_FakeProc``.
-    """
-
-    def __init__(self, cmd, first_lines):
-        self.cmd = cmd
-        self._lines = [line.encode("utf-8") for line in first_lines]
-        self.stdout = self  # the reader protocol lives on the proc itself
-        self.stderr = stream_reader("")
-        self.returncode = None
-        self.killed = False
-
-    async def readuntil(self, separator=b"\n"):
-        if self._lines:
-            return self._lines.pop(0)
-        # Outlives the test's tiny timeout, so the envelope never arrives.
-        await asyncio.sleep(1.0)
-        raise asyncio.IncompleteReadError(b"", None)
-
-    async def wait(self):
-        self.returncode = 0
-        return self.returncode
-
-    def kill(self):
-        self.killed = True
+# to tests/test_jobs.py as `job(action="watch")`.
 
 
 def test_run_workflow_wait_false_uses_plain_json_no_stream(monkeypatch):
@@ -4063,28 +4875,12 @@ def test_sync_non_timeout_failure_still_reaps_the_child(patched_run):
     assert calls[0]["proc"].killed is True
 
 
-class _BlockingProcWithStderr(_BlockingProc):
-    """A blocking child fake that also carries buffered stderr (a crashed traceback)."""
-
-    def __init__(self, cmd, first_lines, stderr_text):
-        super().__init__(cmd, first_lines)
-        self.stderr = stream_reader(stderr_text)
-
-
-def test_streaming_timeout_surfaces_stdout_and_stderr_tails(monkeypatch):
+def test_streaming_timeout_surfaces_stdout_and_stderr_tails(blocking_stream):
     """A raising streaming timeout appends the NDJSON stdout tail and the child's stderr tail."""
     queued = json.dumps({"type": "queued", "nodes": [{"node_id": "1"}]})
-    procs: list[_BlockingProcWithStderr] = []
-
-    async def fake_exec(*cmd, stdout, stderr, env, **kwargs):
-        proc = _BlockingProcWithStderr(
-            cmd, [queued + "\n"], "Traceback ...\nUnicodeEncodeError: boom"
-        )
-        procs.append(proc)
-        return proc
-
-    monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
-    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    procs = blocking_stream(
+        [queued + "\n"], stderr_text="Traceback ...\nUnicodeEncodeError: boom"
+    )
 
     with pytest.raises(server.ComfyCliError) as exc:
         asyncio.run(
@@ -4099,18 +4895,10 @@ def test_streaming_timeout_surfaces_stdout_and_stderr_tails(monkeypatch):
     assert procs[0].killed  # child cleaned up
 
 
-def test_streaming_timeout_stdout_tail_is_bounded(monkeypatch):
+def test_streaming_timeout_stdout_tail_is_bounded(blocking_stream):
     """Even a chatty streaming child cannot inflate the raised message past the tail bound."""
     noisy = [("x" * 100 + "\n") for _ in range(50)]  # 5000+ chars of NDJSON
-    procs: list[_BlockingProcWithStderr] = []
-
-    async def fake_exec(*cmd, stdout, stderr, env, **kwargs):
-        proc = _BlockingProcWithStderr(cmd, noisy, "")
-        procs.append(proc)
-        return proc
-
-    monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
-    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    blocking_stream(noisy)
 
     with pytest.raises(server.ComfyCliError) as exc:
         asyncio.run(
@@ -4124,6 +4912,291 @@ def test_streaming_timeout_stdout_tail_is_bounded(monkeypatch):
     assert len(expected_tail) == 500
     assert expected_tail in msg
     assert "".join(noisy).strip() not in msg  # the full blob never made it in
+
+
+# --- The handle a streaming timeout must not swallow ------------------------
+#
+# Killing our comfy-cli child at the deadline stops the WATCHER, never the job
+# ComfyUI already accepted. So whichever way a streaming timeout ends, the
+# `prompt_id` the stream reported has to come back with it — in prose for the
+# raising callers (a ComfyCliError reaches the client as text), as DATA for the
+# one that asked for `timeout_returns_handle`.
+
+_HANDLE = "11111111-2222-3333-4444-555555555555"
+_QUEUED_WITH_HANDLE = json.dumps(
+    {
+        "schema": "event/1",
+        "type": "queued",
+        "prompt_id": _HANDLE,
+        "nodes": [{"id": "1"}],
+    }
+)
+
+
+def test_streaming_timeout_message_names_the_prompt_id(blocking_stream):
+    """The raised timeout names the submitted job, so it can still be recovered."""
+    blocking_stream([_QUEUED_WITH_HANDLE + "\n"])
+
+    with pytest.raises(server.ComfyCliError) as exc:
+        asyncio.run(
+            server._run_comfy_streaming("run", "--workflow", "wf.json", timeout=0.25)
+        )
+
+    msg = str(exc.value)
+    assert _HANDLE in msg
+    assert "already submitted" in msg  # ... and that it was not cancelled
+    assert 'job(action="cancel")' in msg
+    assert "wait=False" in msg  # the existing pointer at the non-blocking shape
+
+
+def test_streaming_timeout_returns_the_handle_only_when_asked(blocking_stream):
+    """`timeout_returns_handle` is what turns the expiry into a payload.
+
+    Without it the deadline stays a `ComfyCliError` — `run_workflow` /
+    `run_template` document that contract and their callers branch on it.
+    """
+    blocking_stream([_QUEUED_WITH_HANDLE + "\n"])
+
+    result = asyncio.run(
+        server._run_comfy_streaming(
+            "run-template",
+            "some_template",
+            timeout=0.25,
+            timeout_returns_handle=True,
+        )
+    )
+
+    assert result["timed_out"] is True
+    assert result["prompt_id"] == _HANDLE
+    assert _HANDLE in result["note"]
+
+
+def test_streaming_timeout_handle_payload_needs_a_submitted_job(blocking_stream):
+    """No `prompt_id` reported means no job to hand back — it stays an error.
+
+    A deadline reached before the submit (ComfyUI down, a stalled fetch) has
+    nothing to poll, so answering with a successful `timed_out` payload would
+    invent a job the caller could never find.
+    """
+    preflight = json.dumps({"schema": "event/1", "type": "converted", "node_count": 1})
+    blocking_stream([preflight + "\n"])
+
+    with pytest.raises(server.ComfyCliError) as exc:
+        asyncio.run(
+            server._run_comfy_streaming(
+                "run-template",
+                "some_template",
+                timeout=0.25,
+                timeout_returns_handle=True,
+            )
+        )
+
+    assert "already submitted as prompt_id" not in str(exc.value)
+
+
+def test_streaming_bounded_tail_payload_is_unchanged(blocking_stream):
+    """`raise_on_timeout=False` (the `job(action="watch")` tail) keeps its shape.
+
+    The caller of a watch already HAS the prompt_id — it passed it in — so the
+    new key must not appear there and change a payload other tools parse.
+    """
+    blocking_stream([_QUEUED_WITH_HANDLE + "\n"])
+
+    result = asyncio.run(
+        server._run_comfy_streaming(
+            "jobs", "watch", _HANDLE, timeout=0.25, raise_on_timeout=False
+        )
+    )
+
+    assert result == {
+        "timed_out": True,
+        "events_seen": 1,
+        "status": {
+            "progress": 0.0,
+            "total": 1.0,
+            "nodes_done": 0,
+            "events_seen": 1,
+        },
+    }
+
+
+# --- The OTHER deadline: comfy-cli's own per-event `--timeout` ---------------
+#
+# `_run_template_argv` LOWERS the engine's `--timeout` to the caller's budget, so
+# the engine's deadline is the one that fires first on any gap between events
+# longer than that budget — a cold multi-GB checkpoint load, exactly the
+# slow-hardware case the handle exists for. It arrives as a `ws_timeout` error
+# envelope (comfy-cli's `WebSocketTimeoutException` handler) carrying no
+# `prompt_id`, so unwrapping it raised and the handle was lost — the parent
+# `asyncio.wait_for` branch above never ran. Same event to the caller, same
+# answer.
+
+
+def _engine_error_stream(code: str, message: str) -> str:
+    """`queued` (so a handle is latched) + comfy-cli's own error envelope."""
+    return (
+        _QUEUED_WITH_HANDLE
+        + "\n"
+        + json.dumps(
+            {
+                "schema": "envelope/1",
+                "type": "envelope",
+                "ok": False,
+                "error": {"code": code, "message": message},
+            }
+        )
+        + "\n"
+    )
+
+
+def test_engine_ws_timeout_returns_the_handle(patched_stream):
+    """comfy-cli's own per-event expiry hands back the handle, like ours does."""
+    patched_stream(
+        _engine_error_stream(
+            "ws_timeout", "WebSocket timed out after 60s waiting for server response."
+        )
+    )
+
+    result = asyncio.run(
+        server._run_comfy_streaming(
+            "run-template",
+            "some_template",
+            timeout=30.0,  # never reached: the ENGINE gave up first
+            timeout_returns_handle=True,
+        )
+    )
+
+    assert result["timed_out"] is True
+    assert result["prompt_id"] == _HANDLE
+    assert 'job(action="cancel")' in result["note"]
+
+
+def test_engine_ws_timeout_still_raises_without_the_opt_in(patched_stream):
+    """`run_workflow` / `run_template` keep the error they document.
+
+    The engine-side branch is scoped to `timeout_returns_handle` exactly like the
+    parent-deadline one, so a caller that did not opt in sees no change at all.
+    """
+    patched_stream(_engine_error_stream("ws_timeout", "WebSocket timed out."))
+
+    with pytest.raises(server.ComfyCliError) as exc:
+        asyncio.run(
+            server._run_comfy_streaming("run-template", "some_template", timeout=30.0)
+        )
+
+    assert exc.value.code == "ws_timeout"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "execution_error",  # the graph itself failed — no live job to poll
+        "ws_disconnected",  # cannot tell a dropped socket from a dead server
+        "server_not_running",  # nothing was ever submitted
+        "prompt_rejected",  # ComfyUI refused the graph
+        "cancelled",  # someone stopped it on purpose
+    ],
+)
+def test_engine_errors_other_than_ws_timeout_still_raise(patched_stream, code):
+    """Only the engine's TIMEOUT is answered with "still running" — nothing else.
+
+    Every other failure means the job is not running, so a `timed_out` payload
+    would assert something false and, worse, tell the caller to keep polling it.
+    """
+    patched_stream(_engine_error_stream(code, "nope"))
+
+    with pytest.raises(server.ComfyCliError) as exc:
+        asyncio.run(
+            server._run_comfy_streaming(
+                "run-template",
+                "some_template",
+                timeout=30.0,
+                timeout_returns_handle=True,
+            )
+        )
+
+    assert exc.value.code == code
+
+
+def test_expired_wait_after_an_execution_error_does_not_claim_a_live_job(
+    blocking_stream,
+):
+    """A run that reported an error is inspectable, not RUNNING — say so.
+
+    The handle stays in the raised message (it is what makes the failure
+    inspectable), but the payload's "was NOT cancelled, keep polling" claim would
+    be false, so this falls through to the error instead.
+    """
+    errored = json.dumps(
+        {"schema": "event/1", "type": "execution_error", "prompt_id": _HANDLE}
+    )
+    blocking_stream([_QUEUED_WITH_HANDLE + "\n", errored + "\n"])
+
+    with pytest.raises(server.ComfyCliError) as exc:
+        asyncio.run(
+            server._run_comfy_streaming(
+                "run-template",
+                "some_template",
+                timeout=0.25,
+                timeout_returns_handle=True,
+            )
+        )
+
+    msg = str(exc.value)
+    assert _HANDLE in msg  # still recoverable
+    assert "was NOT" not in msg  # ... but not advertised as a live run
+
+
+@pytest.mark.parametrize(
+    "id_len",
+    [
+        argv._MAX_PROMPT_ID_LEN + 1,  # just over the ceiling
+        1_000_000,  # and grossly over it
+    ],
+)
+def test_latched_prompt_id_must_pass_the_job_verbs_own_guard(blocking_stream, id_len):
+    """An id the `job` verbs would refuse is not handed back as a handle.
+
+    `_readline_unbounded` has no line ceiling by design, so a malformed event can
+    carry an arbitrarily long "id". Latching it would promise a poll that
+    `argv._guard_prompt_id` refuses on the very next call.
+
+    What is asserted is that it never becomes the HANDLE, and that the raised
+    message stays bounded whatever the line's size. Deliberately NOT asserted:
+    that the id is absent from the message. It does still appear there, inside
+    the diagnostic stdout tail — that tail exists to show what comfy-cli actually
+    emitted, and is already clipped to `_STDERR_MAX_CHARS`, so demanding its
+    absence would be demanding the diagnostics be broken. The bound is the
+    protection; the guard is the contract.
+    """
+    junk_id = "x" * id_len
+    junk = json.dumps(
+        {
+            "schema": "event/1",
+            "type": "queued",
+            "prompt_id": junk_id,
+            "nodes": [{"id": "1"}],
+        }
+    )
+    blocking_stream([junk + "\n"])
+
+    with pytest.raises(server.ComfyCliError) as exc:
+        asyncio.run(
+            server._run_comfy_streaming(
+                "run-template",
+                "some_template",
+                timeout=0.25,
+                timeout_returns_handle=True,
+            )
+        )
+
+    msg = str(exc.value)
+    # Never offered back as something to poll ...
+    assert "already submitted as prompt_id" not in msg
+    assert '"timed_out"' not in msg
+    # ... and the oversized line cannot inflate the error, however big it got.
+    assert len(msg) < server._STDERR_MAX_CHARS
+    assert len(msg) < id_len or id_len < 1_000
 
 
 class _StderrBlockingProc:
@@ -4187,6 +5260,41 @@ def test_streaming_timeout_stderr_cancel_still_raises(monkeypatch):
     assert (
         "stderr tail: <empty>" in msg
     )  # tail gathering was cancelled -> empty, best-effort
+
+
+def test_expired_wait_after_stdout_eof_does_not_claim_a_live_job(monkeypatch):
+    """A deadline that lands on the post-EOF reap is a dead child, not a live run.
+
+    `_read` bounds the EOF-path `proc.wait()` + stderr drain with the SAME
+    deadline, so the expiry can fire with comfy-cli already gone — the window is
+    however long the drain blocks, not a race. Answering that with "your job is
+    still running, keep polling" would also throw away the returncode and stderr
+    that are the only diagnosis of why the engine died, so it falls through to
+    the raising branch (which still names the handle).
+    """
+    queued = json.dumps(
+        {"schema": "event/1", "type": "queued", "prompt_id": _HANDLE, "nodes": [{}]}
+    )
+
+    async def fake_exec(*cmd, stdout, stderr, env, **kwargs):
+        return _StderrBlockingProc(cmd, [queued + "\n"])
+
+    monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
+    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+
+    with pytest.raises(server.ComfyCliError) as exc:
+        asyncio.run(
+            server._run_comfy_streaming(
+                "run-template",
+                "some_template",
+                timeout=0.25,
+                timeout_returns_handle=True,
+            )
+        )
+
+    msg = str(exc.value)
+    assert _HANDLE in msg  # recoverable
+    assert "was NOT" not in msg  # ... but not advertised as still running
 
 
 # --- restart_comfyui (stop -> launch composition) --------------------------
@@ -5037,31 +6145,57 @@ def test_update_comfyui_invalid_target_does_not_take_the_lock(patched_run):
     server._UPDATE_LOCK.release()
 
 
-# --- fetch_outputs inline image return -------------------------------------
+# --- fetch_outputs inline media return -------------------------------------
 
 # A few bytes standing in for a PNG — Image just base64-encodes the file, it
 # does not decode/validate the pixels, so any bytes exercise the round-trip.
 _FAKE_PNG = b"\x89PNG\r\n\x1a\nfake-pixels"
 
 
+def _image_blocks(result):
+    """The ``ImageContent`` blocks of a ``fetch_outputs`` CallToolResult."""
+    return [c for c in result.content if isinstance(c, server.types.ImageContent)]
+
+
+def _audio_blocks(result):
+    """The ``AudioContent`` blocks of a ``fetch_outputs`` CallToolResult."""
+    return [c for c in result.content if isinstance(c, server.types.AudioContent)]
+
+
+def _media_records(result):
+    """The ``structuredContent`` media manifest of a ``fetch_outputs`` CallToolResult."""
+    return result.structured_content["media"]
+
+
+def _metadata(result):
+    """The envelope dict, decoded from the CallToolResult's leading text block."""
+    import json
+
+    return json.loads(result.content[0].text)
+
+
 def test_fetch_outputs_inline_images_returns_image_content(patched_run, tmp_path):
-    """inline_images=True returns [metadata, Image...] for each downloaded image."""
+    """inline_images=True returns a CallToolResult: metadata text + one ImageContent."""
     (tmp_path / "gen.png").write_bytes(_FAKE_PNG)
     patched_run(envelope(data={"downloaded": ["gen.png"]}))
 
     result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
 
-    assert isinstance(result, list)
-    assert result[0] == {"downloaded": ["gen.png"]}  # metadata preserved first
-    images = [r for r in result[1:] if isinstance(r, server.Image)]
+    assert isinstance(result, server.types.CallToolResult)
+    assert _metadata(result) == {"downloaded": ["gen.png"]}  # metadata preserved first
+    images = _image_blocks(result)
     assert len(images) == 1
 
-    content = images[0].to_image_content()
+    content = images[0]
     assert content.type == "image"
     assert content.mime_type == "image/png"
     import base64
 
     assert base64.b64decode(content.data) == _FAKE_PNG  # the real file bytes
+    # The manifest surfaces the on-disk path alongside the inlined bytes.
+    [record] = _media_records(result)
+    assert record["inline"] is True and record["media_type"] == "image/png"
+    assert record["bytes"] == len(_FAKE_PNG) and "data_url" not in record
 
 
 def test_fetch_outputs_inline_images_resolves_nested_absolute_paths(
@@ -5082,18 +6216,19 @@ def test_fetch_outputs_inline_images_resolves_nested_absolute_paths(
     # writes there), so it is inlined.
     result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
 
-    images = [r for r in result if isinstance(r, server.Image)]
+    images = _image_blocks(result)
     assert len(images) == 1
-    assert images[0].to_image_content().mime_type == "image/jpeg"
+    assert images[0].mime_type == "image/jpeg"
 
 
 def test_fetch_outputs_inline_images_rejects_paths_outside_out_dir(
     patched_run, tmp_path
 ):
-    """A real image referenced by the data but living OUTSIDE out_dir is not inlined.
+    """A real image referenced by the data but living OUTSIDE out_dir is not surfaced.
 
     comfy download only writes into out_dir, so an absolute/`..` path escaping it
-    is an input reference or a traversal, never a file this job produced.
+    is an input reference or a traversal, never a file this job produced — so it
+    is neither inlined NOR listed in the manifest.
     """
     out_dir = tmp_path / "out"
     out_dir.mkdir()
@@ -5111,7 +6246,8 @@ def test_fetch_outputs_inline_images_rejects_paths_outside_out_dir(
 
     result = server.fetch_outputs("pid", str(out_dir), inline_images=True)
 
-    assert not any(isinstance(r, server.Image) for r in result)
+    assert not _image_blocks(result)
+    assert _media_records(result) == []
 
 
 def test_fetch_outputs_inline_images_prefers_out_dir_over_cwd(
@@ -5131,15 +6267,61 @@ def test_fetch_outputs_inline_images_prefers_out_dir_over_cwd(
 
     result = server.fetch_outputs("pid", str(out_dir), inline_images=True)
 
-    images = [r for r in result if isinstance(r, server.Image)]
+    images = _image_blocks(result)
     assert len(images) == 1
     import base64
 
     # the out_dir copy, never the CWD decoy
-    assert base64.b64decode(images[0].to_image_content().data) == _FAKE_PNG
+    assert base64.b64decode(images[0].data) == _FAKE_PNG
 
 
-def test_fetch_outputs_url_only_returns_no_inline_images(patched_run, tmp_path):
+@pytest.mark.parametrize(
+    ("project_set", "absolute_out_dir", "cwd_shadow"),
+    [
+        (True, False, True),
+        (True, False, False),
+        (True, True, True),
+        (False, False, False),
+    ],
+    ids=["project-with-shadow", "project-without-shadow", "absolute", "unanchored"],
+)
+def test_fetch_outputs_inline_images_uses_the_download_cwd(
+    patched_run, tmp_path, monkeypatch, project_set, absolute_out_dir, cwd_shadow
+):
+    """Preview the file downloaded by the CLI, including a relative project output."""
+    cwd = tmp_path / "client"
+    project = tmp_path / "project"
+    cwd.mkdir()
+    project.mkdir()
+    monkeypatch.chdir(cwd)
+    if project_set:
+        monkeypatch.setenv("COMFY_PROJECT", str(project))
+    download_cwd = project if project_set else cwd
+    output = download_cwd / "outputs"
+    out_dir = str(output) if absolute_out_dir else "outputs"
+    if cwd_shadow:
+        (cwd / "outputs").mkdir()
+        (cwd / "outputs" / "gen.png").write_bytes(b"stale-client-output")
+
+    def download(cmd):
+        output.mkdir(exist_ok=True)
+        (output / "gen.png").write_bytes(_FAKE_PNG)
+
+    data = {"out_dir": str(output), "files": [{"path": str(output / "gen.png")}]}
+    calls = patched_run(envelope(data=data), on_spawn=download)
+    result = server.fetch_outputs("pid", out_dir, inline_images=True)
+
+    assert calls[0]["cwd"] == (str(project) if project_set else None)
+    assert calls[0]["cmd"][4:] == ["download", "pid", "-o", out_dir]
+    assert _metadata(result) == data
+    images = _image_blocks(result)
+    assert len(images) == 1
+    import base64
+
+    assert base64.b64decode(images[0].data) == _FAKE_PNG
+
+
+def test_fetch_outputs_url_only_returns_no_inline_media(patched_run, tmp_path):
     """url_only downloads no bytes, so inline_images can't surface stale out_dir files."""
     # A stale image from a prior run whose basename the emitted URL echoes.
     (tmp_path / "old.png").write_bytes(_FAKE_PNG)
@@ -5155,12 +6337,12 @@ def test_fetch_outputs_url_only_returns_no_inline_images(patched_run, tmp_path):
         "pid", str(tmp_path), url_only=True, inline_images=True
     )
 
-    # Bare envelope data — no [data, Image...] wrapping, no stale file inlined.
+    # Bare envelope data — no CallToolResult wrapping, no stale file surfaced.
     assert result == {"urls": ["http://localhost:8188/view/old.png"]}
 
 
 def test_fetch_outputs_inline_images_caps_count(patched_run, tmp_path):
-    """No more than _INLINE_IMAGE_MAX_COUNT images are inlined, however many exist."""
+    """No more than _INLINE_IMAGE_MAX_COUNT images are inlined; the rest are records."""
     names = [f"g{i}.png" for i in range(server._INLINE_IMAGE_MAX_COUNT + 5)]
     for name in names:
         (tmp_path / name).write_bytes(_FAKE_PNG)
@@ -5168,8 +6350,14 @@ def test_fetch_outputs_inline_images_caps_count(patched_run, tmp_path):
 
     result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
 
-    images = [r for r in result if isinstance(r, server.Image)]
+    images = _image_blocks(result)
     assert len(images) == server._INLINE_IMAGE_MAX_COUNT
+    # Every image is still in the manifest; the ones past the cap as path-only
+    # records (the 9th image is refused inline, not dropped).
+    records = _media_records(result)
+    assert len(records) == len(names)
+    assert sum(1 for r in records if r["inline"]) == server._INLINE_IMAGE_MAX_COUNT
+    assert all("data_url" not in r for r in records)
 
 
 def test_fetch_outputs_inline_images_caps_aggregate_bytes(
@@ -5189,13 +6377,16 @@ def test_fetch_outputs_inline_images_caps_aggregate_bytes(
 
     result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
 
-    images = [r for r in result if isinstance(r, server.Image)]
-    # first (7B) fits; second would push to 14B > 10B budget -> stop.
+    images = _image_blocks(result)
+    # first (7B) fits; the others would push past the 10B budget -> recorded only.
     assert len(images) == 1
+    records = _media_records(result)
+    assert len(records) == 3
+    assert sum(1 for r in records if r["inline"]) == 1
 
 
-def test_fetch_outputs_inline_images_skips_non_image_and_missing(patched_run, tmp_path):
-    """Non-image outputs and dangling references yield no inline images."""
+def test_fetch_outputs_inline_images_skips_non_media_and_missing(patched_run, tmp_path):
+    """Non-media outputs and dangling references yield no inline media and no records."""
     (tmp_path / "notes.txt").write_bytes(b"hello")
     patched_run(
         {
@@ -5207,8 +6398,117 @@ def test_fetch_outputs_inline_images_skips_non_image_and_missing(patched_run, tm
 
     result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
 
-    assert result[0] == {"downloaded": ["notes.txt", "ghost.png"]}
-    assert not any(isinstance(r, server.Image) for r in result)  # neither qualifies
+    assert _metadata(result) == {"downloaded": ["notes.txt", "ghost.png"]}
+    assert not _image_blocks(result)  # neither qualifies
+    assert _media_records(result) == []
+
+
+def test_fetch_outputs_inlines_audio_as_audio_content(patched_run, tmp_path):
+    """A small audio clip rides back as an AudioContent block, plus a manifest record."""
+    (tmp_path / "voice.wav").write_bytes(b"RIFFfake-wav")
+    patched_run(envelope(data={"downloaded": ["voice.wav"]}))
+
+    result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
+
+    audio = _audio_blocks(result)
+    assert len(audio) == 1
+    assert audio[0].type == "audio" and audio[0].mime_type == "audio/wav"
+    import base64
+
+    assert base64.b64decode(audio[0].data) == b"RIFFfake-wav"
+    assert not _image_blocks(result)  # audio is never an image block
+    [record] = _media_records(result)
+    assert record["inline"] is True and record["media_type"] == "audio/wav"
+    assert "data_url" not in record  # bytes ride in the AudioContent block
+
+
+def test_fetch_outputs_records_video_as_path_only(patched_run, tmp_path):
+    """Even a small video is a path-only record — never a block, never a data URL.
+
+    MCP has no video content block, and a base64 data URL in structuredContent
+    reaches the agent's context as text, so the video's on-disk path, type and
+    size are recorded and its bytes stay on disk. (Acceptance: image bytes are
+    only ever the contact sheet.)
+    """
+    clip = b"\x00\x00\x00\x18ftypmp42fake-video"
+    (tmp_path / "clip.mp4").write_bytes(clip)
+    patched_run(envelope(data={"downloaded": ["clip.mp4"]}))
+
+    result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
+
+    assert not _image_blocks(result) and not _audio_blocks(result)
+    [record] = _media_records(result)
+    assert record["inline"] is False
+    assert record["media_type"] == "video/mp4"
+    assert record["bytes"] == len(clip)
+    assert record["path"].endswith("clip.mp4")
+    assert "data_url" not in record
+
+
+def test_fetch_outputs_oversized_first_file_is_a_path_only_record(
+    patched_run, tmp_path, monkeypatch
+):
+    """A FIRST file past the byte budget is still refused inline — no first-file pass.
+
+    It becomes a ResourceLink-style record (path/type/size only), and a later
+    file that fits the budget is still inlined.
+    """
+    monkeypatch.setattr(server, "_INLINE_IMAGE_MAX_BYTES", 4)
+    (tmp_path / "big.wav").write_bytes(b"a much larger clip than the budget")
+    (tmp_path / "s.png").write_bytes(b"1234")
+    patched_run(envelope(data={"downloaded": ["big.wav", "s.png"]}))
+
+    result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
+
+    assert not _audio_blocks(result)
+    assert len(_image_blocks(result)) == 1
+    big, small = _media_records(result)
+    assert big["inline"] is False and big["media_type"] == "audio/wav"
+    assert "data_url" not in big
+    assert small["inline"] is True
+
+
+def test_fetch_outputs_kind_follows_the_resolved_file(patched_run, tmp_path):
+    """A media-named symlink to a non-media file is dropped, not inlined as an image."""
+    (tmp_path / "notes.txt").write_bytes(b"hello")
+    (tmp_path / "gen.png").symlink_to(tmp_path / "notes.txt")
+    patched_run(envelope(data={"downloaded": ["gen.png"]}))
+
+    result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
+
+    assert not _image_blocks(result)
+    assert _media_records(result) == []
+
+
+def test_read_b64_refuses_a_file_that_changed_size(tmp_path):
+    """A file no longer the budgeted size is not inlined (nor read in full)."""
+    path = tmp_path / "grew.png"
+    path.write_bytes(b"12345678")
+    assert server._read_b64(str(path), 8) is not None
+    assert server._read_b64(str(path), 4) is None
+
+
+def test_fetch_outputs_shared_budget_records_the_overflow(
+    patched_run, tmp_path, monkeypatch
+):
+    """Images, audio and video share ONE budget; the overflow becomes path-only records."""
+    monkeypatch.setattr(server, "_INLINE_IMAGE_MAX_BYTES", 10)
+    (tmp_path / "a.png").write_bytes(b"1234567")  # 7B — fits first
+    (tmp_path / "b.wav").write_bytes(b"RIFFwav")  # 7B — would push to 14B
+    (tmp_path / "c.mp4").write_bytes(b"ftypmp4")  # 7B — also over
+    patched_run(
+        envelope(data={"downloaded": ["a.png", "b.wav", "c.mp4"]}),
+    )
+
+    result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
+
+    # One image inlined; audio/video recorded without their bytes.
+    assert len(_image_blocks(result)) == 1
+    assert not _audio_blocks(result)
+    records = _media_records(result)
+    assert len(records) == 3
+    assert sum(1 for r in records if r["inline"]) == 1
+    assert all("data_url" not in r for r in records)
 
 
 def test_fetch_outputs_inline_images_still_downloads(patched_run, tmp_path):
@@ -5225,13 +6525,13 @@ def test_fetch_outputs_inline_images_still_downloads(patched_run, tmp_path):
 
 
 def test_fetch_outputs_default_return_is_unchanged(patched_run, tmp_path):
-    """Without inline_images the bare envelope data is returned (no list wrapping)."""
+    """Without inline_images the bare envelope data is returned (no CallToolResult)."""
     (tmp_path / "gen.png").write_bytes(_FAKE_PNG)
     patched_run(envelope(data={"downloaded": ["gen.png"]}))
 
     result = server.fetch_outputs("pid", str(tmp_path))
 
-    assert result == {"downloaded": ["gen.png"]}  # dict, not a [data, ...] list
+    assert result == {"downloaded": ["gen.png"]}  # dict, not a CallToolResult
 
 
 # --- envelope-terminated read: don't wait on a lingering child ----------------
@@ -5408,20 +6708,12 @@ def test_two_overlapping_run_workflow_calls_complete_independently(monkeypatch):
     assert all(p.killed for p in procs)  # both cleaned up
 
 
-def test_run_workflow_timeout_error_includes_snapshot_and_hint(monkeypatch):
+def test_run_workflow_timeout_error_includes_snapshot_and_hint(blocking_stream):
     """A genuine timeout surfaces the progress snapshot + a job/wait=False hint."""
     queued = json.dumps(
         {"type": "queued", "nodes": [{"node_id": "1"}, {"node_id": "2"}]}
     )
-    procs: list[_BlockingProc] = []
-
-    async def fake_exec(*cmd, stdout, stderr, env, **kwargs):
-        proc = _BlockingProc(cmd, [queued + "\n"])
-        procs.append(proc)
-        return proc
-
-    monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
-    monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+    procs = blocking_stream([queued + "\n"])
 
     with pytest.raises(server.ComfyCliError) as excinfo:
         asyncio.run(
@@ -5830,6 +7122,27 @@ def test_validate_workflow_rejects_option_like_path(monkeypatch):
         server.validate_workflow("--help")
 
 
+@pytest.mark.parametrize(
+    ("object_info_path", "match"),
+    [
+        ("--catalog.json", r"object_info_path.*leading '-'"),
+        ("catalog\0.json", r"object_info_path.*embedded NUL"),
+        ("c" * (argv._MAX_PATH_ARG_LEN + 1), r"object_info_path.*exceeds"),
+        ("/tmp/\ud800.json", r"object_info_path.*cannot be encoded"),
+    ],
+    ids=("option-like", "nul", "oversized", "unencodable"),
+)
+def test_validate_workflow_rejects_invalid_object_info_path_before_spawn(
+    patched_run, object_info_path, match
+):
+    calls = patched_run(envelope(data={"valid": True}))
+
+    with pytest.raises(server.ComfyCliError, match=match):
+        server.validate_workflow("wf.json", object_info_path)
+
+    assert calls == []
+
+
 @pytest.mark.parametrize("wait", [True, False])
 def test_run_workflow_rejects_option_like_path_on_both_paths(monkeypatch, wait):
     """The guard sits at function entry, so it covers submit AND streaming.
@@ -5995,59 +7308,3 @@ def test_detached_head_message_reaches_the_caller(patched_run):
     assert "returned no JSON" not in msg
     # Git's own words are still there rather than replaced.
     assert "not currently on a branch" in msg
-
-
-# --- comfy-cli's actionable hint was being discarded -------------------------
-# `details.errors[].hint` carries the HOW-TO-FIX half of a validation failure.
-# Only `partner_nodes` was surfaced, so the raised error told a caller what
-# broke and never how to repair it — although the fix had already been computed
-# upstream and was sitting in the envelope.
-
-
-def test_per_finding_hints_reach_the_caller():
-    rendered = server.errors._render_error_details(
-        {
-            "errors": [
-                {
-                    "code": "no_options_available",
-                    "message": "node 4: 'sd_xl_base_1.0.safetensors' is unavailable",
-                    "hint": "install it (e.g. `comfy model download`) or point "
-                    "this input at an installed file",
-                }
-            ]
-        }
-    )
-
-    assert rendered is not None
-    assert "how to fix:" in rendered
-    assert "comfy model download" in rendered
-
-
-def test_surfaced_hints_are_bounded_and_say_how_many_were_dropped():
-    """A graph can fail on many nodes; the message must not become the report."""
-    details = {"errors": [{"hint": f"fix number {i}"} for i in range(7)]}
-
-    rendered = server.errors._render_error_details(details)
-
-    assert rendered.count("fix number") == server.errors._MAX_SURFACED_HINTS
-    assert "(+4 more)" in rendered
-
-
-def test_hints_are_scrubbed_like_every_other_rendered_field():
-    """A hint quotes the offending widget value, which can carry a credential."""
-    rendered = server.errors._render_error_details(
-        {
-            "errors": [
-                {
-                    "hint": "could not fetch https://user:secret@example.com/m.safetensors"
-                }
-            ]
-        }
-    )
-
-    assert "secret" not in rendered
-
-
-def test_findings_without_hints_change_nothing():
-    assert server.errors._render_error_details({"errors": [{"code": "x"}]}) is None
-    assert server.errors._render_error_details({"errors": "not-a-list"}) is None

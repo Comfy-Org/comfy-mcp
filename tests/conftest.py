@@ -18,8 +18,10 @@ copy per test file:
   ``communicate``) — ``envelope`` + ``patched_run`` / ``patched_plain_run``;
 * the streaming ``--json-stream`` path
   (``asyncio.create_subprocess_exec`` + incremental stream reads) —
-  ``patched_stream``. ``run_workflow``, ``job(action="watch")`` and
-  ``generate_image`` all drive the same NDJSON stream.
+  ``patched_stream``, plus ``blocking_stream`` for the timeout paths (a child
+  that emits some lines and then blocks past the caller's deadline).
+  ``run_workflow``, ``job(action="watch")`` and ``generate_image`` all drive the
+  same NDJSON stream.
 * the plain-JSON ASYNC path (``asyncio.create_subprocess_exec`` + bounded drains
   of both pipes) — ``patched_async_run``, for ``server._run_comfy_async``. Same
   spawn and same real ``StreamReader`` pipes as the streaming fake, but the output
@@ -46,6 +48,7 @@ import asyncio
 import json
 import logging
 import os
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -54,8 +57,25 @@ from comfy_mcp import failure_log, server, target
 
 @pytest.fixture(autouse=True)
 def _skip_version_guard(monkeypatch):
-    """Neutralize the once-per-process comfy-cli version guard for unit tests."""
+    """Neutralize the once-per-process comfy-cli version guard for unit tests.
+
+    Both halves of the guard's module state are reset, not just the latch.
+    ``_comfy_cli_version`` caches the version the guard last PARSED, and the
+    dedicated guard tests below re-enable the guard and let it write that global
+    for real — via ``global``, which `monkeypatch` cannot see. Without this
+    second `setattr` recording (and so restoring) it, a faked 1.14.0 in
+    `test_wrapper.py` would leak into every later test in the session, and the
+    readers that gate on a HIGHER floor — `job(action="watch")`, which needs
+    1.16.0 — would refuse in tests that never mentioned a version at all.
+
+    ``_version_invalidated_at`` is reset for the same leak, one step removed: it
+    is what rate-limits `_invalidate_version_cache`, so an un-latch left stamped
+    by an earlier test would silently turn a later test's invalidation into a no-op
+    depending only on how fast the suite ran.
+    """
     monkeypatch.setattr(server, "_version_checked", True)
+    monkeypatch.setattr(server, "_comfy_cli_version", None)
+    monkeypatch.setattr(server, "_version_invalidated_at", None)
 
 
 @pytest.fixture(autouse=True)
@@ -114,6 +134,21 @@ def _skip_machine_snapshot_probe(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _skip_template_gallery_warm(monkeypatch):
+    """Neuter ``main()``'s startup gallery warm.
+
+    ``main()`` also starts a daemon thread running
+    ``_warm_template_gallery``, which shells out to ``comfy templates ls``.
+    Left live, any test that calls ``server.main()`` would spawn whatever real
+    ``comfy`` this developer machine has — and, worse, would do it on a thread
+    racing the assertions, either consuming a stubbed spawn or landing a
+    ``patched_run`` call record mid-test. The dedicated warm tests
+    (``test_gallery_warm.py``) restore the real function.
+    """
+    monkeypatch.setattr(server, "_warm_template_gallery", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _clear_comfyui_target_env(monkeypatch):
     """Default every test to the LOCAL target (no configured remote ComfyUI).
 
@@ -135,6 +170,30 @@ def _clear_comfyui_target_env(monkeypatch):
         target.REMOTE_SHARED_MODELS_ENV,
     ):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_comfy_desktop_discovery(monkeypatch):
+    """Default every test to "no Comfy Desktop port-lock directory found".
+
+    ``_forward_target`` falls back to :func:`target._discover_comfy_desktop_port`
+    when no ``COMFYUI_*`` target or ``COMFY_LOCAL_URL`` is set, which in turn
+    reads :func:`target._comfy_desktop_port_locks_dir` — the REAL
+    ``%APPDATA%\\Comfy Desktop\\port-locks`` (or the macOS/Linux equivalent) —
+    whatever happens to be on the machine running the suite. Left ambient, a
+    developer's or CI runner's own Comfy Desktop install would perturb every
+    "nothing configured" assertion across the suite (starting with
+    ``test_target_none_when_unset``) exactly the way a stray ``COMFYUI_URL``
+    would, which is why that env is cleared by the fixture above.
+
+    Patched at ``_comfy_desktop_port_locks_dir`` rather than
+    ``_discover_comfy_desktop_port`` itself so that
+    ``test_comfy_desktop_discovery.py``'s own tests of the discovery function
+    — which override THIS attribute to point at a ``tmp_path`` full of lock
+    fixtures — still exercise the REAL scanning/liveness logic rather than a
+    blanket stub sitting in front of it.
+    """
+    monkeypatch.setattr(target, "_comfy_desktop_port_locks_dir", lambda: None)
 
 
 @pytest.fixture(autouse=True)
@@ -228,7 +287,7 @@ NO_SUCH_OPTION_STDERR = (
 _UNSET = object()
 
 
-def envelope(*, ok: bool = True, data=_UNSET, error=None) -> dict:
+def envelope(*, ok: bool = True, data=_UNSET, error=None, changed=_UNSET) -> dict:
     """Build a comfy-cli ``envelope/1`` result body.
 
     Mirrors what the CLI emits on its ``--json`` path: an ``error`` object when
@@ -238,12 +297,20 @@ def envelope(*, ok: bool = True, data=_UNSET, error=None) -> dict:
     ``data`` defaults to ``{}`` only when it is OMITTED — an explicit
     ``data=None`` stays ``None``, which several tests rely on to exercise the
     non-dict-payload branches.
+
+    ``changed`` is the envelope's OPTIONAL top-level mutation flag (schema:
+    *"present on mutating commands; true iff state changed"*). Omitted by
+    default, exactly as comfy-cli omits it on a read-only verb — so a test that
+    does not pass it exercises the "engine said nothing" path rather than a
+    silent ``False``.
     """
     body: dict = {"schema": "envelope/1", "type": "envelope", "ok": ok}
     if error is not None:
         body["error"] = error
     else:
         body["data"] = {} if data is _UNSET else data
+    if changed is not _UNSET:
+        body["changed"] = changed
     return body
 
 
@@ -343,7 +410,22 @@ class _FakeRunProc:
         self.returncode = -9
 
 
-def _canonical_run(calls: list[dict], *, stdout, returncode, stderr, raises, on_spawn):
+class CliReply(NamedTuple):
+    """One sequenced ``replies`` entry carrying its OWN exit status and stderr.
+
+    A bare stdout body or exception shares the fixture-wide ``returncode`` /
+    ``stderr``; this is for the fallback whose first call must fail the way
+    Click fails (exit 2, usage dump, no envelope) and whose retry succeeds.
+    """
+
+    stdout: Any = ""
+    returncode: int = 0
+    stderr: str = ""
+
+
+def _canonical_run(
+    calls: list[dict], *, stdout, returncode, stderr, raises, on_spawn, replies=None
+):
     """The one ``subprocess.Popen`` stand-in for the plain (non-streaming) path.
 
     Its parameter list mirrors ``_run_comfy_raw``'s exact ``subprocess.Popen``
@@ -361,6 +443,11 @@ def _canonical_run(calls: list[dict], *, stdout, returncode, stderr, raises, on_
     see ``server._project_root``), and ``proc`` is the spawned
     :class:`_FakeRunProc` (absent when the spawn itself raised).
 
+    ``replies`` optionally supplies one stdout body or exception per spawn. It
+    drives fallback tests where successive comfy-cli calls must answer
+    differently; exhausting it fails at the unexpected call instead of silently
+    replaying the last result.
+
     ``on_spawn(cmd)`` models the SIDE EFFECT of a verb whose real answer is not
     its stdout: ``comfy node deps-in-workflow`` writes its manifest to the
     ``--output`` path it was handed, and a fake that only cans stdout would
@@ -368,7 +455,8 @@ def _canonical_run(calls: list[dict], *, stdout, returncode, stderr, raises, on_
     child has actually started — after the spawn-time ``raises`` check — because
     a ``Popen`` that never returned wrote nothing either.
     """
-    canned_stdout, canned_stderr = stdout, stderr
+    canned_stdout, canned_stderr, canned_returncode = stdout, stderr, returncode
+    pending = iter(replies) if replies is not None else None
 
     def fake(cmd, stdout, stderr, stdin, text, encoding, env, start_new_session, cwd):
         record = {
@@ -381,18 +469,35 @@ def _canonical_run(calls: list[dict], *, stdout, returncode, stderr, raises, on_
             "cwd": cwd,
         }
         calls.append(record)
-        if raises is not None and _raises_at_spawn(raises):
-            raise raises
+        current_stdout, current_raises = canned_stdout, raises
+        current_stderr, current_returncode = canned_stderr, canned_returncode
+        if pending is not None:
+            try:
+                reply = next(pending)
+            except StopIteration:
+                raise AssertionError(
+                    f"unexpected extra comfy-cli call: {cmd}"
+                ) from None
+            if isinstance(reply, CliReply):
+                current_stderr, current_returncode = reply.stderr, reply.returncode
+                reply = reply.stdout
+            if isinstance(reply, BaseException):
+                current_stdout, current_raises = "", reply
+            else:
+                current_stdout = json.dumps(reply) if isinstance(reply, dict) else reply
+                current_raises = None
+        if current_raises is not None and _raises_at_spawn(current_raises):
+            raise current_raises
         _encode_argv_like_posix(cmd)
         if on_spawn is not None:
             on_spawn(cmd)
         return _FakeRunProc(
             cmd,
             record,
-            stdout=canned_stdout,
-            stderr=canned_stderr,
-            returncode=returncode,
-            raises=raises,
+            stdout=current_stdout,
+            stderr=current_stderr,
+            returncode=current_returncode,
+            raises=current_raises,
         )
 
     return fake
@@ -402,8 +507,8 @@ def _canonical_run(calls: list[dict], *, stdout, returncode, stderr, raises, on_
 def patched_run(monkeypatch):
     """Patch ``shutil.which`` + ``subprocess.Popen`` for the plain ``--json`` path.
 
-    Returns ``setup(stdout=…, returncode=…, stderr=…, raises=…, on_spawn=…) ->
-    calls``:
+    Returns ``setup(stdout=…, returncode=…, stderr=…, raises=…, on_spawn=…,
+    replies=…) -> calls``:
 
     * ``stdout`` — a dict (JSON-encoded for you, the common case: pass an
       :func:`envelope`) or a raw string; defaults to an empty-``data`` success
@@ -415,6 +520,9 @@ def patched_run(monkeypatch):
     * ``on_spawn`` — a callable handed the spawned argv, for a verb whose real
       output is a FILE rather than stdout (``node deps-in-workflow`` writes to
       its ``--output`` path). See :func:`_canonical_run`.
+    * ``replies`` — stdout bodies or exceptions consumed once per spawn (or a
+      :class:`CliReply` for one with its own exit status/stderr). Use it when a
+      compatibility fallback must receive different successive answers.
 
     ``calls`` is the live list every invocation is recorded into, for the exact
     argv assertions this suite is built on.
@@ -427,7 +535,10 @@ def patched_run(monkeypatch):
         stderr: str = "",
         raises=None,
         on_spawn=None,
+        replies=None,
     ):
+        if replies is not None and (stdout is not None or raises is not None):
+            raise ValueError("pass replies instead of stdout or raises")
         if stdout is None:
             stdout = envelope()
         if isinstance(stdout, dict):
@@ -444,6 +555,7 @@ def patched_run(monkeypatch):
                 stderr=stderr,
                 raises=raises,
                 on_spawn=on_spawn,
+                replies=replies,
             ),
         )
         return calls
@@ -597,6 +709,149 @@ def patched_stream(monkeypatch):
     return setup
 
 
+# Last-resort net, NOT a modelling choice: both pipes EOF on their own after
+# this long and ``wait()`` returns, so a regression that stops APPLYING the
+# deadline (a ``timeout`` that no longer reaches ``_run_comfy_streaming``) FAILS
+# instead of hanging the suite forever — there is no per-test timeout in
+# ``pyproject.toml`` to fall back on, and the hand-rolled fakes this fixture
+# replaced got the same bound from their ``asyncio.sleep(1.0)``. Deliberately
+# longer than every bound in the code under test (``_reap_async``'s 5s, the
+# timeout path's 2s stderr re-await): the net must never be what satisfies one
+# of those waits, or it would paper over the very ordering these tests pin.
+_BLOCKED_CHILD_EOF = 30.0
+
+
+class _BlockingStreamProc:
+    """A fake streaming child that emits ``first_lines`` and then blocks, ALIVE.
+
+    The one case ``patched_stream`` cannot model: its ``_FakeProc`` drains a
+    canned stream to EOF instantly and reports itself already exited, so it can
+    never hold a read past a deadline. Here BOTH pipes are left open, because a
+    child that is still running has EOF'd neither, and ``returncode`` starts
+    None so the timeout handler's kill actually fires. No ``pid``, so
+    ``server._kill_proc_tree_async`` takes the ``proc.kill()`` fallback instead
+    of signalling a made-up process group — same reasoning as :class:`_FakeProc`.
+
+    ``wait()`` does NOT return until the child terminates, and ``kill()`` is what
+    terminates it: it closes both pipes and sets ``returncode``, exactly as
+    :class:`_FakeAsyncRunProc` does and for the same reason — killing the process
+    GROUP drops every inherited copy of the write fd, which is the only thing
+    that lets a post-kill drain reach EOF instead of blocking. That fidelity is
+    what holds ``_run_comfy_streaming``'s ordering under test: it kills the tree
+    FIRST and only then re-awaits the bounded stderr drain, so a fake whose
+    stderr had already EOF'd would stay green with the kill removed, and one
+    whose ``wait()`` returned early would stay green with the wait moved ahead of
+    the kill — while a real child wedged on both counts.
+    """
+
+    def __init__(
+        self,
+        cmd,
+        first_lines,
+        stderr_text="",
+        env=None,
+        stdin=None,
+        limit=None,
+        cwd=None,
+        start_new_session=None,
+    ):
+        self.cmd = cmd
+        self.env = env
+        self.limit = limit  # what `server` asked for, for the argv assertions
+        self.stdin_arg = stdin  # what `server` asked for, not a writable pipe
+        self.cwd = cwd  # the COMFY_PROJECT anchor `server` resolved, if any
+        self.start_new_session = start_new_session
+        # Real readers left OPEN: the canned output is readable, then the next
+        # read blocks — the caller's deadline is what ends it (see stream_reader).
+        self.stdout = stream_reader("".join(first_lines), limit, eof=False)
+        self.stderr = stream_reader(stderr_text, limit, eof=False)
+        self.returncode = None
+        self.killed = False
+        self._exited = asyncio.Event()
+        self._expiry = asyncio.get_running_loop().call_later(
+            _BLOCKED_CHILD_EOF, self._expire, 0
+        )
+
+    def _expire(self, returncode: int) -> None:
+        """End the block: EOF both pipes and let ``wait()`` return."""
+        if self.returncode is not None:
+            return
+        self.returncode = returncode
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
+        self._exited.set()
+
+    async def wait(self):
+        # A live child does not reap: block until something terminates it, so a
+        # cleanup path that waits BEFORE it kills wedges here rather than passing.
+        await self._exited.wait()
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self._expiry.cancel()
+        self._expire(-9)
+
+
+@pytest.fixture
+def blocking_stream(monkeypatch):
+    """Patch the streaming spawn with a child that emits lines then blocks.
+
+    Returns ``setup(first_lines, stderr_text=…) -> procs`` — the list capturing
+    each spawned :class:`_BlockingStreamProc`, so a test can assert
+    ``procs[0].killed`` (the timeout handler reaped the child), the argv it was
+    spawned with, or the spawn kwargs. The timeout-path counterpart of
+    :func:`patched_stream`, and like it as strict as a real POSIX spawn about the
+    argv it is handed (see :func:`_encode_argv_like_posix`).
+
+    ``first_lines`` is a list of NEWLINE-TERMINATED lines, checked rather than
+    assumed: an unterminated tail sits in the reader's buffer forever, so the
+    event it holds never reaches the progress tracker, and a bare string would
+    otherwise be accepted silently by the ``"".join`` below.
+    """
+
+    def setup(first_lines, *, stderr_text: str = "") -> list[_BlockingStreamProc]:
+        assert not isinstance(first_lines, str), (
+            "first_lines is a LIST of lines, not a single string"
+        )
+        first_lines = list(first_lines)  # so the check below can't drain a generator
+        assert all(line.endswith("\n") for line in first_lines), (
+            "every line must be newline-terminated or it never leaves the buffer"
+        )
+        procs: list[_BlockingStreamProc] = []
+
+        async def fake_exec(
+            *cmd,
+            stdout,
+            stderr,
+            env,
+            stdin=None,
+            limit=None,
+            cwd=None,
+            start_new_session=None,
+            **kwargs,
+        ):
+            _encode_argv_like_posix(cmd)
+            proc = _BlockingStreamProc(
+                list(cmd),
+                first_lines,
+                stderr_text,
+                env=env,
+                stdin=stdin,
+                limit=limit,
+                cwd=cwd,
+                start_new_session=start_new_session,
+            )
+            procs.append(proc)
+            return proc
+
+        monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
+        monkeypatch.setattr(server.asyncio, "create_subprocess_exec", fake_exec)
+        return procs
+
+    return setup
+
+
 class _FakeAsyncRunProc:
     """A stand-in for ``asyncio.subprocess.Process`` on the plain-JSON ASYNC path.
 
@@ -688,7 +943,19 @@ def patched_async_run(monkeypatch):
     path) — same hook, same firing point as :func:`_canonical_run`'s: once the
     child has actually started, after the ``raises`` check, because a spawn that
     never returned wrote nothing either.
+
+    ``stdout`` may also be a LIST, for a caller that spawns repeatedly and needs a
+    different reply each time (``job(action="wait")``'s poll loop): spawn ``n``
+    gets entry ``n`` (each encoded as above), and the last entry repeats once the
+    script runs out.
     """
+
+    def _encode(out):
+        if out is None:
+            return ""
+        if isinstance(out, dict):
+            return json.dumps(out)
+        return out
 
     def setup(
         stdout=None,
@@ -699,14 +966,15 @@ def patched_async_run(monkeypatch):
         raises=None,
         on_spawn=None,
     ) -> list[_FakeAsyncRunProc]:
-        if stdout is None:
-            stdout = ""
-        if isinstance(stdout, dict):
-            stdout = json.dumps(stdout)
-        # Rebound because the inner fake's own `stdout=` kwarg (the PIPE sentinel
+        script = (
+            [_encode(out) for out in stdout]
+            if isinstance(stdout, list)
+            else [_encode(stdout)]
+        )
+        # Rebound because the inner fake's own `stderr=` kwarg (the PIPE sentinel
         # `server` passes) shadows the name — same reason `_canonical_run` keeps a
         # `canned_*` pair.
-        canned_stdout, canned_stderr = stdout, stderr
+        canned_stderr = stderr
         procs: list[_FakeAsyncRunProc] = []
 
         async def fake_exec(
@@ -719,7 +987,7 @@ def patched_async_run(monkeypatch):
                 on_spawn(list(cmd))
             proc = _FakeAsyncRunProc(
                 list(cmd),
-                stdout=canned_stdout,
+                stdout=script[min(len(procs), len(script) - 1)],
                 stderr=canned_stderr,
                 returncode=returncode,
                 hang=hang,

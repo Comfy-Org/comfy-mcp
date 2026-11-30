@@ -4,12 +4,13 @@ The run/queue tools normally target the implicit local 127.0.0.1:8188. Setting
 ``COMFYUI_URL`` — or the ``COMFYUI_HOST`` / ``COMFYUI_PORT`` pair — points them
 at a ComfyUI running elsewhere by forwarding ``--host`` / ``--port`` to the
 comfy-cli verbs that accept them (``comfy run``, ``comfy run-template``, every
-``comfy jobs`` subcommand, and ``comfy upload``). These lock in:
+``comfy jobs`` subcommand, ``comfy upload``, and ``comfy models`` discovery).
+These lock in:
 
 1. ``_comfy_target`` env parsing (URL, host/port, defaults, malformed values).
 2. ``--host`` / ``--port`` forwarded into the SUBCOMMAND (not the global prefix)
-   for ``run`` / ``run-template`` / ``jobs`` / ``upload``, and NOT for verbs that
-   don't accept them (``env`` / ``download`` / …).
+   for ``run`` / ``run-template`` / ``jobs`` / ``upload`` / ``models``, and NOT
+   for verbs that don't accept them (``env`` / ``download`` / …).
 3. Byte-identical local behavior when nothing is configured.
 4. ``server_info`` surfacing the configured ``comfy_target``.
 5. Submit and poll agreeing on ONE server: a ``generate_image`` / ``run_template``
@@ -17,10 +18,11 @@ comfy-cli verbs that accept them (``comfy run``, ``comfy run-template``, every
    same ``--host`` / ``--port``, or the ``prompt_id`` from one is meaningless
    to the other.
 6. The tools that CANNOT be diverted saying so themselves: ``download_model``
-   refusing outright, and ``system_stats`` / ``free_memory`` annotating their
-   payload with a ``comfy_target_note`` — and, since a probe that cannot reach
-   the remote usually FAILS when one is configured, appending that same
-   provenance to the error they raise.
+   and ``restart_comfyui`` (a destructive lifecycle action) refusing outright,
+   ``launch_comfyui`` returning a structured refusal, and ``system_stats`` /
+   ``free_memory`` annotating their payload with a ``comfy_target_note`` — and,
+   since a probe that cannot reach the remote usually FAILS when one is
+   configured, appending that same provenance to the error they raise.
 """
 
 from __future__ import annotations
@@ -30,9 +32,9 @@ import json
 import subprocess
 
 import pytest
-from conftest import _OK_STREAM, envelope
+from conftest import _OK_STREAM, CliReply, envelope
 
-from comfy_mcp import server, target
+from comfy_mcp import errors, server, target
 
 # --- _comfy_target env parsing ---------------------------------------------
 
@@ -610,6 +612,386 @@ def test_upload_file_malformed_target_raises_and_never_spawns(
     assert procs == []  # never spawned comfy-cli
 
 
+# --- forwarding into search_models (the `comfy models` discovery leaves) ----
+
+
+def test_models_forwards_host_port_into_subcommand(patched_run, monkeypatch):
+    """`comfy models` accepts --host/--port (comfy-cli#876), so it is forwarded.
+
+    Driven through the raw wrapper rather than the tool so this asserts the
+    allowlist entry itself, the way the ``run-template`` / ``upload`` tests above
+    do; the tool-level argv for each mode is the next three tests.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"folders": []}))
+
+    server._run_comfy("models", "list-folders")
+
+    cmd = calls[0]["cmd"]
+    assert cmd[1:4] == ["--json", "--where", "local"]  # global prefix unchanged
+    assert cmd[4:] == [
+        "models",
+        "list-folders",
+        "--host",
+        "gpu.example",
+        "--port",
+        "9001",
+    ]
+
+
+def test_search_models_query_forwards_host_port(patched_run, monkeypatch):
+    """The ticket: a query reads the REMOTE catalog, not this machine's install.
+
+    While ``models`` was off the allowlist, ``search_models`` queried the local
+    127.0.0.1:8188 even with a remote configured — surfacing local-only
+    custom-pack folders as if they were the remote's, the most severe of the
+    inspection-side blindness bugs. The forwarded flags go AFTER the ``--text``
+    value (Click parses options wherever they appear).
+    """
+    monkeypatch.setenv("COMFYUI_HOST", "gpu.example")
+    monkeypatch.setenv("COMFYUI_PORT", "9001")
+    calls = patched_run(envelope(data={"rows": ["remote_model.safetensors"]}))
+
+    assert server.search_models(query="xl") == {"rows": ["remote_model.safetensors"]}
+
+    cmd = calls[0]["cmd"]
+    assert cmd[1:4] == ["--json", "--where", "local"]  # global prefix unchanged
+    assert cmd[4:] == [
+        "models",
+        "search",
+        "--text",
+        "xl",
+        "--host",
+        "gpu.example",
+        "--port",
+        "9001",
+    ]
+
+
+def test_search_models_folder_forwards_host_port(patched_run, monkeypatch):
+    """The `folder` mode (`comfy models list-folder`) forwards too."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"files": []}))
+
+    server.search_models(folder="checkpoints")
+
+    assert calls[0]["cmd"][4:] == [
+        "models",
+        "list-folder",
+        "checkpoints",
+        "--host",
+        "gpu.example",
+        "--port",
+        "9001",
+    ]
+
+
+def test_search_models_list_folders_forwards_host_port(patched_run, monkeypatch):
+    """The default mode (`comfy models list-folders`) forwards too."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"folders": []}))
+
+    server.search_models()
+
+    assert calls[0]["cmd"][4:] == [
+        "models",
+        "list-folders",
+        "--host",
+        "gpu.example",
+        "--port",
+        "9001",
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"query": "xl"}, ["models", "search", "--text", "xl"]),
+        ({"folder": "loras"}, ["models", "list-folder", "loras"]),
+        ({}, ["models", "list-folders"]),
+    ],
+)
+def test_search_models_local_default_is_byte_identical(patched_run, kwargs, expected):
+    """Adding `models` to the allowlist changes NOTHING with no remote set.
+
+    Forwarding is conditional on a resolved target, so an unconfigured install
+    produces the same argv each mode produced before this verb was allowlisted —
+    no --host/--port appended.
+    """
+    calls = patched_run(envelope(data={}))
+
+    server.search_models(**kwargs)
+
+    assert calls[0]["cmd"][4:] == expected  # no --host/--port
+
+
+_MODELS_NO_HOST_USAGE = (
+    "Usage: comfy models search [OPTIONS]\n"
+    "Try 'comfy models search --help' for help.\n\n"
+    "Error: No such option: --host"
+)
+
+
+@pytest.mark.parametrize(
+    "env, expected_url",
+    [
+        ({"COMFYUI_URL": "http://gpu.example:9001"}, "http://gpu.example:9001"),
+        (
+            {"COMFYUI_HOST": "gpu.example", "COMFYUI_PORT": "9001"},
+            "http://gpu.example:9001",
+        ),
+        ({"COMFYUI_URL": "http://[2001:db8::1]:9001"}, "http://[2001:db8::1]:9001"),
+    ],
+)
+def test_search_models_old_comfy_cli_retries_via_comfy_local_url(
+    patched_run, monkeypatch, env, expected_url
+):
+    """A comfy-cli whose `comfy models` predates --host still reads the REMOTE.
+
+    The flags landed on `comfy models` in comfy-cli 1.27.0, far
+    above this server's floor, so every supported release rejects the forwarded
+    ``--host`` with Click's usage dump (exit 2, no envelope). Those builds
+    resolve their target through ``COMFY_LOCAL_URL``, so the retry hands the
+    configured target over that way: no flags on the argv, the URL in the
+    CHILD's env only — the server's own COMFYUI_URL / _HOST / _PORT are left
+    set, so the download/lifecycle guards keyed off them still fire. Never a
+    flagless retry with no target (this machine's catalog as the remote's).
+    """
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
+    calls = patched_run(
+        replies=[
+            CliReply("", returncode=2, stderr=_MODELS_NO_HOST_USAGE),
+            envelope(data={"rows": ["remote_model.safetensors"]}),
+        ]
+    )
+
+    assert server.search_models(query="xl") == {"rows": ["remote_model.safetensors"]}
+
+    assert len(calls) == 2
+    assert "--host" in calls[0]["cmd"]
+    assert "COMFY_LOCAL_URL" not in calls[0]["env"]
+    assert calls[1]["cmd"][4:] == ["models", "search", "--text", "xl"]
+    assert calls[1]["env"]["COMFY_LOCAL_URL"] == expected_url
+    for key, value in env.items():  # the server's own target is untouched
+        assert server.os.environ[key] == value
+    assert "COMFY_LOCAL_URL" not in server.os.environ
+
+
+def test_search_models_desktop_discovered_port_retries_via_comfy_local_url(
+    patched_run, monkeypatch
+):
+    """Regression: the retry must key on what was FORWARDED, not on config.
+
+    ``_with_target`` forwards ``--host``/``--port`` from
+    :func:`target._forward_target`, which includes Comfy Desktop's discovered
+    port-lock. The retry below used to re-resolve through
+    :func:`target._comfy_target` — "is a remote CONFIGURED?" — which is ``None``
+    for a discovered Desktop. So on the one configuration the fallback exists
+    for (nothing set, ComfyUI launched via Desktop) plus a ``comfy models`` that
+    predates ``--host``, the forwarded flag was rejected and the retry re-raised
+    Click's usage dump under a branch commented "unreachable". It was reachable,
+    and ``search_models`` was simply broken there.
+    """
+    monkeypatch.setattr(target, "_discover_comfy_desktop_port", lambda: 8003)
+    monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
+    calls = patched_run(
+        replies=[
+            CliReply("", returncode=2, stderr=_MODELS_NO_HOST_USAGE),
+            envelope(data={"rows": ["desktop_model.safetensors"]}),
+        ]
+    )
+
+    assert server.search_models(query="xl") == {"rows": ["desktop_model.safetensors"]}
+
+    assert len(calls) == 2
+    assert calls[0]["cmd"][4:] == [
+        "models",
+        "search",
+        "--text",
+        "xl",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8003",
+    ]
+    assert calls[1]["cmd"][4:] == ["models", "search", "--text", "xl"]
+    assert calls[1]["env"]["COMFY_LOCAL_URL"] == "http://127.0.0.1:8003"
+    # The child's env only, and no remote was ever configured here.
+    assert "COMFY_LOCAL_URL" not in server.os.environ
+    assert target._comfy_target() is None
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"query": "xl"}, ["models", "search", "--text", "xl"]),
+        ({"folder": "loras"}, ["models", "list-folder", "loras"]),
+        ({}, ["models", "list-folders"]),
+    ],
+)
+def test_search_models_desktop_discovery_retries_every_mode(
+    patched_run, monkeypatch, kwargs, expected
+):
+    """All three modes share the one call site, so all three retry."""
+    monkeypatch.setattr(target, "_discover_comfy_desktop_port", lambda: 8003)
+    calls = patched_run(
+        replies=[
+            CliReply("", returncode=2, stderr=_MODELS_NO_HOST_USAGE),
+            envelope(data={}),
+        ]
+    )
+
+    server.search_models(**kwargs)
+
+    assert len(calls) == 2
+    assert calls[1]["cmd"][4:] == expected
+    assert calls[1]["env"]["COMFY_LOCAL_URL"] == "http://127.0.0.1:8003"
+
+
+def test_search_models_with_nothing_forwarded_still_raises(patched_run):
+    """The over-correction guard: no target at all is still a hard failure.
+
+    With neither a configured remote nor a discovered Desktop, ``_with_target``
+    sends no ``--host``, so a usage error naming it is a genuine failure of the
+    engine's own — not a version gap. Retrying flaglessly here would return THIS
+    machine's catalog, which is the wrong-machine bug the forward exists to fix.
+    One spawn, and the engine's message survives.
+    """
+    calls = patched_run("", returncode=2, stderr=_MODELS_NO_HOST_USAGE)
+
+    with pytest.raises(server.ComfyCliError):
+        server.search_models(query="xl")
+
+    assert len(calls) == 1
+
+
+def test_search_models_comfy_local_url_set_means_nothing_is_forwarded(
+    patched_run, monkeypatch
+):
+    """A Desktop lock plus an operator-chosen ``COMFY_LOCAL_URL`` forwards nothing.
+
+    ``_forward_target`` stands down for ANY non-empty ``COMFY_LOCAL_URL``, so
+    the retry has nothing to hand over and must not overwrite the operator's own
+    value with a discovered port.
+    """
+    monkeypatch.setattr(target, "_discover_comfy_desktop_port", lambda: 8003)
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://127.0.0.1:8189")
+    calls = patched_run("", returncode=2, stderr=_MODELS_NO_HOST_USAGE)
+
+    with pytest.raises(server.ComfyCliError):
+        server.search_models()
+
+    assert len(calls) == 1
+    assert "--host" not in calls[0]["cmd"]
+
+
+def test_search_models_retry_failure_surfaces_the_engine_s_error(
+    patched_run, monkeypatch
+):
+    """The retry's own failure is comfy-cli's answer, relayed as-is."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(
+        replies=[
+            CliReply("", returncode=2, stderr=_MODELS_NO_HOST_USAGE),
+            CliReply(
+                envelope(
+                    ok=False,
+                    error={"code": "server_not_running", "message": "no server"},
+                ),
+                returncode=1,
+            ),
+        ]
+    )
+
+    with pytest.raises(server.ComfyCliError, match="no server"):
+        server.search_models(folder="checkpoints")
+
+    assert len(calls) == 2
+    assert calls[1]["env"]["COMFY_LOCAL_URL"] == "http://gpu.example:9001"
+
+
+def test_search_models_echoed_caller_phrase_is_not_a_version_gap(
+    patched_run, monkeypatch
+):
+    """A usage error quoting the CALLER's own text is not comfy-cli lacking --host.
+
+    Click can echo an argument back in a usage error; a ``query`` that itself
+    spells "No such option: --host" must not trigger the retry, so the genuine
+    failure passes through and exactly one spawn happens.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    query = "No such option: --host"
+    calls = patched_run(
+        "",
+        returncode=2,
+        stderr=f"Usage: comfy models search [OPTIONS]\n\nError: bad value {query!r}",
+    )
+
+    with pytest.raises(server.ComfyCliError):
+        server.search_models(query=query)
+
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("host", ["gpu example", "[]"])
+def test_search_models_unretriable_host_is_refused_not_listed_locally(
+    patched_run, monkeypatch, host
+):
+    """A host comfy-cli would IGNORE as COMFY_LOCAL_URL is refused, not retried.
+
+    comfy-cli drops a COMFY_LOCAL_URL it cannot parse with a warning and falls
+    back to 127.0.0.1:8188, which would list THIS machine's catalog as the
+    remote's — so the call fails with nothing listed. ``"[]"`` strips to an
+    empty host (``http://:8188``), which comfy-cli ignores the same way.
+    """
+    monkeypatch.setenv("COMFYUI_HOST", host)
+    calls = patched_run("", returncode=2, stderr=_MODELS_NO_HOST_USAGE)
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.search_models()
+
+    assert "NOT returned" in str(excinfo.value)
+    assert len(calls) == 1
+
+
+def test_search_models_real_failure_keeps_its_own_message(patched_run, monkeypatch):
+    """The translation is narrow: a genuine failure is not relabelled a version gap."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    patched_run(
+        envelope(
+            ok=False, error={"code": "server_not_running", "message": "no server"}
+        ),
+        returncode=1,
+    )
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.search_models(query="xl")
+
+    message = str(excinfo.value)
+    assert "no server" in message
+    assert "comfy update cli" not in message
+
+
+def test_search_models_malformed_target_raises_and_never_spawns(
+    patched_run, monkeypatch
+):
+    """A bad COMFYUI_URL now fails `search_models` the way it already fails `run`.
+
+    The cost of becoming target-aware, and the intended one: a caller who
+    configured a remote and typo'd it gets a named error instead of a silent
+    query against the wrong (local) machine.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")  # scheme rejected
+    calls = patched_run(envelope(data={}))
+
+    with pytest.raises(server.ComfyCliError, match="scheme"):
+        server.search_models(query="xl")
+
+    assert calls == []  # never spawned comfy-cli
+
+
 # --- forwarding into the streaming (--json-stream) path --------------------
 
 
@@ -639,6 +1021,14 @@ def test_run_workflow_stream_forwards_host_port(patched_stream, monkeypatch):
 def test_job_watch_stream_forwards_host_port(patched_stream, monkeypatch):
     """job(action="watch") tails `comfy jobs watch <id>` with --host/--port forwarded."""
     monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+
+    # The watch branch's two `jobs status` polls spawn through the same
+    # `create_subprocess_exec` this fixture patches; stub them so `procs[0]` is
+    # the `jobs watch` child this test is about.
+    async def fake_status(*args, **kwargs):
+        return {"status": "running"}
+
+    monkeypatch.setattr(server, "_run_comfy_async", fake_status)
     procs = patched_stream(_OK_STREAM)
 
     asyncio.run(server.job(action="watch", prompt_id="pid"))
@@ -669,7 +1059,10 @@ def test_generate_image_stream_forwards_host_port(patched_stream, monkeypatch):
         "run-template",
         "image_z_image_turbo",
         '--param=57.text="a cat"',
-        "--timeout=120",
+        # Lowered from comfy-cli's 120s default by `generate_image`'s own 60s
+        # default budget (`_T2I_DEFAULT_TIMEOUT`); the forwarding is what this
+        # test is about and is unaffected.
+        "--timeout=60",
         "--host",
         "gpu.example",
         "--port",
@@ -708,7 +1101,7 @@ def _target_flags(cmd: list[str]) -> list[str]:
 
 @pytest.mark.parametrize("submit_argv", ["generate_image", "run_template"])
 def test_submit_then_job_wait_hit_the_same_server(
-    patched_run, monkeypatch, submit_argv
+    patched_run, patched_async_run, monkeypatch, submit_argv
 ):
     """The end-to-end break: submit and poll must land on the SAME ComfyUI.
 
@@ -720,9 +1113,20 @@ def test_submit_then_job_wait_hit_the_same_server(
     `prompt_not_found`. The invariant that has to hold is agreement, so assert
     the two argvs carry the SAME target rather than re-asserting one tool's
     flags.
+
+    The submit runs on the synchronous `_run_comfy` path (`patched_run`); the
+    wait poll now runs on the cancellable `_run_comfy_async` path
+    (`patched_async_run`), so both forwarders have to be stubbed — and the
+    invariant is exactly that `target._with_target` forwards the same target on
+    both spawn paths.
     """
     monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
-    calls = patched_run(envelope(data={"prompt_id": "p1", "status": "completed"}))
+    submit_calls = patched_run(
+        envelope(data={"prompt_id": "p1", "status": "completed"})
+    )
+    poll_procs = patched_async_run(
+        envelope(data={"prompt_id": "p1", "status": "completed"})
+    )
 
     if submit_argv == "generate_image":
         submitted = asyncio.run(server.generate_image("a cat", wait=False))
@@ -731,10 +1135,11 @@ def test_submit_then_job_wait_hit_the_same_server(
     polled = asyncio.run(server.job(action="wait", prompt_id=submitted["prompt_id"]))
 
     assert polled["status"] == "completed"  # no `prompt_not_found`
-    assert calls[0]["cmd"][4] == "run-template"
-    assert calls[1]["cmd"][4:7] == ["jobs", "status", "p1"]
-    assert _target_flags(calls[0]["cmd"]) == ["--host", "gpu.example", "--port", "9001"]
-    assert _target_flags(calls[0]["cmd"]) == _target_flags(calls[1]["cmd"])
+    assert submit_calls[0]["cmd"][4] == "run-template"
+    assert poll_procs[0].cmd[4:7] == ["jobs", "status", "p1"]
+    submit_target = _target_flags(submit_calls[0]["cmd"])
+    assert submit_target == ["--host", "gpu.example", "--port", "9001"]
+    assert submit_target == _target_flags(poll_procs[0].cmd)
 
 
 # --- server_info surfaces the configured target ----------------------------
@@ -756,6 +1161,11 @@ def test_server_info_reports_remote_target(monkeypatch, patched_run):
     assert result["comfy_target"]["host"] == "gpu.example"
     assert result["comfy_target"]["port"] == 9001
     assert result["comfy_target"]["source"] == "COMFYUI_URL"
+    # `search_models` forwards the target, so the note must not file it under
+    # the tools that describe THIS machine.
+    assert (
+        "search_models (the remote's model catalog)" in (result["comfy_target"]["note"])
+    )
     assert result["running"] is False  # local `comfy env` data still preserved
     assert result["compatibility"]["envelope_schema"] == "envelope/1"
 
@@ -776,6 +1186,7 @@ def test_server_info_reports_malformed_target_as_data(monkeypatch, patched_run):
     result = server.server_info()
 
     assert "error" in result["comfy_target"]
+    assert "search_models" in result["comfy_target"]["note"]  # it raises too
     assert result["running"] is False  # local `comfy env` data still returned
 
 
@@ -824,6 +1235,32 @@ def test_download_model_refuses_configured_host_target(patched_run, monkeypatch)
     assert f"gpu.example:{target.DEFAULT_COMFYUI_PORT}" in message
     assert "COMFYUI_HOST" in message
     assert target.REMOTE_SHARED_MODELS_ENV in message
+    assert calls == []
+
+
+def test_download_model_refusal_masks_host_userinfo(patched_run, monkeypatch):
+    """``COMFYUI_HOST`` is taken verbatim, so its userinfo must not reach the client."""
+    monkeypatch.setenv("COMFYUI_HOST", "<user>:<pass>@gpu.example")
+    calls = patched_run(envelope(data={"download_id": "a1b2c3d4e5f6"}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _download(wait=False)
+
+    message = str(excinfo.value)
+    assert "<user>" not in message and "<pass>" not in message
+    assert f"***@gpu.example:{target.DEFAULT_COMFYUI_PORT}" in message
+    assert calls == []
+
+
+def test_download_model_refusal_brackets_an_ipv6_host(patched_run, monkeypatch):
+    """An IPv6 remote is named as ``[host]:port`` so the port does not read as a hextet."""
+    monkeypatch.setenv("COMFYUI_URL", "http://[2001:db8::1]:8188")
+    calls = patched_run(envelope(data={"download_id": "a1b2c3d4e5f6"}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _download(wait=False)
+
+    assert "[2001:db8::1]:8188" in str(excinfo.value)
     assert calls == []
 
 
@@ -953,6 +1390,407 @@ def test_download_lifecycle_tools_are_not_guarded(patched_run, monkeypatch):
         ["model", "download-status"],
         ["model", "download-cancel"],
     ]
+
+
+# --- stop_comfyui caveats "nothing recorded" with a configured remote ------
+#
+# `comfy stop` consults only comfy-cli's registry of BACKGROUND launches on THIS
+# machine, so with a remote configured its "No ComfyUI is running in the
+# background" reads as a FALSE verdict on the remote the run/job tools submit to.
+# The local stop still runs — a local background server and a loopback/tunnel
+# target both need it — and only that one answer is caveated, naming the
+# configured target as unchecked. (restart_comfyui refuses a configured remote up
+# front; only a lone COMFYUI_PORT reaches its stop half with a note attached.)
+
+_NOTHING_RECORDED = "No ComfyUI is running in the background."
+
+
+def test_stop_nothing_recorded_names_configured_url_target_unchecked(
+    patched_plain_run, monkeypatch
+):
+    """A COMFYUI_URL remote turns "not running" into "local registry only"."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_plain_run(1, stdout=_NOTHING_RECORDED)
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.stop_comfyui()
+
+    message = str(excinfo.value)
+    assert _NOTHING_RECORDED in message  # comfy-cli's own verdict, kept
+    assert "COMFYUI_URL is set to gpu.example:9001" in message
+    assert "did NOT check" in message
+    assert "not a verdict that the configured ComfyUI is down" in message
+    # Structure carried across, so restart_comfyui still reads it as benign.
+    assert excinfo.value.no_envelope is True
+    assert excinfo.value.returncode == 1
+    assert errors._is_no_recorded_server(excinfo.value)
+    assert calls[0]["cmd"][4:] == ["stop"]  # the local stop really ran
+
+
+def test_stop_nothing_recorded_names_configured_host_target(
+    patched_plain_run, monkeypatch
+):
+    """The COMFYUI_HOST spelling is named too, with its default port."""
+    monkeypatch.setenv("COMFYUI_HOST", "gpu.example")
+    patched_plain_run(1, stdout=_NOTHING_RECORDED)
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.stop_comfyui()
+
+    assert f"COMFYUI_HOST is set to gpu.example:{target.DEFAULT_COMFYUI_PORT}" in str(
+        excinfo.value
+    )
+
+
+def test_stop_with_remote_configured_still_stops_local_server(
+    patched_plain_run, monkeypatch
+):
+    """A recorded LOCAL background server is still stopped, uncaveated."""
+    monkeypatch.setenv("COMFYUI_URL", "http://127.0.0.1:8188")  # e.g. a tunnel
+    calls = patched_plain_run(0, stderr="Stopped ComfyUI server (pid 42).")
+
+    result = server.stop_comfyui()
+
+    assert result["ok"] is True
+    assert result["action"] == "stop"
+    assert "note" not in result["message"]
+    assert calls[0]["cmd"][4:] == ["stop"]
+
+
+def test_stop_other_failures_are_not_caveated(patched_plain_run, monkeypatch):
+    """Only the "nothing recorded" answer is about the registry; others pass as-is."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    patched_plain_run(1, stderr="Permission denied killing pid 42")
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.stop_comfyui()
+
+    assert "gpu.example" not in str(excinfo.value)
+
+
+def test_stop_malformed_target_does_not_brick_local_stop(
+    patched_plain_run, monkeypatch
+):
+    """A malformed config never blocks the LOCAL stop, which ignores it anyway."""
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")  # scheme rejected
+    calls = patched_plain_run(0, stderr="Stopped ComfyUI server (pid 42).")
+
+    assert server.stop_comfyui()["ok"] is True
+    assert calls[0]["cmd"][4:] == ["stop"]
+
+
+def test_stop_malformed_target_is_named_on_nothing_recorded(
+    patched_plain_run, monkeypatch
+):
+    """... but on "nothing recorded" the typo is named, not read as unconfigured."""
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")
+    patched_plain_run(1, stdout=_NOTHING_RECORDED)
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.stop_comfyui()
+
+    message = str(excinfo.value)
+    assert "set but invalid" in message
+    assert "scheme" in message
+    assert errors._is_no_recorded_server(excinfo.value)
+
+
+def test_stop_note_masks_userinfo_in_host(patched_plain_run, monkeypatch):
+    """A credential written into COMFYUI_HOST is not echoed raw in the note."""
+    monkeypatch.setenv("COMFYUI_HOST", "<user>:<sekret>@gpu.example")
+    patched_plain_run(1, stdout=_NOTHING_RECORDED)
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.stop_comfyui()
+
+    assert "<sekret>" not in str(excinfo.value)
+    assert "***@gpu.example" in str(excinfo.value)
+
+
+def test_stop_unconfigured_nothing_recorded_is_unchanged(patched_plain_run):
+    """No remote configured -> the SAME error object comfy-cli's verdict raised."""
+    patched_plain_run(1, stdout=_NOTHING_RECORDED)
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.stop_comfyui()
+
+    assert "note:" not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None  # re-raised, not re-wrapped
+
+
+def test_restart_with_lone_port_reads_noted_stop_as_benign(
+    patched_plain_run, monkeypatch
+):
+    """A lone COMFYUI_PORT passes the restart guard; the noted stop stays benign."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFYUI_PORT", "8189")
+    calls = patched_plain_run(1, stdout=_NOTHING_RECORDED)
+    launched = []
+    monkeypatch.setattr(
+        server, "_launch_comfyui_sync", lambda args: launched.append(args) or {}
+    )
+
+    assert target._reject_remote_restart() is None
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        server.stop_comfyui()
+    assert "set but invalid" in str(excinfo.value)  # the note really attaches
+    assert server._restart_comfyui_locked(["--cpu"]) == {}
+
+    assert [c["cmd"][4:] for c in calls] == [["stop"], ["stop"]]
+    assert launched == [["--cpu"]]
+
+
+# --- restart_comfyui refuses a configured remote ---------------------------
+#
+# `restart_comfyui` composes `comfy stop` + `comfy launch`, neither of which
+# takes a `--host` / `--port`: they only manage the ComfyUI process comfy-cli
+# started on THIS machine. So with a remote configured the call would kill and
+# relaunch the LOCAL server while the configured remote was left untouched, and
+# (per the reported failure) report success for the wrong machine. It is refused
+# up front instead, exactly like `download_model` — the untracked-kill gate's
+# own remote skip (test_untracked_kill.py) is never even reached.
+
+
+def _restart(**kwargs):
+    """Drive the async ``restart_comfyui`` tool from these synchronous tests."""
+    return asyncio.run(server.restart_comfyui(**kwargs))
+
+
+def test_restart_comfyui_refuses_configured_url_target(patched_run, monkeypatch):
+    """A COMFYUI_URL remote fails the call, and spawns NOTHING."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"pid": 99, "port": 9001}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _restart()
+
+    message = str(excinfo.value)
+    assert "LOCAL-ONLY" in message  # says it can only manage a local process
+    assert "gpu.example:9001" in message  # names the remote that was NOT touched
+    assert "COMFYUI_URL" in message  # ... and which knob selected it
+    assert "NOT touched" in message  # ... and that the remote was left alone
+    # The guard is only worth anything if it lands BEFORE any stop/launch: a
+    # killed local server is not undoable whatever the call then returns.
+    assert calls == []
+
+
+def test_restart_comfyui_refuses_configured_host_target(patched_run, monkeypatch):
+    """The COMFYUI_HOST spelling is guarded too, with its default port named."""
+    monkeypatch.setenv("COMFYUI_HOST", "gpu.example")
+    calls = patched_run(envelope(data={"pid": 99, "port": 8188}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _restart()
+
+    message = str(excinfo.value)
+    assert f"gpu.example:{target.DEFAULT_COMFYUI_PORT}" in message
+    assert "COMFYUI_HOST" in message
+    assert calls == []
+
+
+def test_restart_comfyui_raises_on_malformed_url_target(patched_run, monkeypatch):
+    """A malformed remote config fails LOUDLY here, same as ``download_model``.
+
+    The caller asked for a remote, and the whole question the guard answers is
+    *which* one — so an unparseable answer is an error, not something to shrug
+    off and restart the local server. Unlike the local-only verbs (env / stop /
+    logs), which ignore a malformed ``COMFYUI_URL`` (see
+    ``test_local_only_verb_survives_malformed_config``), this destructive tool
+    refuses rather than act on the wrong machine.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")  # scheme rejected
+    calls = patched_run(envelope(data={"pid": 99, "port": 8188}))
+
+    with pytest.raises(server.ComfyCliError, match="scheme"):
+        _restart()
+
+    assert calls == []
+
+
+def test_restart_comfyui_refusal_masks_host_userinfo(patched_run, monkeypatch):
+    """``COMFYUI_HOST`` is taken verbatim, so its userinfo must not reach the client."""
+    monkeypatch.setenv("COMFYUI_HOST", "<user>:<pass>@gpu.example")
+    calls = patched_run(envelope(data={"pid": 99, "port": 8188}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _restart()
+
+    message = str(excinfo.value)
+    assert "<user>" not in message and "<pass>" not in message
+    assert f"***@gpu.example:{target.DEFAULT_COMFYUI_PORT}" in message
+    assert calls == []
+
+
+def test_restart_comfyui_refusal_brackets_an_ipv6_host(patched_run, monkeypatch):
+    """An IPv6 remote is named as ``[host]:port`` so the port does not read as a hextet."""
+    monkeypatch.setenv("COMFYUI_URL", "http://[2001:db8::1]:8188")
+    calls = patched_run(envelope(data={"pid": 99, "port": 8188}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _restart()
+
+    assert "[2001:db8::1]:8188" in str(excinfo.value)
+    assert calls == []
+
+
+def test_restart_comfyui_reject_guard_ignores_a_lone_port(monkeypatch):
+    """A port alone selects no remote, so it must not brick a LOCAL restart."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFYUI_PORT", "8189")
+
+    assert target._reject_remote_restart() is None
+
+
+def test_restart_comfyui_reject_guard_is_a_no_op_when_unconfigured():
+    """No remote configured -> the guard returns without raising (byte-identical).
+
+    The full local restart path (stop + launch, and the untracked-kill gate) is
+    covered by ``test_untracked_kill.py``; here we pin only that the new guard
+    itself does nothing when no remote is set.
+    """
+    assert target._reject_remote_restart() is None
+
+
+# --- launch_comfyui refuses a configured remote ----------------------------
+#
+# `comfy launch` is LOCAL-ONLY — it takes no `--host` / `--port` and always
+# spawns ComfyUI on the machine running THIS server. So with a remote configured,
+# a launch would start a SECOND local process while the configured remote is
+# never (re)started, reporting an unqualified success that hides the swap. It is
+# refused up front with a structured verdict instead, so a caller can branch on
+# `launched` rather than parse a free-text message.
+
+
+def _launch(*args, **kwargs):
+    """Drive the async ``launch_comfyui`` tool from these synchronous tests."""
+    return asyncio.run(server.launch_comfyui(*args, **kwargs))
+
+
+def test_launch_refuses_configured_url_target(patched_run, monkeypatch):
+    """A COMFYUI_URL remote yields a structured refusal and spawns NOTHING."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"pid": 42}))
+
+    result = _launch()
+
+    # The explicit, branchable field the ticket requires: a caller does not have
+    # to scrape prose to learn no local process ran.
+    assert result["ok"] is False
+    assert result["launched"] is False
+    assert result["reason"] == "remote_target_configured"
+    assert result["remote_target"] == {
+        "host": "gpu.example",
+        "port": 9001,
+        "source": "COMFYUI_URL",
+    }
+    message = result["message"]
+    assert "gpu.example:9001" in message  # names the remote it will not touch
+    assert "COMFYUI_URL" in message  # ... and which knob selected it
+    assert "No local process was spawned" in message
+    # The whole point of the guard: it lands BEFORE the spawn.
+    assert calls == []
+
+
+def test_launch_refuses_configured_host_target(patched_run, monkeypatch):
+    """The COMFYUI_HOST spelling is guarded too, with its default port named."""
+    monkeypatch.setenv("COMFYUI_HOST", "gpu.example")
+    calls = patched_run(envelope(data={"pid": 42}))
+
+    result = _launch()
+
+    assert result["launched"] is False
+    assert result["remote_target"] == {
+        "host": "gpu.example",
+        "port": target.DEFAULT_COMFYUI_PORT,
+        "source": "COMFYUI_HOST",
+    }
+    assert f"gpu.example:{target.DEFAULT_COMFYUI_PORT}" in result["message"]
+    assert calls == []
+
+
+def test_launch_refusal_precedes_the_network_exposure_gate(patched_run, monkeypatch):
+    """With a remote configured, the refusal wins over the exposure consent gate.
+
+    A bare-`--listen` launch on an unpromptable client normally RAISES for
+    missing consent. With a remote configured there is no local launch to expose,
+    so the remote refusal must land first — returned, not raised — and still
+    spawn nothing.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"pid": 42}))
+
+    result = _launch(["--listen"], ctx=None)
+
+    assert result["launched"] is False
+    assert result["reason"] == "remote_target_configured"
+    assert calls == []
+
+
+def test_launch_raises_on_malformed_url_target(patched_run, monkeypatch):
+    """A malformed remote config fails LOUDLY, never silently launching locally.
+
+    Same posture as ``download_model``: the caller asked for a remote, so an
+    unparseable value is an error rather than something to shrug off and launch
+    a local process instead.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")  # scheme rejected
+    calls = patched_run(envelope(data={"pid": 42}))
+
+    with pytest.raises(server.ComfyCliError, match="scheme"):
+        _launch()
+
+    assert calls == []
+
+
+def test_launch_refusal_masks_userinfo_in_host(patched_run, monkeypatch):
+    """A credential written into COMFYUI_HOST is not echoed raw in the refusal."""
+    monkeypatch.setenv("COMFYUI_HOST", "<user>:<sekret>@gpu.example")
+    calls = patched_run(envelope(data={"pid": 42}))
+
+    result = _launch()
+
+    assert "<sekret>" not in result["message"]
+    assert "<sekret>" not in result["remote_target"]["host"]
+    assert result["remote_target"]["host"] == "***@gpu.example"
+    assert calls == []
+
+
+def test_launch_lone_port_launches_locally(patched_run, monkeypatch):
+    """A lone COMFYUI_PORT selects no remote, so it must not brick the launch.
+
+    It is also what unsetting only COMFYUI_HOST — the refusal's own advice —
+    leaves behind from a HOST + PORT setup, so that advice has to land here.
+    """
+    monkeypatch.setenv("COMFYUI_PORT", "9001")
+    calls = patched_run(envelope(data={"pid": 42}))
+
+    assert _launch() == {"pid": 42}
+
+    assert calls[0]["cmd"][4:] == ["launch", "--background"]
+
+
+def test_launch_refuses_host_with_port_target(patched_run, monkeypatch):
+    """COMFYUI_HOST + COMFYUI_PORT is refused with the configured port named."""
+    monkeypatch.setenv("COMFYUI_HOST", "gpu.example")
+    monkeypatch.setenv("COMFYUI_PORT", "9001")
+    calls = patched_run(envelope(data={"pid": 42}))
+
+    result = _launch()
+
+    assert result["launched"] is False
+    assert result["remote_target"]["port"] == 9001
+    assert calls == []
+
+
+def test_launch_unconfigured_is_unchanged(patched_run):
+    """No remote configured -> byte-identical to today (the guard is a no-op)."""
+    calls = patched_run(envelope(data={"pid": 42}))
+
+    assert _launch() == {"pid": 42}
+
+    assert calls[0]["cmd"][4:] == ["launch", "--background"]
 
 
 # --- system_stats / free_memory annotate a configured remote ---------------

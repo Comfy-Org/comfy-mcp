@@ -127,14 +127,16 @@ def test_search_templates_argv_and_empty_query_pages(patched_run):
 
 
 def test_search_templates_compact_projection(monkeypatch):
-    """Listing rows stay slim, but carry the two paid-vs-local discriminators.
+    """Listing rows stay slim, but carry the paid-vs-local discriminators.
 
     ``tags`` and ``category_title`` are IN the projection on purpose: the
     gallery titles a paid ``API`` template and its free open-source sibling
     identically ("MiniMax H3: Text to Video", twice), so a listing without
     them left an agent unable to tell the routes apart and steered users into
-    the paid one. The heavy fields (``models``/``providers``) still live in
-    ``get_template(name)`` only.
+    the paid one. ``api`` rides alongside as a DERIVED boolean — the one bit
+    of ``tags`` a caller can read without scanning the list itself. The heavy
+    fields (``models``/``providers``) still live in ``get_template(name)``
+    only.
     """
     _patch_ls(monkeypatch)
     row = _rows(server.search_templates())[0]
@@ -145,6 +147,7 @@ def test_search_templates_compact_projection(monkeypatch):
         "output_type",
         "tags",
         "category_title",
+        "api",
     }
     assert "models" not in row and "providers" not in row
 
@@ -188,6 +191,8 @@ def test_search_templates_identical_titles_stay_distinguishable(monkeypatch):
     assert by_name["api_minimax_h3_t2v"]["tags"] == ["API"]
     assert by_name["video_minimax_h3_t2v"]["category_title"] == "Video"
     assert by_name["api_minimax_h3_t2v"]["category_title"] == "Video API"
+    assert by_name["video_minimax_h3_t2v"]["api"] is False
+    assert by_name["api_minimax_h3_t2v"]["api"] is True
     # And the free sibling is isolable without eyeballing tags at all.
     free = _rows(server.search_templates("minimax h3", exclude_api=True))
     assert [r["name"] for r in free] == ["video_minimax_h3_t2v"]
@@ -209,6 +214,103 @@ def test_instructions_carry_the_dual_route_guidance():
     # The example that motivated the bullet, so the next H3-style QA round can
     # find this guidance by searching the constant.
     assert "MiniMax H3" in flat
+
+
+def test_search_templates_rows_flag_api_templates(monkeypatch):
+    """`api` is true exactly for the API-tagged rows, matched case-insensitively.
+
+    Without it the projection stripped `tags` and two templates with identical
+    titles (`api_minimax_h3_t2v` / `video_minimax_h3_t2v` in the real gallery)
+    were indistinguishable in results — so an agent could recommend the paid one
+    while reporting no free version exists.
+    """
+    rows = [
+        {"name": "local_one", "title": "T", "output_type": "image", "tags": []},
+        {"name": "paid_upper", "title": "T", "output_type": "image", "tags": ["API"]},
+        # comfy-cli passes gallery tags through verbatim, so the case is the
+        # gallery's to choose — the same predicate `exclude_api` uses folds it.
+        {"name": "paid_lower", "title": "T", "output_type": "image", "tags": ["api"]},
+        {"name": "paid_mixed", "title": "T", "output_type": "image", "tags": ["Api"]},
+        # A row with no `tags` key at all is local, not a KeyError.
+        {"name": "no_tags", "title": "T", "output_type": "image"},
+        # `tags` present but null, and a non-string item, are both tolerated.
+        {"name": "null_tags", "title": "T", "output_type": "image", "tags": None},
+        {"name": "odd_tags", "title": "T", "output_type": "image", "tags": [None, 7]},
+        # `tags` not a LIST at all — the shapes that decide the whole call, since
+        # the flag is derived for every row of a default page. A bare string
+        # must NOT iterate into its characters (`"API"` -> `A`/`P`/`I`, each a
+        # str, none equal to "api" — an accidental False on a row that says
+        # otherwise), and a number must not raise TypeError mid-listing.
+        {"name": "str_tags", "title": "T", "output_type": "image", "tags": "API"},
+        {"name": "num_tags", "title": "T", "output_type": "image", "tags": 7},
+        {"name": "bool_tags", "title": "T", "output_type": "image", "tags": True},
+        {"name": "dict_tags", "title": "T", "output_type": "image", "tags": {"api": 1}},
+        # A tuple IS a sequence of tags — tolerated, not drift.
+        {"name": "tuple_tags", "title": "T", "output_type": "image", "tags": ("API",)},
+    ]
+    _patch_ls(monkeypatch, rows)
+
+    flags = {r["name"]: r["api"] for r in _rows(server.search_templates())}
+    assert flags == {
+        "local_one": False,
+        "paid_upper": True,
+        "paid_lower": True,
+        "paid_mixed": True,
+        "no_tags": False,
+        "null_tags": False,
+        "odd_tags": False,
+        # Undecodable `tags` report False — the same answer `exclude_api` gives
+        # such a row (it keeps it), so the flag can never contradict the filter.
+        # The point is that the call SURVIVES them, not that False is evidence
+        # the template is free; `get_template(name)` has the real `tags`.
+        "str_tags": False,
+        "num_tags": False,
+        "bool_tags": False,
+        "dict_tags": False,
+        "tuple_tags": True,
+    }
+    assert all(isinstance(v, bool) for v in flags.values())
+
+
+def test_search_templates_exclude_api_page_is_all_api_false(monkeypatch):
+    """The flag and the filter read the same tag, so they can never disagree.
+
+    `exclude_api=True` drops the API rows; whatever survives must therefore
+    report `api: false`. A second copy of the tag test is what would let these
+    two drift apart.
+    """
+    _patch_ls(monkeypatch)
+    kept = _rows(server.search_templates(exclude_api=True))
+    assert kept and all(r["api"] is False for r in kept)
+
+
+def test_search_templates_survives_a_drifted_tags_value_on_every_path(monkeypatch):
+    """A row with a non-list `tags` cannot take down a listing, a filter or a query.
+
+    Three readers walk `tags`: the projected `api` flag (every default call),
+    `exclude_api`'s filter, and `_template_matches`' free-text search — which
+    also walks `models`. All three go through one drift-tolerant accessor, so a
+    single junk row degrades to "no tags on this row" instead of raising
+    `TypeError` and failing the whole call for the 557 good rows beside it.
+    """
+    rows = [
+        {"name": "good", "title": "Good", "output_type": "image", "tags": ["API"]},
+        {
+            "name": "junk",
+            "title": "Junk",
+            "output_type": "image",
+            "tags": 7,
+            "models": 9,
+        },
+    ]
+    _patch_ls(monkeypatch, rows)
+
+    assert _names(server.search_templates()) == ["good", "junk"]
+    assert _names(server.search_templates(exclude_api=True)) == ["junk"]
+    # The query still matches on the fields that ARE readable (name/title), and
+    # a tags/models-only query simply misses the junk row rather than raising.
+    assert _names(server.search_templates(query="junk")) == ["junk"]
+    assert _names(server.search_templates(query="API")) == ["good"]
 
 
 def test_search_templates_query_narrows_reported_cases(monkeypatch):
@@ -282,6 +384,109 @@ def test_search_templates_forwards_gallery_filters(patched_run):
     ]
 
 
+def test_search_templates_runnable_only_adds_flag_and_widens_timeout(patched_run):
+    """`runnable_only` appends `--runnable` and gives the slow first fetch 300s."""
+    calls = patched_run(envelope(data=_payload()))
+
+    server.search_templates(runnable_only=True)
+
+    assert calls[0]["cmd"][4:] == ["templates", "ls", "--runnable"]
+    assert calls[0]["timeout"] == 300.0
+
+
+def test_search_templates_without_runnable_only_keeps_default_timeout(patched_run):
+    """The flag is opt-in: a plain listing stays on the 60s cap and omits `--runnable`."""
+    calls = patched_run(envelope(data=_payload()))
+
+    server.search_templates()
+
+    assert "--runnable" not in calls[0]["cmd"]
+    assert calls[0]["timeout"] == 60.0
+
+
+def test_search_templates_runnable_only_still_narrows_by_query(monkeypatch):
+    """`query` filtering applies on top of the runnable-filtered payload.
+
+    comfy-cli does the `--runnable` narrowing server-side; `query` is the
+    client-side free-text pass this tool owns, and it must still run over
+    whatever rows came back.
+    """
+    # `_patch_ls` stands in for the `--runnable` server-side result.
+    _patch_ls(monkeypatch)
+
+    narrowed = server.search_templates("clip", runnable_only=True)
+    assert _names(narrowed) == ["clip_maker"]
+
+
+_NO_RUNNABLE_USAGE = (
+    "Usage: comfy templates ls [OPTIONS]\n"
+    "Try 'comfy templates ls --help' for help.\n"
+    "Error: No such option: --runnable"
+)
+
+
+def test_search_templates_runnable_only_names_a_missing_flag(patched_run):
+    """A comfy-cli without `--runnable` gets an upgrade error, never the unfiltered gallery.
+
+    The upgrade hint has to name a VERSION. `pip install -U comfy-cli`, which is
+    what this asserted until 2026-11-18, is only an instruction while no release
+    carries the flag — the install it talks to is already the newest one, so an
+    agent that ran it and retried got the same error forever. comfy-cli 1.27.0
+    carries `--runnable`, so the bound is sayable and the hint says it.
+    """
+    calls = patched_run("", returncode=2, stderr=_NO_RUNNABLE_USAGE)
+
+    with pytest.raises(server.ComfyCliError, match="no `--runnable` filter") as ei:
+        server.search_templates(runnable_only=True)
+
+    message = str(ei.value)
+    assert f"comfy-cli>={server._MIN_RUNNABLE_COMFY_CLI_STR}" in message
+    assert "pip install --upgrade" in message
+    assert len(calls) == 1  # no unfiltered re-ask
+
+
+def test_search_templates_runnable_only_keeps_a_caller_forged_phrase_raw(patched_run):
+    """A filter value that spells the parser's phrase cannot fake the version gap."""
+    forged = "No such option: --runnable"
+    patched_run("", returncode=2, stderr=f"Error: Invalid value for '--tag': {forged}")
+
+    with pytest.raises(server.ComfyCliError) as ei:
+        server.search_templates(tag=forged, runnable_only=True)
+
+    assert "no `--runnable` filter" not in str(ei.value)
+
+
+def test_search_templates_runnable_only_reports_no_unmatched_words(monkeypatch):
+    """An empty runnable page names no dead words: they may match a non-runnable row."""
+    _patch_ls(monkeypatch)
+
+    result = server.search_templates("zzzz", runnable_only=True)
+
+    assert result["total"] == 0
+    assert "unmatched_query_words" not in result
+    assert "hint" not in result
+
+
+def test_search_templates_runnable_only_notes_a_configured_remote(
+    patched_run, monkeypatch
+):
+    """`comfy templates` takes no --host: the runnable verdict is comfy-cli's own resolved ComfyUI."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    patched_run(envelope(data=_payload()))
+
+    note = server.search_templates(runnable_only=True)["comfy_target_note"]
+
+    assert (note["host"], note["port"], note["source"]) == (
+        "gpu.example",
+        9001,
+        "COMFYUI_URL",
+    )
+    assert "comfy templates" in note["note"]
+    # A plain listing is gallery metadata, not a verdict about any install.
+    patched_run(envelope(data=_payload()))
+    assert "comfy_target_note" not in server.search_templates()
+
+
 def test_search_templates_exclude_api(monkeypatch):
     """exclude_api drops every row whose tags include `API` (case-insensitive)."""
     _patch_ls(monkeypatch)
@@ -291,6 +496,11 @@ def test_search_templates_exclude_api(monkeypatch):
     assert "flux_i2i" not in names and "seedream_5" not in names
     assert set(names) == {"image_to_image", "basic_txt2img", "clip_maker"}
     assert kept["total"] == 3
+
+    # The fixture tags are upper-case; a lower-case one drops just the same.
+    lowered = [dict(r, tags=[t.lower() for t in r["tags"]]) for r in ROWS]
+    _patch_ls(monkeypatch, lowered)
+    assert set(_names(server.search_templates(exclude_api=True))) == set(names)
 
 
 def test_search_templates_bad_shape_raises(monkeypatch):
@@ -510,11 +720,94 @@ def test_template_tools_reject_embedded_nul(monkeypatch):
 
     for call in (
         lambda: server.get_template("flux\0dev"),
+        lambda: server.check_template("flux\0dev"),
         lambda: server.fetch_template("flux\0dev", "/tmp/flux.json"),
         lambda: server.fetch_template("flux_dev", "/tmp/f\0.json"),
     ):
         with pytest.raises(server.ComfyCliError, match="embedded NUL"):
             call()
+
+
+def test_check_template_argv_and_passes_verdict_through(patched_run):
+    """Passthrough: `comfy --json --where local templates check <name>`, 120s cap.
+
+    The verdict is comfy-cli's own — a thin passthrough hands the envelope data
+    straight back, adding no logic of its own.
+    """
+    verdict = {
+        "verdict": "missing-models",
+        "missing": [
+            {"name": "flux1-dev.safetensors", "url": "https://x/flux.safetensors"}
+        ],
+    }
+    calls = patched_run(envelope(data=verdict))
+
+    result = server.check_template("flux_dev")
+
+    assert calls[0]["cmd"][1:4] == ["--json", "--where", "local"]  # global flags first
+    assert calls[0]["cmd"][4:] == ["templates", "check", "flux_dev"]
+    assert calls[0]["timeout"] == 120.0
+    assert result == verdict  # handed back untouched
+
+
+def test_check_template_rejects_option_like_name(monkeypatch):
+    """A leading-dash name is refused before any child spawns (argument injection).
+
+    ``name`` is a bare positional on ``templates check``, so comfy-cli would read
+    a dash-leading value as an option rather than the template to check.
+    """
+
+    def boom(*a, **k):
+        raise AssertionError("no comfy-cli child may be spawned")
+
+    monkeypatch.setattr(server, "_run_comfy", boom)
+
+    with pytest.raises(server.ComfyCliError, match="leading '-'"):
+        server.check_template("--help")
+
+
+def test_check_template_names_a_missing_verb(patched_run):
+    """A comfy-cli without `templates check` gets an upgrade error, not Click's dump."""
+    patched_run(
+        "",
+        returncode=2,
+        stderr=(
+            "Usage: comfy templates [OPTIONS] COMMAND [ARGS]...\n"
+            "Error: No such command 'check'."
+        ),
+    )
+
+    with pytest.raises(server.ComfyCliError, match="check_template unavailable"):
+        server.check_template("flux_dev")
+
+
+def test_check_template_relays_other_failures_raw(patched_run):
+    """Any failure but the missing verb keeps comfy-cli's own message."""
+    patched_run(
+        envelope(ok=False, error={"code": "template_not_found", "message": "nope"}),
+        returncode=1,
+    )
+
+    with pytest.raises(server.ComfyCliError) as ei:
+        server.check_template("flux_dev")
+
+    assert "unavailable" not in str(ei.value)
+
+
+def test_check_template_notes_a_configured_remote(patched_run, monkeypatch):
+    """With a remote configured the verdict says it is about comfy-cli's own resolved ComfyUI."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    verdict = {"verdict": "runnable"}
+    patched_run(envelope(data=verdict))
+
+    result = server.check_template("flux_dev")
+
+    assert result["verdict"] == "runnable"
+    assert result["comfy_target_note"]["host"] == "gpu.example"
+    assert "comfy templates" in result["comfy_target_note"]["note"]
+    # comfy-cli resolves that ComfyUI itself, so COMFY_LOCAL_URL can move it
+    # off-box: the note must not pin the verdict on this machine.
+    assert "COMFY_LOCAL_URL" in result["comfy_target_note"]["note"]
 
 
 # --- local_check: does the user's install actually support this template? ----
@@ -946,3 +1239,26 @@ def test_an_unrecognized_code_keeps_the_conservative_advice():
 
     assert "update_comfyui" in remedy
     assert "download_model" not in remedy
+
+
+def test_instructions_tell_agents_to_title_hand_written_nodes():
+    """A hand-written graph carries a `_meta.title` per node; templates win.
+
+    Dragged into ComfyUI, an API-format graph is auto-arranged and each node is
+    labelled `_meta.title`, else its generic node-type name — so an untitled
+    graph doesn't say what each step does. Its invented class_types are the
+    likeliest to be wrong, so it is pre-flighted with `validate_workflow`.
+    Tripwire on the load-bearing facts, not whole sentences.
+    """
+    flat = " ".join(instructions.INSTRUCTIONS.split())
+    assert "Hand-writing a workflow" in flat
+    assert "`_meta.title` on EVERY node" in flat
+    assert "layout is auto-generated" in flat
+    assert "`validate_workflow` it before `run_workflow`" in flat
+    assert "Prefer `fetch_template` + `set_workflow_slot`" in flat
+    assert "generic node-type name" in flat
+    # The `run_workflow` description carries the same hint at the call site,
+    # and says the title is a canvas label, not a run prerequisite.
+    doc = " ".join((server.run_workflow.__doc__ or "").split())
+    assert "_meta.title" in doc
+    assert "canvas label only, never execution" in doc
