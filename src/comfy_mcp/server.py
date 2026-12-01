@@ -3598,9 +3598,9 @@ def server_info() -> dict[str, Any]:
           staleness. If either is outdated, tell the user to update FIRST
           (``comfy update comfy`` for core, ``comfy node update <pack>`` for a
           pack) before concluding the catalog lacks something.
-          ``{"unsupported": true}`` (this comfy-cli cannot answer) and
-          ``{"timed_out": true}`` (the probe hit our deadline) both mean
-          nothing is broken — skip staleness advice.
+          ``{"unsupported": true}`` (comfy-cli cannot answer) or
+          ``{"timed_out": true}`` (killed at our deadline) means freshness
+          is UNKNOWN — skip staleness advice, read ``error``.
         - ``comfy_target`` (host/port), only when a remote ComfyUI is
           configured (``COMFYUI_URL``/``COMFYUI_HOST``) — the submit/poll
           tools follow it; this call never probes it.
