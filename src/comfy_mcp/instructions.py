@@ -158,7 +158,7 @@ flows:
   partner model on the user's OWN ComfyUI instead, use
   `emit_partner_workflow(model, out_path)` — it writes a runnable graph and
   spends nothing itself, but the `run_workflow` that executes it still needs
-  `confirm_spend=True`. It covers only `flux-2`, `flux-pro`, `kling-i2v`,
+  `confirm_spend=True`. It covers only `flux-2`, `flux-ultra`, `kling-i2v`,
   `nano-banana`, `seedance`; for any other model, run it locally via an
   existing `API`-tagged gallery template (`search_templates` ->
   `run_template`/`run_workflow`), or hosted via `partner_generate` — never

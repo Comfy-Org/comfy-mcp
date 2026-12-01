@@ -5998,7 +5998,7 @@ async def emit_partner_workflow(
     API-format graph containing the partner's API node and returns — calls no
     partner API, spends nothing. Chain::
 
-        emit_partner_workflow("flux-pro", "/tmp/flux.json", {"prompt": "a red fox"})
+        emit_partner_workflow("flux-ultra", "/tmp/flux.json", {"prompt": "a red fox"})
         run_workflow("/tmp/flux.json", confirm_spend=True)   # the node bills HERE
         fetch_outputs(prompt_id)
 
@@ -11088,17 +11088,8 @@ def search_templates(
         )
     if exclude_api:
         rows = [r for r in rows if not _template_is_api(r)]
-    relaxed = False
-    # A FILTER is a precision instruction, so it must not be able to WIDEN the
-    # result. `exclude_api=True` on "image to image" used to turn 2 correct rows
-    # into 133 wrong ones: the filter removed the only phrase matches, the phrase
-    # pass came back empty, and the all-words fallback then matched every
-    # `X to Video` row on the word "to". The fallback exists to rescue a PHRASING
-    # miss (`MiniMax Text to Video` vs `MiniMax H3: Text to Video`), never a
-    # filtering one — when a filter is what emptied the result, "nothing matches
-    # your filters" is the true answer and 133 videos is not.
-    filtered = exclude_api or bool(tag or type or model or provider)
     unmatched: list[str] = []
+    relaxed = False
     if query:
         q = query.lower()
         candidates = rows
@@ -11111,7 +11102,7 @@ def search_templates(
         # Falling back only when the precise pass finds NOTHING means recall is
         # gained without ever diluting a query that already worked.
         rows = [r for r in candidates if _template_phrase_matches(r, q)]
-        if not rows and not filtered:
+        if not rows:
             rows = [r for r in candidates if _template_matches(r, q)]
             relaxed = bool(rows)
         if not rows and not runnable_only:

@@ -144,7 +144,7 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # its report carries `spends_credits`, the only paid-vs-free signal before a run;
 # and `fetch_outputs` did not say `url` holds a filesystem path for a job that ran
 # on this machine. Each was cut to the contract sentence alone (the first drafts
-# measured 16,869) and together they measure 16,568.
+# measured 16,869) and together they measure 16,569.
 _BUDGET_TOKENS = 16_575
 
 

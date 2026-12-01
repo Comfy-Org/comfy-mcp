@@ -48,8 +48,8 @@ _EMIT_DATA = {"out": "/tmp/flux.json", "model": "flux-pro", "nodes": 2}
 _UNSUPPORTED_ERROR = {
     "code": "emit_workflow_failed",
     "message": (
-        "--emit-workflow does not support model 'flux-ultra'.\n"
-        "Supported models: flux-2, flux-pro, kling-i2v, nano-banana, seedance.\n"
+        "--emit-workflow does not support model 'flux-pro'.\n"
+        "Supported models: flux-2, flux-ultra, kling-i2v, nano-banana, seedance.\n"
         "These map to ComfyUI API nodes; other proxy models have no node "
         "mapping yet."
     ),
@@ -428,12 +428,12 @@ def test_unsupported_model_error_passes_through_with_its_model_list(patched_run)
     patched_run(envelope(ok=False, error=_UNSUPPORTED_ERROR), returncode=1)
 
     with pytest.raises(server.ComfyCliError) as excinfo:
-        _emit("flux-ultra", "/tmp/flux.json")
+        _emit("flux-pro", "/tmp/flux.json")
 
     text = str(excinfo.value)
     assert "emit_workflow_failed" in text  # the structured code
-    assert "does not support model 'flux-ultra'" in text
-    for alias in ("flux-2", "flux-pro", "kling-i2v", "nano-banana", "seedance"):
+    assert "does not support model 'flux-pro'" in text
+    for alias in ("flux-2", "flux-ultra", "kling-i2v", "nano-banana", "seedance"):
         assert alias in text  # the whole supported set, not a summary
     assert "check the model name" in text  # and comfy-cli's own hint
     assert excinfo.value.code == "emit_workflow_failed"
@@ -473,10 +473,28 @@ def test_docstring_states_the_coverage_limit_and_the_fallback():
     """
     doc = server.emit_partner_workflow.__doc__
 
-    for alias in ("flux-2", "flux-pro", "kling-i2v", "nano-banana", "seedance"):
+    for alias in ("flux-2", "flux-ultra", "kling-i2v", "nano-banana", "seedance"):
         assert alias in doc
     assert "partner_generate" in doc  # the fallback for everything else
     assert "run_workflow" in doc and "fetch_outputs" in doc  # the intended chain
+
+
+def test_every_place_that_names_the_emittable_aliases_agrees():
+    """`flux-pro` has no node mapping in comfy-cli; `flux-ultra` does.
+
+    The alias list is stated three times: the docstring's Args, its usage
+    example, and the handshake instructions every client reads. A caller that
+    copies any one of them must get an alias comfy-cli accepts, so none may
+    offer `flux-pro` as emittable.
+    """
+    doc = server.emit_partner_workflow.__doc__
+    instructions = server.mcp.instructions
+
+    assert 'emit_partner_workflow("flux-ultra"' in doc
+    assert 'emit_partner_workflow("flux-pro"' not in doc
+    covers = instructions[instructions.index("It covers only") :].split(";")[0]
+    assert "`flux-ultra`" in covers
+    assert "`flux-pro`" not in covers
 
 
 # --- QA 0.8.0: the emitted file carried no cost provenance -------------------
