@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 from conftest import envelope
@@ -482,19 +483,25 @@ def test_docstring_states_the_coverage_limit_and_the_fallback():
 def test_every_place_that_names_the_emittable_aliases_agrees():
     """`flux-pro` has no node mapping in comfy-cli; `flux-ultra` does.
 
-    The alias list is stated three times: the docstring's Args, its usage
-    example, and the handshake instructions every client reads. A caller that
-    copies any one of them must get an alias comfy-cli accepts, so none may
-    offer `flux-pro` as emittable.
+    The alias list is stated four times: the docstring's Args, its usage
+    example, the handshake instructions every client reads, and the README's
+    tool table. A caller that copies any one of them must get an alias
+    comfy-cli accepts, so none may offer `flux-pro` as emittable.
     """
     doc = server.emit_partner_workflow.__doc__
     instructions = server.mcp.instructions
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
+        encoding="utf-8"
+    )
 
     assert 'emit_partner_workflow("flux-ultra"' in doc
     assert 'emit_partner_workflow("flux-pro"' not in doc
     covers = instructions[instructions.index("It covers only") :].split(";")[0]
     assert "`flux-ultra`" in covers
     assert "`flux-pro`" not in covers
+    maps = readme[readme.index("comfy-cli maps only") :].split(" to a node class")[0]
+    assert "`flux-ultra`" in maps
+    assert "`flux-pro`" not in maps
 
 
 # --- QA 0.8.0: the emitted file carried no cost provenance -------------------
