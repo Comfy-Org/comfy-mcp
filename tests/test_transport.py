@@ -309,3 +309,33 @@ def test_http_serves_one_session_at_a_time(host):
     _, kwargs = server._resolve_transport(env)
     assert kwargs["max_sessions"] == 1
     assert 0 < kwargs["session_idle_timeout"] <= 600
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "http://127.0.0.1",
+        "http://0.0.0.0:8765",
+        "example.com/mcp",
+        "0.0.0.0:8765",
+        "user@example.com",
+        "exa mple.com",
+        "-bad.example",
+    ],
+)
+def test_an_opted_in_host_that_is_not_an_address_is_refused_by_name(host):
+    """The opt-in widens WHERE to bind, not WHAT counts as an address.
+
+    A URL or `host:port` passed the opt-in branch unchecked and reached uvicorn
+    after the startup probes, outside the configuration-error path, as a
+    resolver error that never named `COMFY_MCP_HOST`.
+    """
+    with pytest.raises(errors.ComfyCliError) as excinfo:
+        server._resolve_transport(
+            {
+                server._TRANSPORT_ENV: "http",
+                server._HTTP_HOST_ENV: host,
+                server._ALLOW_REMOTE_BIND_ENV: "1",
+            }
+        )
+    assert server._HTTP_HOST_ENV in str(excinfo.value)
