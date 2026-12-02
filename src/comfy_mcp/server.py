@@ -92,6 +92,7 @@ from mcp.server.elicitation import render_elicitation_schema
 from mcp.server.mcpserver import Context, Image, MCPServer, RequestStateSecurity
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types.version import is_version_at_least
+from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS as _HANDSHAKE_VERSIONS
 from pydantic import BaseModel, Field
 
 from . import (
@@ -14769,6 +14770,85 @@ def _resolve_transport(env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
     return _HTTP_TRANSPORT, kwargs
 
 
+#: Header the SDK routes on; handshake versions (read from the SDK, so an
+#: upgrade that adds one keeps working) take the stateful, session-counted path.
+_PROTOCOL_VERSION_HEADER = b"mcp-protocol-version"
+
+
+def _refuse_sessionless_http(app: Any) -> Any:
+    """Wrap the Streamable HTTP app so every request goes through the session cap.
+
+    ``max_sessions`` bounds STATEFUL sessions only. The SDK sends any request
+    whose ``MCP-Protocol-Version`` is not a handshake version to its sessionless
+    modern entry before it checks that limit, so a second client could call
+    ``auth_login`` while the admitted one holds the session, and read or finish
+    that client's pending sign-in. Process-global state here assumes one client,
+    so those requests are refused with a 400 that says to open a session.
+    Non-HTTP scopes (lifespan) pass through untouched; the session manager's
+    task group starts there.
+    """
+
+    async def guarded(scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            version = next(
+                (
+                    v.decode("latin-1")
+                    for k, v in scope.get("headers", [])
+                    if k.lower() == _PROTOCOL_VERSION_HEADER
+                ),
+                None,
+            )
+            if version is not None and version not in _HANDSHAKE_VERSIONS:
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": (
+                                f"comfy-mcp serves one stateful session over HTTP; "
+                                f"MCP-Protocol-Version {version!r} requests without "
+                                f"a session are not accepted. Send initialize with "
+                                f"one of {', '.join(_HANDSHAKE_VERSIONS)}."
+                            ),
+                        },
+                    }
+                ).encode()
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 400,
+                        "headers": [(b"content-type", b"application/json")],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+        await app(scope, receive, send)
+
+    return guarded
+
+
+def _serve_http(server_obj: Any, kwargs: Mapping[str, Any]) -> None:
+    """Serve Streamable HTTP with :func:`_refuse_sessionless_http` in front.
+
+    Mirrors the SDK's ``run_streamable_http_async`` (build the Starlette app,
+    hand it to uvicorn) because that method offers no hook for ASGI middleware.
+    """
+    import uvicorn
+
+    options = dict(kwargs)
+    host = options.pop("host")
+    port = options.pop("port")
+    starlette_app = server_obj.streamable_http_app(host=host, **options)
+    config = uvicorn.Config(
+        _refuse_sessionless_http(starlette_app),
+        host=host,
+        port=port,
+        log_level=server_obj.settings.log_level.lower(),
+    )
+    anyio.run(uvicorn.Server(config).serve)
+
+
 def _loopback_transport_security(host: str) -> TransportSecuritySettings:
     """DNS-rebinding protection for a loopback bind, stated rather than inherited.
 
@@ -15007,7 +15087,10 @@ def main(args: list[str] | None = None) -> None:
         # transports is a smaller thing to reason about than a rule that holds
         # conditionally, and nothing here needs stdout. Resolved at the top of
         # this function, before any probe or child process.
-        mcp.run(transport=transport, **transport_kwargs)
+        if transport == _HTTP_TRANSPORT:
+            _serve_http(mcp, transport_kwargs)
+        else:
+            mcp.run(transport=transport, **transport_kwargs)
     except PermissionError as exc:
         # Prefer the exception's structured `filename` over re-parsing its text:
         # it is the authoritative path, and it is present for errnos the text
