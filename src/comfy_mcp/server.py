@@ -11053,16 +11053,17 @@ def search_templates(
     Args:
         query: free-text match over name/title/description/tags/models.
             A PHRASE pass first (words consecutive), so ``image to image``
-            stays img2img rather than matching every ``text to image`` row.
-            Only if that finds nothing does an all-words pass run, marked
+            stays img2img, not every ``text to image`` row. If that finds
+            nothing, an all-words pass runs, marked
             ``match: "all-words"``: EVERY word must prefix a word in the row,
             so ``MiniMax Text to Video`` finds ``MiniMax H3: Text to Video``.
             Word-anchored: ``flux`` finds ``flux2``, ``ext`` misses ``text``.
             No match adds ``unmatched_query_words`` naming the dead words.
         tag/type/model/provider: forwarded filters (``tag``/``type`` exact,
             ``model``/``provider`` substring).
-        exclude_api: drop ``API``-tagged rows; never adds any-order matches
-            (``excluded_api_matches`` counts removed phrase matches).
+        exclude_api: drop ``API``-tagged rows. If that empties the phrase
+            pass, all-words needs the words IN ORDER in one field, whole
+            words but the last (``excluded_api_matches``: phrase hits removed).
         runnable_only: keep only templates every weight for which is already on
             THIS install (``comfy templates ls --runnable``) — comfy-cli's own
             runnable filter. Weights only — step-4 validation is still
