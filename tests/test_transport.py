@@ -70,7 +70,7 @@ def test_http_spellings_resolve_to_the_sdk_transport_name(spelling):
     transport, kwargs = server._resolve_transport({server._TRANSPORT_ENV: spelling})
     assert transport == "streamable-http"
     assert kwargs["host"] == "127.0.0.1"
-    assert kwargs["port"] == 8000
+    assert kwargs["port"] == 8765
     assert kwargs["transport_security"].enable_dns_rebinding_protection
 
 
@@ -283,3 +283,12 @@ def test_a_comfy_cli_error_while_serving_is_not_reported_as_config(monkeypatch):
     monkeypatch.delenv(server._TRANSPORT_ENV, raising=False)
     with pytest.raises(errors.ComfyCliError, match="raised while serving"):
         server.main([])
+
+
+def test_default_port_stays_clear_of_comfyui_and_desktop():
+    """8000 is Desktop's preferred port and it walks upward from there when taken;
+    8188 is ComfyUI's. A default inside either would collide, or make
+    `launch_comfyui`/`restart_comfyui` treat this listener as a ComfyUI to kill."""
+    port = server._DEFAULT_HTTP_PORT
+    assert not 8000 <= port <= 8099
+    assert port != 8188
