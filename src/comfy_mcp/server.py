@@ -14892,6 +14892,22 @@ def main(args: list[str] | None = None) -> None:
         # the same translated guidance as the rest.
         if cli._handle_argv(sys.argv[1:] if args is None else args, _MIN_COMFY_CLI_STR):
             return
+        # Resolve the transport BEFORE the startup probe and the gallery-warm
+        # child below: a typo'd transport, host or port is a value a human typed
+        # into an `env` block, so it should fail at once rather than wait on a
+        # `comfy` probe, and it must not leave the warm thread's `comfy` child
+        # orphaned when the process exits. The `except` is scoped to this one
+        # call so a `ComfyCliError` raised while serving keeps its traceback
+        # instead of being reported as a configuration error.
+        try:
+            transport, transport_kwargs = _resolve_transport(os.environ)
+        except ComfyCliError as exc:
+            # Reported on stderr — where MCP clients collect server logs, and
+            # the only channel that is safe before the transport is chosen —
+            # then a non-zero exit, the same posture the TCC branch below takes.
+            # Not a traceback: the useful output names the variable.
+            print(f"comfy-mcp: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(2) from exc
         # Before serving: enrich the handshake instructions with the one-shot
         # machine snapshot. Runs inside this try on purpose — the
         # probe swallows its own failures (including a PermissionError, an
@@ -14940,8 +14956,8 @@ def main(args: list[str] | None = None) -> None:
         # `_resolve_transport`). The stdout rule is NOT relaxed under HTTP even
         # though it could be: `failure_log` keeping one discipline for both
         # transports is a smaller thing to reason about than a rule that holds
-        # conditionally, and nothing here needs stdout.
-        transport, transport_kwargs = _resolve_transport(os.environ)
+        # conditionally, and nothing here needs stdout. Resolved at the top of
+        # this function, before any probe or child process.
         mcp.run(transport=transport, **transport_kwargs)
     except PermissionError as exc:
         # Prefer the exception's structured `filename` over re-parsing its text:
@@ -14959,16 +14975,6 @@ def main(args: list[str] | None = None) -> None:
             flush=True,
         )
         raise SystemExit(1) from exc
-    except ComfyCliError as exc:
-        # A misconfigured transport, bind address or port. Reported on stderr —
-        # where MCP clients collect server logs, and the only channel that is
-        # safe before the transport is even chosen — and then a non-zero exit,
-        # the same posture the TCC branch above takes. Specifically NOT re-raised
-        # as a traceback: every one of these is a value a human typed into an
-        # `env` block, so the useful output names the variable, and a stack
-        # through `_resolve_transport` names nothing they can act on.
-        print(f"comfy-mcp: {exc}", file=sys.stderr, flush=True)
-        raise SystemExit(2) from exc
 
 
 if __name__ == "__main__":

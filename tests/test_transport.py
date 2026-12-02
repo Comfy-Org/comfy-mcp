@@ -249,3 +249,37 @@ def test_an_out_of_range_port_is_refused_before_it_reaches_the_sdk(bad):
             {server._TRANSPORT_ENV: "http", server._HTTP_PORT_ENV: bad}
         )
     assert server._HTTP_PORT_ENV in str(caught.value)
+
+
+def test_a_bad_transport_exits_before_any_startup_probe_or_child(monkeypatch, capsys):
+    """A typo'd transport fails fast: no `comfy` probe, no gallery-warm child.
+
+    Resolving after the probes made a bad value wait on them, and could leave
+    the warm thread's `comfy` child orphaned when the process exited with 2.
+    """
+    calls: list[str] = []
+    monkeypatch.setattr(
+        server, "_apply_startup_instructions", lambda: calls.append("probe")
+    )
+    monkeypatch.setattr(server, "_warm_template_gallery", lambda: calls.append("warm"))
+    monkeypatch.setattr(server.mcp, "run", lambda **_: calls.append("run"))
+    monkeypatch.setenv(server._TRANSPORT_ENV, "htp")
+    with pytest.raises(SystemExit) as caught:
+        server.main([])
+    assert caught.value.code == 2
+    assert calls == []
+    assert server._TRANSPORT_ENV in capsys.readouterr().err
+
+
+def test_a_comfy_cli_error_while_serving_is_not_reported_as_config(monkeypatch):
+    """Only transport resolution is a config error; one raised by `mcp.run` keeps its traceback."""
+    monkeypatch.setattr(server, "_apply_startup_instructions", lambda: None)
+    monkeypatch.setattr(server, "_warm_template_gallery", lambda: None)
+
+    def boom(**_):
+        raise errors.ComfyCliError("raised while serving")
+
+    monkeypatch.setattr(server.mcp, "run", boom)
+    monkeypatch.delenv(server._TRANSPORT_ENV, raising=False)
+    with pytest.raises(errors.ComfyCliError, match="raised while serving"):
+        server.main([])
