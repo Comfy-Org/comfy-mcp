@@ -16,7 +16,8 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   already running next to ComfyUI, in the same container or on another machine,
   had nothing to connect to. Set `COMFY_MCP_TRANSPORT=http` (or
   `streamable-http`) to serve Streamable HTTP instead, with `COMFY_MCP_HOST` and
-  `COMFY_MCP_PORT` for the listener. Unset, everything behaves exactly as
+  `COMFY_MCP_PORT` for the listener (default `127.0.0.1:8765`, clear of
+  ComfyUI Desktop's 8000 and ComfyUI's 8188). Unset, everything behaves exactly as
   before. **The bind is loopback by default and a non-loopback address is
   refused** unless `COMFY_MCP_ALLOW_REMOTE_BIND=1` is also set: this server has
   no authentication and neither does the ComfyUI it drives, so binding it wide

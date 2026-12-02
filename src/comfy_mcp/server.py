@@ -14704,8 +14704,12 @@ _TRANSPORTS = {
 #: security property this whole block is organized around, and a default that
 #: lives only in a dependency is one an upgrade can change silently.
 _DEFAULT_HTTP_HOST = "127.0.0.1"
-#: The SDK's default port, restated for the same reason.
-_DEFAULT_HTTP_PORT = 8000
+#: NOT the SDK's default (8000): that is ComfyUI Desktop's preferred port, and
+#: Desktop walks upward from it when it is taken, so serving there either fails
+#: with EADDRINUSE or pushes Desktop elsewhere and makes `launch_comfyui` /
+#: `restart_comfyui` on 8000 treat this listener as a ComfyUI to kill. 8188 is
+#: ComfyUI's own default. 8765 sits clear of both.
+_DEFAULT_HTTP_PORT = 8765
 
 
 def _resolve_transport(env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:

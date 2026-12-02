@@ -1250,14 +1250,14 @@ container — that one or more clients connect to over the network, rather than 
 each client spawns for itself.
 
 ```bash
-COMFY_MCP_TRANSPORT=http comfy-mcp       # listens on http://127.0.0.1:8000/mcp
+COMFY_MCP_TRANSPORT=http comfy-mcp       # listens on http://127.0.0.1:8765/mcp
 ```
 
 | Variable | Default | What it does |
 |---|---|---|
 | `COMFY_MCP_TRANSPORT` | `stdio` | `stdio`, or `http` (`streamable-http` is the same thing spelled the SDK's way). An unrecognized value is an error, not a silent fall back to stdio. |
 | `COMFY_MCP_HOST` | `127.0.0.1` | Bind address. Non-loopback needs `COMFY_MCP_ALLOW_REMOTE_BIND` — see below. |
-| `COMFY_MCP_PORT` | `8000` | Listen port. |
+| `COMFY_MCP_PORT` | `8765` | Listen port. Not 8000, which is ComfyUI Desktop's port. |
 | `COMFY_MCP_ALLOW_REMOTE_BIND` | unset | Set to `1` to permit a non-loopback `COMFY_MCP_HOST`. |
 
 `COMFY_MCP_HOST` and `COMFY_MCP_PORT` are read **only** on the HTTP transport. Set
@@ -1290,7 +1290,7 @@ which is not resolved — counts as remote and needs the opt-in.
 ### Checking it came up
 
 ```bash
-$ curl -sS -X POST http://127.0.0.1:8000/mcp \
+$ curl -sS -X POST http://127.0.0.1:8765/mcp \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
