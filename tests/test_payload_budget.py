@@ -137,15 +137,7 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # proof clauses into one sentence paid 5 tokens back, so the measurement is 16,467 of
 # 16,500 after the edit, and the next growth is still a decision. `download`'s own
 # per-tool ceiling in `test_downloads.py` moved 245 -> 255 for the same clause.
-#
-# 16,500 -> 16,575 for three contract corrections a caller cannot work around by
-# reading elsewhere: `emit_partner_workflow` named `flux-pro` as emittable when
-# the alias with a node mapping is `flux-ultra`; `validate_workflow` never said
-# its report carries `spends_credits`, the only paid-vs-free signal before a run;
-# and `fetch_outputs` did not say `url` holds a filesystem path for a job that ran
-# on this machine. Each was cut to the contract sentence alone (the first drafts
-# measured 16,869) and together they measure 16,569.
-_BUDGET_TOKENS = 16_575
+_BUDGET_TOKENS = 16_500
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

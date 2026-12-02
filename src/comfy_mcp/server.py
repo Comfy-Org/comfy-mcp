@@ -6004,9 +6004,9 @@ async def emit_partner_workflow(
 
     Args:
         model: only FIVE aliases map to a node — ``flux-2``, ``flux-ultra``,
-            ``kling-i2v``, ``nano-banana``, ``seedance`` (``flux-pro`` does
-            NOT). Everything else raises; route to ``partner_generate`` instead
-            (narrow coverage, not "unsupported").
+            ``kling-i2v``, ``nano-banana``, ``seedance``. Everything else
+            raises; route to ``partner_generate`` instead (narrow coverage,
+            not "unsupported").
         params: the model's own inputs, same validation as ``partner_generate``;
             optional even where the proxy requires them (defaults fillable
             later via ``set_workflow_slot``).
@@ -7851,9 +7851,7 @@ def fetch_outputs(
     ``structuredContent`` manifest of every output's path/type/size; video and
     over-cap files are path-only records (``preview_media`` renders a video).
 
-    ``url``/``urls`` is a filesystem path, not a URL, for a job that ran on
-    this machine: branch on ``startswith("http")``. ``files[*].path`` (only
-    with ``url_only=False``) is the local copy.
+    A local job's ``url``/``urls`` is a filesystem path, not a URL.
     """
     prompt_id = argv._guard_prompt_id(prompt_id)
     # `out_dir` is the sibling client-supplied positional and rides the same argv
@@ -13992,10 +13990,8 @@ def validate_workflow(workflow_path: str, object_info_path: str = "") -> Any:
 
     Returns:
         comfy-cli's own report: ``{"valid": bool, "errors": [...], "warnings":
-        [...], "partner_nodes": [...], "spends_credits": bool, ...}``.
-        ``spends_credits`` is the paid-vs-free signal — a billing graph is
-        still ``valid: true`` — so check it BEFORE ``run_workflow``.
-        AN INVALID WORKFLOW IS A NORMAL RETURN, NOT AN ERROR —
+        [...], "spends_credits": bool, ...}``. A paid graph is ``valid``
+        too. AN INVALID WORKFLOW IS A NORMAL RETURN, NOT AN ERROR —
         read ``.get("valid")`` before running; a missing key means "not
         cleared". Each finding's keys (``node_id``, ``field``, ``code``,
         ``suggestions``) are OPTIONAL — use ``.get()``, never ``[]``. Raising
