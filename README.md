@@ -1246,8 +1246,11 @@ needed for that, and nothing below changes it.
 
 Set `COMFY_MCP_TRANSPORT=http` to serve **Streamable HTTP** instead. That suits a
 different shape: a server already running next to ComfyUI — commonly in the same
-container — that one or more clients connect to over the network, rather than one
-each client spawns for itself.
+container — that a client connects to over the network, rather than one each
+client spawns for itself. It serves **one session at a time**: a second client
+gets HTTP 503 until the first disconnects, or until its session has been idle
+for 10 minutes. Some server state (an in-flight `auth_login`, for one) is not
+yet scoped per session, and sharing it across clients would be unsafe.
 
 ```bash
 COMFY_MCP_TRANSPORT=http comfy-mcp       # listens on http://127.0.0.1:8765/mcp

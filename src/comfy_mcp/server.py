@@ -14710,6 +14710,9 @@ _DEFAULT_HTTP_HOST = "127.0.0.1"
 #: `restart_comfyui` on 8000 treat this listener as a ComfyUI to kill. 8188 is
 #: ComfyUI's own default. 8765 sits clear of both.
 _DEFAULT_HTTP_PORT = 8765
+#: See `_resolve_transport`: process-global state assumes one session.
+_HTTP_MAX_SESSIONS = 1
+_HTTP_SESSION_IDLE_TIMEOUT_S = 600.0
 
 
 def _resolve_transport(env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
@@ -14743,7 +14746,21 @@ def _resolve_transport(env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
         # into an outage.
         return _STDIO_TRANSPORT, {}
     host = _resolve_http_host(env)
-    kwargs: dict[str, Any] = {"host": host, "port": _resolve_http_port(env)}
+    kwargs: dict[str, Any] = {
+        "host": host,
+        "port": _resolve_http_port(env),
+        # One session at a time. Module-level state — the in-flight
+        # `auth_login` child in `_login_child`, among others — was designed for
+        # the single stdio session, so a second concurrent HTTP session could
+        # receive the first one's pending OAuth URL or finish that sign-in with
+        # its own account. The SDK answers a second `initialize` with 503 until
+        # the first session ends. Per-session scoping would lift this; until
+        # then the cap is the safe shape.
+        "max_sessions": _HTTP_MAX_SESSIONS,
+        # Shorter than the SDK's 30 minutes so a client that crashed without
+        # closing its session frees the one slot reasonably soon.
+        "session_idle_timeout": _HTTP_SESSION_IDLE_TIMEOUT_S,
+    }
     if _address_is_loopback(host):
         kwargs["transport_security"] = _loopback_transport_security(host)
     return _HTTP_TRANSPORT, kwargs
