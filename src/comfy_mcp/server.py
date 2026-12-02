@@ -14755,7 +14755,10 @@ def _resolve_transport(env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
         # receive the first one's pending OAuth URL or finish that sign-in with
         # its own account. The SDK answers a second `initialize` with 503 until
         # the first session ends. Per-session scoping would lift this; until
-        # then the cap is the safe shape.
+        # then the cap is the safe shape. NOT a complete guard yet: the SDK
+        # routes sessionless modern-protocol requests around the cap, and a
+        # login child outlives the session that started it (open review
+        # findings on comfy-mcp#334).
         "max_sessions": _HTTP_MAX_SESSIONS,
         # Shorter than the SDK's 30 minutes so a client that crashed without
         # closing its session frees the one slot reasonably soon.
@@ -14833,6 +14836,15 @@ def _resolve_http_host(env: Mapping[str, str]) -> str:
     if _address_is_loopback(host):
         return host
     if _env_opted_in(env, _ALLOW_REMOTE_BIND_ENV):
+        if not _is_bindable_host_syntax(host):
+            # The opt-in widens WHERE to bind, not what counts as an address.
+            # Unchecked, a URL or `host:port` reached uvicorn after the startup
+            # probes as a resolver error that never named this variable.
+            raise ComfyCliError(
+                f"{_HTTP_HOST_ENV}={host!r} is not a bind address. Give a bare "
+                f"IP address or hostname (for example 0.0.0.0 or comfy.internal) "
+                f"with no scheme, port or path; the port is {_HTTP_PORT_ENV}."
+            )
         return host
     raise ComfyCliError(
         f"{_HTTP_HOST_ENV}={host!r} is not a loopback address, and this server "
@@ -14843,6 +14855,22 @@ def _resolve_http_host(env: Mapping[str, str]) -> str:
         f"through a tunnel or a reverse proxy that authenticates is the safer "
         f"shape. To bind it anyway, set {_ALLOW_REMOTE_BIND_ENV}=1."
     )
+
+
+_HOSTNAME_LABEL = re.compile(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)")
+
+
+def _is_bindable_host_syntax(host: str) -> bool:
+    """True for a bare IP literal or an RFC 1123 hostname, nothing else."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    name = host[:-1] if host.endswith(".") else host
+    if not name or len(name) > 253:
+        return False
+    return all(_HOSTNAME_LABEL.fullmatch(label) for label in name.split("."))
 
 
 def _resolve_http_port(env: Mapping[str, str]) -> int:
