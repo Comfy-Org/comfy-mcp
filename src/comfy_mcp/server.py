@@ -11052,17 +11052,13 @@ def search_templates(
 
     Args:
         query: free-text match over name/title/description/tags/models.
-            Two passes. A PHRASE pass first — the words must appear
-            consecutively — so ``image to image`` stays img2img rather than
-            matching every ``text to image`` row. Only if that finds nothing
-            does an all-words pass run, and the reply then carries
-            ``match: "all-words"`` so a widened result is never mistaken for an
-            exact one. In the all-words pass: EVERY word must prefix a word in
-            the row, so
-            ``MiniMax Text to Video`` finds ``MiniMax H3: Text to Video``, and
-            each extra word only narrows. Word-anchored, so ``flux`` finds
-            ``flux2`` but ``ext`` does not match ``text``. When nothing matches,
-            the reply carries ``unmatched_query_words`` naming the dead words.
+            A PHRASE pass first (words consecutive), so ``image to image``
+            stays img2img rather than matching every ``text to image`` row.
+            Only if that finds nothing does an all-words pass run, marked
+            ``match: "all-words"``: EVERY word must prefix a word in the row,
+            so ``MiniMax Text to Video`` finds ``MiniMax H3: Text to Video``.
+            Word-anchored: ``flux`` finds ``flux2``, ``ext`` misses ``text``.
+            No match adds ``unmatched_query_words`` naming the dead words.
         tag/type/model/provider: forwarded filters (``tag``/``type`` exact,
             ``model``/``provider`` substring).
         exclude_api: drop ``API``-tagged rows; never adds any-order matches
