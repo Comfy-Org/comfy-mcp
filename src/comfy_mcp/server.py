@@ -4396,8 +4396,8 @@ async def run_workflow(
             of consent. A client that cannot elicit gets no prompt, and there
             True is the only consent there is: set it ONLY when the user has
             actually agreed to spend — never merely to clear an error. False
-            leaves a paid graph to fail closed (``spend_consent_required``,
-            nothing spent).
+            leaves a paid graph to fail closed on an engine with the spend gate
+            (``spend_consent_required``, nothing spent).
 
     Gotchas:
         - A workflow requesting a huge allocation can pass validation and then
@@ -6459,8 +6459,9 @@ async def _resolve_optin_spend_consent(
        raised only when the caller is actually asking to unlock spending.
 
        **``run_workflow`` goes one step further and the difference matters.**
-       It reaches here only after ``comfy run`` has refused the graph with
-       ``spend_consent_required``, because "the caller asked to unlock
+       It normally reaches here only after ``comfy run`` has refused the graph
+       with ``spend_consent_required`` (the exception is an engine with no
+       spend gate, where it asks up front and no refusal exists), because "the caller asked to unlock
        spending" turned out not to mean "this graph can spend": an agent reads
        the tool description and passes ``confirm_spend=True`` prophylactically,
        so every run of a free graph raised a credit prompt (comfy-mcp#300).

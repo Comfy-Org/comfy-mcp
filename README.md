@@ -734,8 +734,9 @@ agent reading this tool's description has every reason to pass `confirm_spend=Tr
 prophylactically, and when the prompt hung off the argument that meant a credit confirmation in
 front of every run, including the overwhelming majority that cost nothing ([#300][i300]). Now the
 question only reaches you when there is a real answer to give, and when nothing has been spent
-yet. When you decline, the engine's refusal already stopped the run and names the offending
-`partner_nodes`, so you also learn *which* nodes cost money without a second call. Consent is
+yet. When you decline, nothing runs and nothing is spent. With `confirm_spend=False` the engine's
+refusal comes back as-is and names the offending `partner_nodes`; a declined prompt currently
+returns a plain "spend not confirmed" without that list. Consent is
 resolved once per call — the server's brief credential retry never re-asks you, and a second
 refusal on the run you approved is the engine's answer rather than a cue to ask again.
 

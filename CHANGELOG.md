@@ -211,8 +211,10 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   `confirm_spend=False`, because "`comfy run`'s spend gate is not in a
   comfy-cli release yet" and the graph would therefore run and spend. The gate
   shipped in comfy-cli **1.14.0 on 2026-08-04** — which is this server's own
-  enforced floor — so on every install this server will talk to at all, the
-  opposite was true: the graph fails closed and spends nothing. The message now
+  enforced floor — so on every engine that has the gate, the opposite was
+  true: the graph fails closed and spends nothing. A build whose version
+  cannot be parsed can pass the fail-open version guard without the gate; that
+  case is still asked up front, because it would spend. The message now
   says so, and says it knowing the graph is paid, because the engine has
   already refused it by the time anyone is asked.
 
