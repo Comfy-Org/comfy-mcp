@@ -25,6 +25,8 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   bad port, or a non-loopback bind without the opt-in each fail at startup with
   a message naming the variable, rather than falling back to stdio and leaving
   nothing listening on the port you expected.
+  Every loopback bind also validates the `Host` and `Origin` headers, so a
+  web page cannot reach the listener through DNS rebinding.
 
 - **Comfy Desktop's port is discovered when nothing is configured.** Comfy
   Desktop picks its port per launch (it moves off 8000 when that is taken), so

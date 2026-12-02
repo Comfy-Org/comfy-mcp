@@ -69,7 +69,9 @@ def test_stdio_ignores_the_http_knobs_rather_than_refusing():
 def test_http_spellings_resolve_to_the_sdk_transport_name(spelling):
     transport, kwargs = server._resolve_transport({server._TRANSPORT_ENV: spelling})
     assert transport == "streamable-http"
-    assert kwargs == {"host": "127.0.0.1", "port": 8000}
+    assert kwargs["host"] == "127.0.0.1"
+    assert kwargs["port"] == 8000
+    assert kwargs["transport_security"].enable_dns_rebinding_protection
 
 
 def test_sse_is_not_offered():
@@ -88,7 +90,31 @@ def test_loopback_hosts_need_no_opt_in(host):
     _, kwargs = server._resolve_transport(
         {server._TRANSPORT_ENV: "http", server._HTTP_HOST_ENV: host}
     )
-    assert kwargs["host"] == host
+    # The bracketed URL spelling is bound as the bare literal: `[::1]` is not
+    # an address, and handing it to uvicorn fails inside `getaddrinfo`.
+    assert kwargs["host"] == host.strip("[]")
+
+
+@pytest.mark.parametrize(
+    "host", _LOOPBACK_HOSTS + ["LOCALHOST", "::ffff:127.0.0.1", "127.1.2.3"]
+)
+def test_every_loopback_bind_gets_dns_rebinding_protection(host):
+    """Not only the three spellings the SDK auto-protects.
+
+    The SDK enables Host/Origin validation by itself only for `127.0.0.1`,
+    `localhost` and `::1`. Any other loopback spelling this server accepts
+    without an opt-in must still carry it, and must allow the address bound.
+    """
+    _, kwargs = server._resolve_transport(
+        {server._TRANSPORT_ENV: "http", server._HTTP_HOST_ENV: host}
+    )
+    security = kwargs["transport_security"]
+    assert security.enable_dns_rebinding_protection
+    bare = host.strip("[]").lower()
+    bound = f"[{bare}]" if ":" in bare else bare
+    assert f"{bound}:*" in security.allowed_hosts
+    assert f"http://{bound}:*" in security.allowed_origins
+    assert "evil.example:*" not in security.allowed_hosts
 
 
 @pytest.mark.parametrize("host", _REMOTE_HOSTS)
@@ -121,6 +147,8 @@ def test_non_loopback_bind_is_allowed_with_the_opt_in(host, opt_in):
         }
     )
     assert kwargs["host"] == host
+    # The Host a client sends through a proxy is not knowable here.
+    assert "transport_security" not in kwargs
 
 
 @pytest.mark.parametrize("value", ["0", "false", "no", "off", "", "  ", "maybe"])
@@ -191,7 +219,8 @@ def test_a_non_integer_port_is_named_or_falls_back_to_the_default(bad):
 @pytest.mark.parametrize("bad", ["0", "-1", "65536", "99999999"])
 def test_an_out_of_range_port_is_refused_before_it_reaches_the_sdk(bad):
     """Named here rather than surfacing as a socket error with no variable in it."""
-    with pytest.raises(errors.ComfyCliError):
+    with pytest.raises(errors.ComfyCliError) as caught:
         server._resolve_transport(
             {server._TRANSPORT_ENV: "http", server._HTTP_PORT_ENV: bad}
         )
+    assert server._HTTP_PORT_ENV in str(caught.value)

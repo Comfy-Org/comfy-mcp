@@ -90,6 +90,7 @@ import anyio.to_thread
 from mcp import types
 from mcp.server.elicitation import render_elicitation_schema
 from mcp.server.mcpserver import Context, Image, MCPServer, RequestStateSecurity
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types.version import is_version_at_least
 from pydantic import BaseModel, Field
 
@@ -14737,10 +14738,38 @@ def _resolve_transport(env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
         # all, and refusing to start would turn a harmless leftover variable
         # into an outage.
         return _STDIO_TRANSPORT, {}
-    return _HTTP_TRANSPORT, {
-        "host": _resolve_http_host(env),
-        "port": _resolve_http_port(env),
-    }
+    host = _resolve_http_host(env)
+    kwargs: dict[str, Any] = {"host": host, "port": _resolve_http_port(env)}
+    if _address_is_loopback(host):
+        kwargs["transport_security"] = _loopback_transport_security(host)
+    return _HTTP_TRANSPORT, kwargs
+
+
+def _loopback_transport_security(host: str) -> TransportSecuritySettings:
+    """DNS-rebinding protection for a loopback bind, stated rather than inherited.
+
+    The SDK turns Host/Origin validation on by itself only when ``host`` is one
+    of the exact strings ``127.0.0.1``, ``localhost`` or ``::1``. Every other
+    spelling :func:`_address_is_loopback` accepts without an opt-in —
+    ``127.0.0.53``, ``LOCALHOST``, ``::ffff:127.0.0.1`` — would otherwise get an
+    unauthenticated listener with no Host check, which a web page can reach
+    through DNS rebinding. So the settings are built here for every loopback
+    bind: the SDK's own three names plus the address actually bound.
+
+    A non-loopback bind (``COMFY_MCP_ALLOW_REMOTE_BIND=1``) gets none, because
+    the Host header a client sends through a tunnel or proxy is not knowable
+    here; that bind is the operator's explicit choice and the refusal message
+    already tells them to put an authenticating proxy in front of it.
+    """
+    names = ["127.0.0.1", "localhost", "[::1]"]
+    bound = f"[{host}]" if ":" in host else host
+    if bound.lower() not in names:
+        names.append(bound.lower())
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[f"{n}:*" for n in names],
+        allowed_origins=[f"http://{n}:*" for n in names],
+    )
 
 
 def _resolve_http_host(env: Mapping[str, str]) -> str:
@@ -14769,6 +14798,12 @@ def _resolve_http_host(env: Mapping[str, str]) -> str:
     listener.
     """
     host = env.get(_HTTP_HOST_ENV, "").strip() or _DEFAULT_HTTP_HOST
+    if host.startswith("[") and host.endswith("]"):
+        # `[::1]` is how a v6 literal is copied out of a URL, but the bracketed
+        # form is not an address: uvicorn hands it to `getaddrinfo`, which fails
+        # with a resolver error that never names this variable. Bind the bare
+        # literal instead.
+        host = host[1:-1]
     if _address_is_loopback(host):
         return host
     if _env_opted_in(env, _ALLOW_REMOTE_BIND_ENV):
@@ -14798,7 +14833,12 @@ def _resolve_http_port(env: Mapping[str, str]) -> int:
         port = int(raw, 10)
     except ValueError:
         raise ComfyCliError(f"{_HTTP_PORT_ENV}={raw!r} is not an integer.") from None
-    return argv._guard_log_port(port)
+    try:
+        return argv._guard_log_port(port)
+    except ComfyCliError as exc:
+        # The shared guard's text says "invalid port" and nothing else; the
+        # person reading it typed a value into an `env` block, so name it.
+        raise ComfyCliError(f"{_HTTP_PORT_ENV}={raw!r}: {exc}") from None
 
 
 def _env_opted_in(env: Mapping[str, str], name: str) -> bool:
