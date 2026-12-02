@@ -4338,7 +4338,7 @@ async def auth_login(ctx: Context | None = None) -> Any:
     owner = _login_owner(ctx)
     async with _login_lock_for_loop():
         child = _login_child
-        if child is not None and child.owner is not owner:
+        if child is not None and child.owner != owner:
             # Started by another MCP session (HTTP: a client that connected
             # after the first one's session ended). Handing it this flow would
             # give it someone else's OAuth URL, or let it finish that sign-in
@@ -4362,18 +4362,59 @@ async def auth_login(ctx: Context | None = None) -> Any:
         child, payload = await _start_login()
         child.owner = owner
         _login_child = child
+        _reap_login_at_session_end(ctx, child)
         return payload
 
 
-def _login_owner(ctx: Context | None) -> Any:
-    """The calling MCP session, or None outside a live request."""
+def _login_owner(ctx: Context | None) -> str | None:
+    """The calling HTTP session's ``Mcp-Session-Id``, or None (stdio, no request).
+
+    Not ``ctx.session``: the SDK builds a fresh ``ServerSession`` for every
+    request, so its identity differs between two calls from the same client and
+    a pending sign-in would be reaped on the very next poll. The transport's
+    session id is stable for the life of an HTTP session, and absent under
+    stdio, where there is only ever one client.
+    """
     if ctx is None:
         return None
     try:
-        return ctx.session
+        headers = ctx.headers
     except (AttributeError, ValueError):
-        # `Context.session` raises ValueError outside a live request.
+        # `Context.request_context` raises ValueError outside a live request.
         return None
+    if not headers:
+        return None
+    return headers.get("mcp-session-id") or None
+
+
+def _reap_login_at_session_end(ctx: Context | None, child: _LoginChild) -> None:
+    """Abandon ``child`` when the HTTP session that started it ends.
+
+    Without this, a login started by a session that then ends (client DELETE,
+    idle timeout, crash) keeps running until another session calls
+    ``auth_login``, so the first client's browser could still finish that
+    sign-in and change the shared credentials after a new client connected.
+    Registered only for an HTTP session (``child.owner`` set): a stdio
+    connection's teardown is process exit, and a sessionless single-exchange
+    connection closes after every request, which would kill the flow at once.
+    """
+    if child.owner is None or ctx is None:
+        return
+    try:
+        connection = ctx.request_context.session._connection  # SDK keeps it private
+        stack = connection.exit_stack
+    except (AttributeError, ValueError):
+        return
+
+    async def _reap() -> None:
+        global _login_child
+        async with _login_lock_for_loop():
+            if _login_child is not child:
+                return
+            _login_child = None
+        await _abandon_login_child(child)
+
+    stack.push_async_callback(_reap)
 
 
 @mcp.tool(
@@ -14783,8 +14824,7 @@ def _resolve_transport(env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
         # the first session ends. Per-session scoping would lift this; until
         # then the cap is the safe shape. The SDK routes sessionless
         # modern-protocol requests around the cap; `_serve_http` refuses them.
-        # A login child left by an ended session is reaped by `auth_login`
-        # when another session calls it.
+        # A login child is reaped when the session that started it ends.
         "max_sessions": _HTTP_MAX_SESSIONS,
         # Shorter than the SDK's 30 minutes so a client that crashed without
         # closing its session frees the one slot reasonably soon.
