@@ -117,6 +117,31 @@ def test_every_loopback_bind_gets_dns_rebinding_protection(host):
     assert "evil.example:*" not in security.allowed_hosts
 
 
+def test_loopback_protection_accepts_port_less_host_and_origin():
+    """A client on the default port sends `Host` and `Origin` without one.
+
+    The SDK's `name:*` wildcard only matches when a colon follows the name, so
+    the exact forms must be listed too, and an unrelated host must still fail.
+    """
+    from mcp.server.transport_security import TransportSecurityMiddleware
+
+    _, kwargs = server._resolve_transport(
+        {
+            server._TRANSPORT_ENV: "http",
+            server._HTTP_HOST_ENV: "127.0.0.53",
+            server._HTTP_PORT_ENV: "80",
+        }
+    )
+    guard = TransportSecurityMiddleware(kwargs["transport_security"])
+    assert guard._validate_host("127.0.0.53")
+    assert guard._validate_host("127.0.0.53:80")
+    assert guard._validate_origin("http://127.0.0.53")
+    assert guard._validate_origin("http://127.0.0.53:80")
+    assert not guard._validate_host("evil.example")
+    assert not guard._validate_host("127.0.0.53.evil.example")
+    assert not guard._validate_origin("http://evil.example")
+
+
 @pytest.mark.parametrize("host", _REMOTE_HOSTS)
 def test_non_loopback_bind_is_refused_without_the_opt_in(host):
     """The #273 decision: loopback by default, explicit opt-in for wider.
