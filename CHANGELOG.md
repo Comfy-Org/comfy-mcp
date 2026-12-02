@@ -109,7 +109,9 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   fails closed with `spend_consent_required` having submitted nothing, and
   *that* refusal is what raises the prompt. A free workflow is therefore never
   prompted whatever the caller passed, and consent is still per-call and still
-  asked exactly once per call. On a client that supports MCP elicitation it is
+  asked exactly once per call. Declining it returns that refusal too, so the
+  `partner_nodes` it names and its `spend_consent_required` code survive the
+  decline. On a client that supports MCP elicitation it is
   still never something the model can grant itself. On one that cannot elicit
   there is no prompt to raise, so `confirm_spend=True` is the only consent
   there is and the tool description says to set it only when the user has
