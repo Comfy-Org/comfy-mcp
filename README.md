@@ -1293,14 +1293,18 @@ which is not resolved — counts as remote and needs the opt-in.
 ### Checking it came up
 
 ```bash
-$ curl -sS -X POST http://127.0.0.1:8765/mcp \
+$ curl -sS -D headers.txt -X POST http://127.0.0.1:8765/mcp \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
+$ sid=$(awk 'tolower($1)=="mcp-session-id:" {print $2}' headers.txt | tr -d '\r')
+$ curl -sS -X DELETE http://127.0.0.1:8765/mcp -H "mcp-session-id: $sid"
 ```
 
 A working server answers `200` with an `mcp-session-id` header and an
-`initialize` result naming `comfy-mcp` and its version.
+`initialize` result naming `comfy-mcp` and its version. The `DELETE` matters:
+the server holds one session at a time, so a check that leaves its session open
+makes the next real client get `503` until the idle timeout (10 minutes) frees it.
 
 ## Smoke test
 
