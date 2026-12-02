@@ -339,3 +339,64 @@ def test_an_opted_in_host_that_is_not_an_address_is_refused_by_name(host):
             }
         )
     assert server._HTTP_HOST_ENV in str(excinfo.value)
+
+
+def _asgi_call(app, headers):
+    """Drive one HTTP request through an ASGI app; return (status, body, reached)."""
+    import anyio
+
+    reached = []
+    sent = []
+
+    async def inner(scope, receive, send):
+        reached.append(scope)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+    }
+    anyio.run(app(inner), scope, receive, send)
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    body = b"".join(
+        m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+    )
+    return status, body, bool(reached)
+
+
+def test_a_sessionless_modern_request_is_refused_before_it_reaches_a_tool():
+    """`max_sessions` bounds stateful sessions only.
+
+    The SDK sends any request whose `MCP-Protocol-Version` is not a handshake
+    version to its sessionless modern entry BEFORE the session limit, so a second
+    client could call `auth_login` beside the admitted one. Refused here instead.
+    """
+    status, body, reached = _asgi_call(
+        server._refuse_sessionless_http, {"MCP-Protocol-Version": "2026-07-28"}
+    )
+    assert status == 400
+    assert not reached
+    assert b"session" in body
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"MCP-Protocol-Version": "2025-11-25"},
+        {"MCP-Protocol-Version": "2025-06-18"},
+    ],
+)
+def test_handshake_requests_still_reach_the_session_manager(headers):
+    status, _, reached = _asgi_call(server._refuse_sessionless_http, headers)
+    assert status == 200
+    assert reached
