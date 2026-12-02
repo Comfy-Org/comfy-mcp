@@ -14765,10 +14765,15 @@ def _loopback_transport_security(host: str) -> TransportSecuritySettings:
     bound = f"[{host}]" if ":" in host else host
     if bound.lower() not in names:
         names.append(bound.lower())
+    # Both forms per name: the SDK's ``name:*`` wildcard requires a colon, so a
+    # client on the scheme's default port (``COMFY_MCP_PORT=80``) that sends a
+    # bare ``Host: 127.0.0.53`` or ``Origin: http://127.0.0.53`` would get 421.
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
-        allowed_hosts=[f"{n}:*" for n in names],
-        allowed_origins=[f"http://{n}:*" for n in names],
+        allowed_hosts=[form for n in names for form in (n, f"{n}:*")],
+        allowed_origins=[
+            form for n in names for form in (f"http://{n}", f"http://{n}:*")
+        ],
     )
 
 
