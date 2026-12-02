@@ -215,6 +215,43 @@ def test_second_call_while_pending_reuses_the_same_flow(tmp_path, monkeypatch):
     assert len(_spawn_argvs(argv_log)) == 1
 
 
+class _FakeCtx:
+    """Stands in for a tool `Context`; only `.session` identity matters here."""
+
+    def __init__(self):
+        self.session = object()
+
+
+def test_another_session_never_receives_the_pending_flow(tmp_path, monkeypatch):
+    """Over HTTP, client B can connect after client A's session ended while A's
+    login child is still parked. B must not be handed A's OAuth URL (or finish
+    A's sign-in with its own account): A's child is abandoned and B gets its own.
+    """
+    exe, argv_log = _fake_comfy(tmp_path, _EMIT_URL + "time.sleep(120)\n")
+    monkeypatch.setattr(server, "COMFY_BIN", str(exe))
+    a, b = _FakeCtx(), _FakeCtx()
+
+    async def scenario():
+        try:
+            await server.auth_login(ctx=a)
+            a_child = server._login_child
+            again = await server.auth_login(ctx=a)
+            spawns_after_a = len(_spawn_argvs(argv_log))
+            await server.auth_login(ctx=b)
+            return a_child, again, spawns_after_a
+        finally:
+            await _shutdown_login()
+
+    a_child, again, spawns_after_a = asyncio.run(scenario())
+
+    assert again["status"] == "awaiting_browser"
+    # Same session polling again keeps the one flow.
+    assert spawns_after_a == 1
+    # A different session gets a fresh child, and A's was reaped first.
+    assert len(_spawn_argvs(argv_log)) == 2
+    assert a_child.proc.returncode is not None
+
+
 def test_concurrent_calls_spawn_exactly_one_child(tmp_path, monkeypatch):
     """The same guard under a genuine race — both calls awaited together.
 
