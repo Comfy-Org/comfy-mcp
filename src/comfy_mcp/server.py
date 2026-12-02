@@ -14781,10 +14781,10 @@ def _resolve_transport(env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
         # receive the first one's pending OAuth URL or finish that sign-in with
         # its own account. The SDK answers a second `initialize` with 503 until
         # the first session ends. Per-session scoping would lift this; until
-        # then the cap is the safe shape. NOT a complete guard yet: the SDK
-        # routes sessionless modern-protocol requests around the cap, and a
-        # login child outlives the session that started it (open review
-        # findings on comfy-mcp#334).
+        # then the cap is the safe shape. The SDK routes sessionless
+        # modern-protocol requests around the cap; `_serve_http` refuses them.
+        # A login child left by an ended session is reaped by `auth_login`
+        # when another session calls it.
         "max_sessions": _HTTP_MAX_SESSIONS,
         # Shorter than the SDK's 30 minutes so a client that crashed without
         # closing its session frees the one slot reasonably soon.
