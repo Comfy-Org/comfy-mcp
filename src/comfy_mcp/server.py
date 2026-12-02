@@ -10943,6 +10943,9 @@ _MIN_RUNNABLE_COMFY_CLI_STR = "1.27.0"
 def _template_ordered_matches(row: dict, query_lower: str) -> bool:
     """True if the query's words appear IN ORDER, gaps allowed, inside ONE field.
 
+    Fields are ``name``/``title``/``description`` and each string item of
+    ``tags``/``models`` taken separately, the same vocabulary as the phrase pass.
+
     The middle tier between :func:`_template_phrase_matches` (consecutive) and
     :func:`_template_matches` (anywhere, any order). It is the shape of a genuine
     PHRASING miss: ``MiniMax Text to Video`` against ``MiniMax H3: Text to Video``
@@ -10955,8 +10958,13 @@ def _template_ordered_matches(row: dict, query_lower: str) -> bool:
     if not tokens:
         return True
     last = len(tokens) - 1
-    for key in ("name", "title", "description"):
-        value = row.get(key)
+    # One field at a time, and each ``tags``/``models`` ITEM is its own field:
+    # flattening would assemble ``image to image`` across a ``Text to Image``
+    # row's title and description, the exact widening this tier exists to stop.
+    fields = [row.get(key) for key in ("name", "title", "description")]
+    for key in ("tags", "models"):
+        fields += _row_str_items(row, key)
+    for value in fields:
         if not isinstance(value, str):
             continue
         i = 0
@@ -11057,7 +11065,7 @@ def search_templates(
             the reply carries ``unmatched_query_words`` naming the dead words.
         tag/type/model/provider: forwarded filters (``tag``/``type`` exact,
             ``model``/``provider`` substring).
-        exclude_api: drop ``API``-tagged rows; never widens a result
+        exclude_api: drop ``API``-tagged rows; never adds any-order matches
             (``excluded_api_matches`` counts removed phrase matches).
         runnable_only: keep only templates every weight for which is already on
             THIS install (``comfy templates ls --runnable``) — comfy-cli's own
@@ -11169,7 +11177,7 @@ def search_templates(
         # gained without ever diluting a query that already worked.
         rows = [r for r in candidates if _template_phrase_matches(r, q)]
         # ...but NOT when `exclude_api` is what emptied the phrase pass. A
-        # filter is a narrowing instruction and must never widen the result:
+        # filter is a narrowing instruction and must not turn that miss into loose matches:
         # `exclude_api=True` on `image to image` turned 2 correct rows into 11+
         # wrong ones, because the filter removed the only phrase matches and the
         # all-words pass then matched every `X to Image` row on the word `to`.
@@ -11223,7 +11231,7 @@ def search_templates(
         result["hint"] = (
             f"{excluded_api_matches} template(s) match this phrase but are "
             "API-tagged and were removed by exclude_api=True. No free template "
-            "has these words in this order."
+            "within the active filters has these words in this order."
         )
     if unmatched:
         result["unmatched_query_words"] = unmatched

@@ -30,7 +30,7 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 - **`search_templates(exclude_api=True)` could return MORE rows than the same
   search without it, and every extra row was wrong.** A filter is a narrowing
-  instruction, so it must never widen a result. `image to image` with
+  instruction, so it must not turn a filtering miss into loose matches. `image to image` with
   `exclude_api=True` dropped the only two phrase matches (both paid `API` rows),
   the phrase pass came back empty, and the all-words fallback then matched every
   `X to Image` row on the word `to` — a page of unrelated templates presented as
@@ -40,7 +40,11 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   rows the filter removed, and no word is called "matched nothing in the
   gallery" because it only appears on an API row. A PHRASING miss is still
   rescued (`MiniMax Text to Video` still finds `MiniMax H3: Text to Video`),
-  including beside a paid `MiniMax: Text to Video` that matches the phrase.
+  including beside a paid `MiniMax: Text to Video` that matches the phrase,
+  and the in-order test reads `tags` and `models` items as well as titles.
+  That rescue can still return more rows than the unfiltered phrase pass (one
+  paid phrase match, two free in-order matches); what it no longer returns is
+  any-order matches.
   The promise covers `exclude_api` only: `tag` / `type` / `model` / `provider`
   and `runnable_only` are applied inside comfy-cli's `templates ls`, so the
   same widening is still reachable through them; closing that needs a second

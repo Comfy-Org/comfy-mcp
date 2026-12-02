@@ -1267,6 +1267,55 @@ def test_search_templates_exclude_api_rescues_a_free_phrasing_miss_beside_an_api
     assert result["match"] == "all-words"
 
 
+def test_search_templates_exclude_api_rescue_reads_models_items(monkeypatch):
+    """The in-order rescue scans ``models`` items, the phrase pass's vocabulary.
+
+    API `Alpha Beta` phrase-matches `alpha beta`; the free row carries the words
+    in order only inside one ``models`` item. It must come back, not an empty
+    reply claiming no free match.
+    """
+    free = {
+        **_QA_ROWS[0],
+        "name": "free_row_one",
+        "title": "Unrelated title",
+        "description": "Nothing here.",
+        "tags": [],
+        "models": ["Alpha X Beta"],
+    }
+    api = {
+        **free,
+        "name": "api_alpha_beta",
+        "title": "Alpha Beta",
+        "models": [],
+        "tags": ["API"],
+    }
+    _patch_ls(monkeypatch, [free, api])
+
+    result = server.search_templates("alpha beta", exclude_api=True)
+
+    assert _names(result) == ["free_row_one"]
+    assert result["match"] == "all-words"
+
+
+def test_search_templates_exclude_api_rescue_never_joins_two_fields(monkeypatch):
+    """Each field stands alone: words split across title and a tag do not count."""
+    free = {
+        **_QA_ROWS[0],
+        "name": "free_split",
+        "title": "Image something",
+        "description": "Nothing here.",
+        "tags": ["to image"],
+        "models": [],
+    }
+    api = {**free, "name": "api_i2i", "title": "Image to Image", "tags": ["API"]}
+    _patch_ls(monkeypatch, [free, api])
+
+    result = server.search_templates("image to image", exclude_api=True)
+
+    assert _names(result) == []
+    assert "within the active filters" in result["hint"]
+
+
 def test_search_templates_without_exclude_api_the_same_query_is_precise(monkeypatch):
     """The control: the filter is what changed the answer, not the query.
 
