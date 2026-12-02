@@ -292,3 +292,20 @@ def test_default_port_stays_clear_of_comfyui_and_desktop():
     port = server._DEFAULT_HTTP_PORT
     assert not 8000 <= port <= 8099
     assert port != 8188
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
+def test_http_serves_one_session_at_a_time(host):
+    """Module state such as the in-flight `auth_login` child assumes one session.
+
+    A second concurrent session could receive the first one's pending OAuth URL
+    or finish its sign-in with another account, so the SDK is told to refuse it
+    (503) until the first ends. The idle reap is shortened from the SDK's 30
+    minutes so a client that crashed without closing does not lock out the next.
+    """
+    env = {server._TRANSPORT_ENV: "http", server._HTTP_HOST_ENV: host}
+    if host == "0.0.0.0":
+        env[server._ALLOW_REMOTE_BIND_ENV] = "1"
+    _, kwargs = server._resolve_transport(env)
+    assert kwargs["max_sessions"] == 1
+    assert 0 < kwargs["session_idle_timeout"] <= 600
