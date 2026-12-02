@@ -5998,12 +5998,12 @@ async def emit_partner_workflow(
     API-format graph containing the partner's API node and returns — calls no
     partner API, spends nothing. Chain::
 
-        emit_partner_workflow("flux-pro", "/tmp/flux.json", {"prompt": "a red fox"})
+        emit_partner_workflow("flux-ultra", "/tmp/flux.json", {"prompt": "a red fox"})
         run_workflow("/tmp/flux.json", confirm_spend=True)   # the node bills HERE
         fetch_outputs(prompt_id)
 
     Args:
-        model: only FIVE aliases map to a node — ``flux-2``, ``flux-pro``,
+        model: only FIVE aliases map to a node — ``flux-2``, ``flux-ultra``,
             ``kling-i2v``, ``nano-banana``, ``seedance``. Everything else
             raises; route to ``partner_generate`` instead (narrow coverage,
             not "unsupported").
@@ -7850,6 +7850,8 @@ def fetch_outputs(
     ``inline_images=True`` adds bounded MCP media (images, small audio) plus a
     ``structuredContent`` manifest of every output's path/type/size; video and
     over-cap files are path-only records (``preview_media`` renders a video).
+
+    A local job's ``url``/``urls`` is a filesystem path, not a URL.
     """
     prompt_id = argv._guard_prompt_id(prompt_id)
     # `out_dir` is the sibling client-supplied positional and rides the same argv
@@ -11301,6 +11303,53 @@ def _clean_finding_text(value: Any) -> str:
     return failure_log._scrub_text(str(value))[: errors._MAX_ERROR_FIELD_CHARS]
 
 
+# Findings whose fix is DOWNLOADING A FILE, not upgrading software. comfy-cli
+# emits `no_options_available` when a node's file-picker input has no installed
+# options — a missing checkpoint/LoRA/VAE.
+_MISSING_WEIGHT_CODES = frozenset({"no_options_available"})
+
+
+def _local_check_remedy(findings: list[Any]) -> str:
+    """Advice matched to WHY the template will not run.
+
+    This used to be one hardcoded sentence for every invalid template: "a
+    template served from the gallery can be newer than your install. Update
+    ComfyUI and its custom nodes (`update_comfyui`)". For a missing WEIGHT that
+    is wrong and expensive — no amount of updating ComfyUI produces
+    `sd_xl_base_1.0.safetensors`, and it sends a first-time user into a heavy
+    upgrade instead of a download. It also contradicted comfy-cli, which had
+    already returned the right hint on the identical finding and which
+    `validate_workflow` relays correctly.
+
+    Two independent QA passes reported it from opposite directions (a first-run
+    user following the documented on-ramp, and an error-quality audit), which is
+    what makes it worth branching rather than softening the wording.
+
+    The finding codes are already in hand, so use them.
+    """
+    codes = {str((f or {}).get("code") or "") for f in findings if isinstance(f, dict)}
+    missing_weights = bool(codes & _MISSING_WEIGHT_CODES)
+    other = bool(codes - _MISSING_WEIGHT_CODES)
+    if missing_weights and not other:
+        return (
+            "this template needs model files your install does not have. Fetch "
+            "them with `download_model` (`search_models` shows what is already "
+            "installed) — updating ComfyUI will not produce them."
+        )
+    if missing_weights and other:
+        return (
+            "this template needs BOTH model files and node classes/options your "
+            "install lacks. Fetch the weights with `download_model`, and update "
+            "ComfyUI and its custom nodes (`update_comfyui`) for the rest."
+        )
+    return (
+        "this template needs a node class or an input option your ComfyUI "
+        "install does not have — a template served from the gallery can be "
+        "newer than your install. Update ComfyUI and its custom nodes "
+        "(`update_comfyui`), or pick another template."
+    )
+
+
 def _finding_line(finding: Any) -> str:
     """Render one validator error/warning as a single readable clause.
 
@@ -11408,18 +11457,15 @@ def _local_template_check(workflow_path: str) -> dict:
             "your ComfyUI install. A clean check is necessary, not sufficient — "
             "see `validate_workflow` for what it cannot see."
         )
+    elif validation_errors:
+        summary = (
+            f"{len(validation_errors)} problem(s): {_local_check_remedy(validation_errors)} "
+            f"First: {_finding_line(validation_errors[0])}"
+        )
     else:
         summary = (
-            f"{len(validation_errors)} problem(s): this template needs a node "
-            "class or an input option your ComfyUI install does not have — a "
-            "template served from the gallery can be newer than your install. "
-            "Update ComfyUI and its custom nodes (`update_comfyui`), or pick "
-            f"another template. First: {_finding_line(validation_errors[0])}"
-            if validation_errors
-            else (
-                "this template did not validate against your ComfyUI install, "
-                "though comfy-cli listed no specific problem."
-            )
+            "this template did not validate against your ComfyUI install, "
+            "though comfy-cli listed no specific problem."
         )
 
     check = {
@@ -13944,7 +13990,8 @@ def validate_workflow(workflow_path: str, object_info_path: str = "") -> Any:
 
     Returns:
         comfy-cli's own report: ``{"valid": bool, "errors": [...], "warnings":
-        [...], ...}``. AN INVALID WORKFLOW IS A NORMAL RETURN, NOT AN ERROR —
+        [...], "spends_credits": bool, ...}``. A paid graph is ``valid``
+        too. AN INVALID WORKFLOW IS A NORMAL RETURN, NOT AN ERROR —
         read ``.get("valid")`` before running; a missing key means "not
         cleared". Each finding's keys (``node_id``, ``field``, ``code``,
         ``suggestions``) are OPTIONAL — use ``.get()``, never ``[]``. Raising
