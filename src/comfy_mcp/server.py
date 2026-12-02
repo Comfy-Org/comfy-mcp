@@ -4000,6 +4000,7 @@ class _LoginChild:
         "stderr_task",
         "reader",
         "result",
+        "owner",
     )
 
     def __init__(
@@ -4019,6 +4020,8 @@ class _LoginChild:
         self.stderr_task = stderr_task
         self.reader: Any = None
         self.result: tuple[int | None, str, str] | None = None
+        # The MCP session that started this flow; see `auth_login`.
+        self.owner: Any = None
 
     def expires_in_s(self) -> int:
         """Seconds left on the child's own callback deadline (never negative).
@@ -4311,7 +4314,7 @@ async def _abandon_login_child(child: _LoginChild) -> None:
         openWorldHint=True,
     )
 )
-async def auth_login() -> Any:
+async def auth_login(ctx: Context | None = None) -> Any:
     """Start Comfy Cloud sign-in; returns an OAuth URL for the USER to open.
 
     Wraps ``comfy cloud login --no-browser``; sign-in continues in the
@@ -4332,8 +4335,18 @@ async def auth_login() -> Any:
     ``comfy cloud login`` in a terminal.
     """
     global _login_child
+    owner = _login_owner(ctx)
     async with _login_lock_for_loop():
         child = _login_child
+        if child is not None and child.owner is not owner:
+            # Started by another MCP session (HTTP: a client that connected
+            # after the first one's session ended). Handing it this flow would
+            # give it someone else's OAuth URL, or let it finish that sign-in
+            # with its own account. Reap it and start a flow of its own. Under
+            # stdio there is one session, so this never fires.
+            _login_child = None
+            await _abandon_login_child(child)
+            child = None
         if child is not None and child.is_overdue():
             # Wedged past its own deadline: drop it and fall through to a fresh
             # spawn rather than report a URL nobody can still use.
@@ -4347,8 +4360,20 @@ async def auth_login() -> Any:
             _login_child = None
             return report
         child, payload = await _start_login()
+        child.owner = owner
         _login_child = child
         return payload
+
+
+def _login_owner(ctx: Context | None) -> Any:
+    """The calling MCP session, or None outside a live request."""
+    if ctx is None:
+        return None
+    try:
+        return ctx.session
+    except (AttributeError, ValueError):
+        # `Context.session` raises ValueError outside a live request.
+        return None
 
 
 @mcp.tool(
