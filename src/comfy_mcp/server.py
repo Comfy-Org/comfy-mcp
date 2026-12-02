@@ -3594,13 +3594,11 @@ def server_info() -> dict[str, Any]:
           guidance in the server instructions before starting local generation.
         - ``compatibility``: this server's own version/envelope compatibility
           check; raises before returning on a hard incompatibility.
-        - ``freshness`` (from ``comfy outdated``): ``core``/``packs``
-          staleness. If either is outdated, tell the user to update FIRST
-          (``comfy update comfy`` for core, ``comfy node update <pack>`` for a
-          pack) before concluding the catalog lacks something.
-          ``{"unsupported": true}``: comfy-cli cannot answer.
-          ``{"timed_out": true}``: probe killed at our deadline. Either way
-          freshness is UNKNOWN (a hang can be the fault); read ``error``.
+        - ``freshness`` (``comfy outdated``): ``core``/``packs`` staleness.
+          If outdated, have the user update FIRST (``comfy update comfy`` /
+          ``comfy node update <pack>``) before concluding a node is missing.
+          ``{"unsupported": true}`` or ``{"timed_out": true}`` (killed at our
+          deadline; a hang can be the fault): UNKNOWN, read ``error``.
         - ``comfy_target`` (host/port), only when a remote ComfyUI is
           configured (``COMFYUI_URL``/``COMFYUI_HOST``) — the submit/poll
           tools follow it; this call never probes it.
