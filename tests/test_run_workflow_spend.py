@@ -469,6 +469,28 @@ def test_run_workflow_declined_spend_never_reaches_a_paid_submit(refusing_engine
     assert calls == [["run", "--workflow", "wf.json"]]
 
 
+@pytest.mark.parametrize("wait", [True, False])
+def test_a_declined_prompt_keeps_the_engine_refusal_and_its_partner_nodes(
+    refusing_engine, wait
+):
+    """A decline must not erase WHICH nodes spend, nor the refusal's code.
+
+    The engine's `spend_consent_required` is the only message naming the
+    `partner_nodes`; the decline used to replace it with a generic "spend not
+    confirmed" on exactly the path where the caller asked to spend.
+    """
+    refusing_engine()
+    ctx = _FakeCtx(action="decline")
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _run_workflow("wf.json", confirm_spend=True, wait=wait, ctx=ctx)
+
+    msg = str(excinfo.value)
+    assert "spend not confirmed" in msg
+    assert "partner_nodes: VeoNode" in msg
+    assert excinfo.value.code == "spend_consent_required"
+
+
 def test_run_workflow_confirm_spend_is_not_a_way_around_the_prompt(refusing_engine):
     """An agent setting `confirm_spend=True` itself does not authorize the spend.
 

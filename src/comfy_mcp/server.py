@@ -4626,7 +4626,19 @@ async def run_workflow(
             # between the two reads of the file. On the `asked_up_front` branch
             # the pin was taken before the refused run, so what remains between
             # it and the re-run is the engine's own runtime, not a person's.
-            await _ask_about_this_graph(after_refusal=True)
+            #
+            # Either raise carries the engine's refusal through: its code and
+            # its already-scrubbed text, which names the `partner_nodes`. Without
+            # this a decline replaced the one message that says WHICH nodes
+            # spend with a generic "spend not confirmed", on exactly the path
+            # where the caller asked to spend.
+            try:
+                await _ask_about_this_graph(after_refusal=True)
+            except ComfyCliError as declined:
+                raise ComfyCliError(
+                    f"{declined}\nThe engine's refusal: {exc}",
+                    code=exc.code,
+                ) from declined
         spend_args = ("--allow-spend",)
         return await _run_with_credential_retries()
 
