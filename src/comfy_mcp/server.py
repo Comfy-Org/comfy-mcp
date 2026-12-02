@@ -11228,7 +11228,8 @@ def search_templates(
         result["hint"] = (
             f"{excluded_api_matches} template(s) match this phrase but are "
             "API-tagged and were removed by exclude_api=True. No free template "
-            "within the active filters has these words in this order."
+            "within the active filters has these words in this order inside "
+            "one field (name, title, description, or a single tag or model)."
         )
     if unmatched:
         result["unmatched_query_words"] = unmatched
