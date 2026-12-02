@@ -34,14 +34,16 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   `exclude_api=True` dropped the only two phrase matches (both paid `API` rows),
   the phrase pass came back empty, and the all-words fallback then matched every
   `X to Image` row on the word `to` — a page of unrelated templates presented as
-  the answer to a narrowed search. It now reports nothing found, which is the
-  true answer when the filter is what emptied the result. The fallback itself is
-  unchanged for the case it exists for: a PHRASING miss still gets rescued
-  (`MiniMax Text to Video` still finds `MiniMax H3: Text to Video`) even with
-  `exclude_api=True`, because the test asked is "would the phrase have matched
-  without the filter?" and not "is a filter set?". `tag` / `type` / `model` /
-  `provider` are forwarded to comfy-cli rather than applied here, so the same
-  widening is still reachable through them; closing that needs a second
+  the answer to a narrowed search. When the filter removed every phrase match,
+  the fallback now keeps only free rows carrying the query words IN ORDER (gaps
+  allowed), and an empty reply says why: `excluded_api_matches` counts the API
+  rows the filter removed, and no word is called "matched nothing in the
+  gallery" because it only appears on an API row. A PHRASING miss is still
+  rescued (`MiniMax Text to Video` still finds `MiniMax H3: Text to Video`),
+  including beside a paid `MiniMax: Text to Video` that matches the phrase.
+  The promise covers `exclude_api` only: `tag` / `type` / `model` / `provider`
+  and `runnable_only` are applied inside comfy-cli's `templates ls`, so the
+  same widening is still reachable through them; closing that needs a second
   `templates ls` call per search and is not done. Found by @skishore23 in #221.
 
 - **`search_models` worked everywhere except on a Comfy Desktop install.** The

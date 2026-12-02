@@ -10940,32 +10940,71 @@ def _unmatched_template_tokens(rows: list[dict], query_lower: str) -> list[str]:
 _MIN_RUNNABLE_COMFY_CLI_STR = "1.27.0"
 
 
+def _template_ordered_matches(row: dict, query_lower: str) -> bool:
+    """True if the query's words appear IN ORDER, gaps allowed, inside ONE field.
+
+    The middle tier between :func:`_template_phrase_matches` (consecutive) and
+    :func:`_template_matches` (anywhere, any order). It is the shape of a genuine
+    PHRASING miss: ``MiniMax Text to Video`` against ``MiniMax H3: Text to Video``
+    is the typed words in the typed order with one extra word between them. It
+    is NOT the shape of the widening ``exclude_api`` must never cause:
+    ``image to image`` against ``Text to Image`` has every word but not in order.
+    Same token rules as the phrase pass: whole words, last token may be a prefix.
+    """
+    tokens = _TEMPLATE_WORD_RE.findall(query_lower.lower())
+    if not tokens:
+        return True
+    last = len(tokens) - 1
+    for key in ("name", "title", "description"):
+        value = row.get(key)
+        if not isinstance(value, str):
+            continue
+        i = 0
+        for word in _TEMPLATE_WORD_RE.findall(value.lower()):
+            tok = tokens[i]
+            if word.startswith(tok) if i == last else word == tok:
+                i += 1
+                if i == len(tokens):
+                    return True
+    return False
+
+
 def _exclude_api_emptied_the_phrase_pass(
-    rows_before_exclude_api: list[Any], exclude_api: bool, q: str
-) -> bool:
-    """Did ``exclude_api`` remove the phrase matches, rather than there being none?
+    rows_before_exclude_api: list[Any], exclude_api: bool, query: str
+) -> int:
+    """How many phrase matches ``exclude_api`` removed (0: there were none).
 
     The discriminator for whether :func:`search_templates`' all-words fallback is
     legitimate. That fallback rescues a PHRASING miss (``MiniMax Text to Video``
     finding ``MiniMax H3: Text to Video``). It must not rescue a FILTERING miss,
     because a filter that empties the phrase pass and then hands back a page of
-    loosely-related rows has WIDENED a narrowing instruction.
+    loosely-related rows has WIDENED a narrowing instruction. When this is
+    non-zero the caller narrows the fallback to :func:`_template_ordered_matches`
+    rather than dropping it, so one API row matching the phrase cannot cost a
+    free row that is a genuine phrasing miss its rescue.
 
     Asked as "would the phrase pass have matched WITHOUT the filter?" rather than
     as "is a filter set at all?", which is the cheap version and costs the rescue
-    in a case the tool's own docstring advertises: ``tag="API"`` plus a phrasing
-    miss is a filtering miss under the cheap test and a phrasing miss in truth.
+    in a case the tool's own docstring advertises.
 
-    KNOWN GAP, stated rather than hidden: ``tag`` / ``type`` / ``model`` /
-    ``provider`` are FORWARDED to comfy-cli, so the unfiltered row set does not
-    exist on this side and the same widening is still reachable through them.
-    Closing that needs a second ``templates ls`` call per search, which is not
-    worth it on a cached 558-row listing. ``exclude_api`` is the locally-applied
-    filter and the one the reproduction is about.
+    ``query`` is lowercased here, so a caller cannot get a wrong verdict by
+    passing it as typed.
+
+    KNOWN GAP, stated rather than hidden: the promise covers ``exclude_api``
+    only. ``tag`` / ``type`` / ``model`` / ``provider`` and ``runnable_only``
+    (``--runnable``) are applied INSIDE comfy-cli's ``templates ls``, so the
+    unfiltered row set does not exist on this side and the same widening is
+    still reachable through them. Closing that needs a second ``templates ls``
+    call per search, which is not done.
     """
-    if not exclude_api or not q:
-        return False
-    return any(_template_phrase_matches(r, q) for r in rows_before_exclude_api)
+    if not exclude_api or not query:
+        return 0
+    q = query.lower()
+    return sum(
+        1
+        for r in rows_before_exclude_api
+        if _template_is_api(r) and _template_phrase_matches(r, q)
+    )
 
 
 @mcp.tool(
@@ -11018,8 +11057,8 @@ def search_templates(
             the reply carries ``unmatched_query_words`` naming the dead words.
         tag/type/model/provider: forwarded filters (``tag``/``type`` exact,
             ``model``/``provider`` substring).
-        exclude_api: drop ``API``-tagged rows. If that empties the phrase
-            pass the reply is EMPTY — a filter never widens a result.
+        exclude_api: drop ``API``-tagged rows; never widens a result
+            (``excluded_api_matches`` counts removed phrase matches).
         runnable_only: keep only templates every weight for which is already on
             THIS install (``comfy templates ls --runnable``) — comfy-cli's own
             runnable filter. Weights only — step-4 validation is still
@@ -11116,6 +11155,7 @@ def search_templates(
         rows = [r for r in rows if not _template_is_api(r)]
     unmatched: list[str] = []
     relaxed = False
+    excluded_api_matches = 0
     if query:
         q = query.lower()
         candidates = rows
@@ -11135,18 +11175,28 @@ def search_templates(
         # all-words pass then matched every `X to Image` row on the word `to`.
         # See :func:`_exclude_api_emptied_the_phrase_pass` for why this is asked
         # as "would it have matched unfiltered?" and not "is a filter set?".
-        if not rows and not _exclude_api_emptied_the_phrase_pass(
-            before_exclude_api, exclude_api, q
-        ):
-            rows = [r for r in candidates if _template_matches(r, q)]
+        if not rows:
+            excluded_api_matches = _exclude_api_emptied_the_phrase_pass(
+                before_exclude_api, exclude_api, q
+            )
+            # When the filter emptied the phrase pass, only an IN-ORDER match is
+            # still a phrasing rescue; the any-order pass is what turned
+            # `image to image` into every `Text to Image` row.
+            rescue = (
+                _template_ordered_matches if excluded_api_matches else _template_matches
+            )
+            rows = [r for r in candidates if rescue(r, q)]
             relaxed = bool(rows)
-        if not rows and not runnable_only:
+        if not rows and not runnable_only and not excluded_api_matches:
             # Only computed on the empty path, where it is the whole value: a
             # populated result needs no explanation. Not under `runnable_only`:
             # `candidates` is then only the runnable subset, so a word matching
             # nothing in it may still match a template whose weights are
             # missing, and "matched nothing in the gallery" would be false.
-            unmatched = _unmatched_template_tokens(candidates, q)
+            # Vocabulary from the rows BEFORE `exclude_api`: the hint claims a
+            # word "matched nothing in the gallery", and an API row is still
+            # in the gallery.
+            unmatched = _unmatched_template_tokens(before_exclude_api, q)
 
     total = len(rows)
     offset = max(0, offset)
@@ -11166,6 +11216,15 @@ def search_templates(
         # word but not as the phrase that was typed, which is worth knowing
         # before picking one.
         result["match"] = "all-words"
+    if excluded_api_matches and not rows:
+        # Say WHY it is empty: the phrase exists, the filter removed it. A bare
+        # `total: 0` reads as "no such capability".
+        result["excluded_api_matches"] = excluded_api_matches
+        result["hint"] = (
+            f"{excluded_api_matches} template(s) match this phrase but are "
+            "API-tagged and were removed by exclude_api=True. No free template "
+            "has these words in this order."
+        )
     if unmatched:
         result["unmatched_query_words"] = unmatched
         result["hint"] = (

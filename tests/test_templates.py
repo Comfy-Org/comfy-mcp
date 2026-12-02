@@ -1216,6 +1216,55 @@ def test_search_templates_exclude_api_cannot_widen_the_result(monkeypatch):
     assert _names(result) == []
     # Not a widened match, because no widening was allowed to happen.
     assert "match" not in result
+    # ...and the reply says the filter, not the gallery, emptied it.
+    assert result["excluded_api_matches"] == 2
+    assert "exclude_api" in result["hint"]
+    assert "unmatched_query_words" not in result
+
+
+def test_search_templates_exclude_api_never_calls_a_brand_word_dead(monkeypatch):
+    """`seedream image to image` must not claim `seedream` matched nothing.
+
+    The only row with `seedream` is API-tagged. Computing the dead-word
+    vocabulary after `exclude_api` would tell the agent to drop the brand word,
+    and dropping it hits the same empty result again.
+    """
+    _patch_ls(monkeypatch, _FILTER_ROWS)
+
+    result = server.search_templates("seedream image to image", exclude_api=True)
+
+    assert result["total"] == 0
+    assert result["excluded_api_matches"] == 1
+    assert "unmatched_query_words" not in result
+
+
+def test_search_templates_exclude_api_rescues_a_free_phrasing_miss_beside_an_api_phrase_match(
+    monkeypatch,
+):
+    """One API row matching the phrase must not cost a free row its rescue.
+
+    API `MiniMax: Text to Video` phrase-matches `MiniMax Text to Video`; free
+    `MiniMax H3: Text to Video` is a genuine phrasing miss (one word between).
+    With `exclude_api=True` the free row must still come back as all-words.
+    """
+    _patch_ls(
+        monkeypatch,
+        [
+            _QA_ROWS[0],
+            {
+                **_QA_ROWS[0],
+                "name": "api_minimax_t2v",
+                "title": "MiniMax: Text to Video",
+                "description": "Hosted MiniMax text to video.",
+                "tags": ["API"],
+            },
+        ],
+    )
+
+    result = server.search_templates("MiniMax Text to Video", exclude_api=True)
+
+    assert _names(result) == ["video_minimax_h3_t2v"]
+    assert result["match"] == "all-words"
 
 
 def test_search_templates_without_exclude_api_the_same_query_is_precise(monkeypatch):
