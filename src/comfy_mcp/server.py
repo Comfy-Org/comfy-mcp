@@ -15052,6 +15052,29 @@ def _env_opted_in(env: Mapping[str, str], name: str) -> bool:
     return env.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _warn_http_preauthorized_consent(env: Mapping[str, str]) -> None:
+    """Warn on stderr when HTTP serving meets a pre-authorized consent gate.
+
+    ``COMFY_MCP_ASSUME_CONSENT`` pre-answers consent prompts for whoever is
+    connected. Under stdio that is only the parent client; over HTTP it is any
+    client that reaches the listener, and loopback is not a user boundary on a
+    shared host. Neither bind mode authenticates clients. Refusing outright
+    would break the headless-container case (comfy-mcp#273) whose client cannot
+    answer prompts, so this names the exposure instead; a bearer token is the
+    real fix and is out of scope here.
+    """
+    if not env.get(_ASSUME_CONSENT_ENV, "").strip():
+        return
+    print(
+        f"comfy-mcp: warning: {_ASSUME_CONSENT_ENV} is set and the HTTP transport "
+        f"does not authenticate clients, so every client that can reach this "
+        f"listener gets those consent gates pre-answered. On a shared host, "
+        f"loopback is not a user boundary.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def main(args: list[str] | None = None) -> None:
     """Entry point: answer ``--help`` / ``--version``, else serve over stdio.
 
@@ -15102,6 +15125,8 @@ def main(args: list[str] | None = None) -> None:
             # Not a traceback: the useful output names the variable.
             print(f"comfy-mcp: {exc}", file=sys.stderr, flush=True)
             raise SystemExit(2) from exc
+        if transport == _HTTP_TRANSPORT:
+            _warn_http_preauthorized_consent(os.environ)
         # Before serving: enrich the handshake instructions with the one-shot
         # machine snapshot. Runs inside this try on purpose — the
         # probe swallows its own failures (including a PermissionError, an

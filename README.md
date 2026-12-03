@@ -1290,6 +1290,14 @@ launches the process can set it.
 Anything that cannot be positively identified as loopback — including a hostname,
 which is not resolved — counts as remote and needs the opt-in.
 
+**Loopback is not a user boundary on a shared host.** Any local user or process
+can connect to a loopback listener, whereas stdio was reachable only by the client
+that spawned the server. A consent prompt goes to whichever client is connected,
+and `COMFY_MCP_ASSUME_CONSENT` pre-answers those prompts for every client that
+reaches the listener, so the server prints a warning on stderr when both are set.
+On a machine other people can log in to, keep `COMFY_MCP_ASSUME_CONSENT` unset or
+stay on stdio.
+
 ### Checking it came up
 
 ```bash
