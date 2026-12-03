@@ -400,3 +400,22 @@ def test_handshake_requests_still_reach_the_session_manager(headers):
     status, _, reached = _asgi_call(server._refuse_sessionless_http, headers)
     assert status == 200
     assert reached
+
+
+@pytest.mark.parametrize(
+    ("transport", "consent", "warned"),
+    [("http", "all", True), ("http", "", False), ("stdio", "all", False)],
+)
+def test_http_with_preauthorized_consent_warns_on_stderr(
+    monkeypatch, capsys, transport, consent, warned
+):
+    """Over HTTP every connected client inherits pre-answered consent gates; say so."""
+    monkeypatch.setattr(server, "_apply_startup_instructions", lambda: None)
+    monkeypatch.setattr(server, "_warm_template_gallery", lambda: None)
+    monkeypatch.setattr(server, "_serve_http", lambda *_: None)
+    monkeypatch.setattr(server.mcp, "run", lambda **_: None)
+    monkeypatch.setenv(server._TRANSPORT_ENV, transport)
+    monkeypatch.setenv(server._ASSUME_CONSENT_ENV, consent)
+    server.main([])
+    err = capsys.readouterr().err
+    assert (server._ASSUME_CONSENT_ENV in err) is warned
