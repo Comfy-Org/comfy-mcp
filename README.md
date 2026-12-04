@@ -1298,6 +1298,26 @@ reaches the listener, so the server prints a warning on stderr when both are set
 On a machine other people can log in to, keep `COMFY_MCP_ASSUME_CONSENT` unset or
 stay on stdio.
 
+### Inside a Docker container
+
+A loopback listener inside a container is **not** reachable through a published
+port: Docker forwards the connection to the container's own network address, not
+to its `127.0.0.1`, so `-p 8765:8765` against the default bind gets a connection
+reset. Bind to all interfaces inside the container and keep the exposure decision
+in the port mapping, publishing to the host's loopback only:
+
+```bash
+docker run -p 127.0.0.1:8765:8765 \
+  -e COMFY_MCP_TRANSPORT=http \
+  -e COMFY_MCP_HOST=0.0.0.0 \
+  -e COMFY_MCP_ALLOW_REMOTE_BIND=1 \
+  your-comfyui-image
+```
+
+The opt-in is still required because, from the server's side, `0.0.0.0` is a
+non-loopback bind. With the `127.0.0.1:` prefix on `-p`, only the host itself can
+connect; drop that prefix and anything that can route to the host can.
+
 ### Checking it came up
 
 ```bash
