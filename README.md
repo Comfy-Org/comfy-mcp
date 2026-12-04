@@ -412,6 +412,7 @@ full cloud tool list, and the slash-command/prompt tables live.
 - [Tools](#tools)
 - [Troubleshooting](#troubleshooting)
 - [Failure log (opt-in)](#failure-log-opt-in)
+- [Serving over HTTP instead of stdio](#serving-over-http-instead-of-stdio)
 - [Smoke test](#smoke-test)
 - [Contributing](#contributing)
 - [License](#license)
@@ -1235,6 +1236,103 @@ full stop.
 > the URL appears — in `args`, in `message`, and in the `stdout_tail` / `stderr_tail` captures —
 > but read a file over before you attach it to an issue. The log directory is created `0700` and
 > its files `0600`, so on a shared machine they are readable only by you.
+
+## Serving over HTTP instead of stdio
+
+By default `comfy-mcp` speaks **stdio**: your client launches it as a subprocess
+and talks JSON-RPC over the pipe, which is what every config in
+[Configure your AI client](#configure-your-ai-client) does. Nothing below is
+needed for that, and nothing below changes it.
+
+Set `COMFY_MCP_TRANSPORT=http` to serve **Streamable HTTP** instead. That suits a
+different shape: a server already running next to ComfyUI — commonly in the same
+container — that a client connects to over the network, rather than one each
+client spawns for itself. It serves **one session at a time**: a second client
+gets HTTP 503 until the first disconnects, or until its session has been idle
+for 10 minutes. Some server state (an in-flight `auth_login`, for one) is not
+yet scoped per session, and sharing it across clients would be unsafe.
+
+```bash
+COMFY_MCP_TRANSPORT=http comfy-mcp       # listens on http://127.0.0.1:8765/mcp
+```
+
+| Variable | Default | What it does |
+|---|---|---|
+| `COMFY_MCP_TRANSPORT` | `stdio` | `stdio`, or `http` (`streamable-http` is the same thing spelled the SDK's way). An unrecognized value is an error, not a silent fall back to stdio. |
+| `COMFY_MCP_HOST` | `127.0.0.1` | Bind address. Non-loopback needs `COMFY_MCP_ALLOW_REMOTE_BIND` — see below. |
+| `COMFY_MCP_PORT` | `8765` | Listen port. Not 8000, which is ComfyUI Desktop's port. |
+| `COMFY_MCP_ALLOW_REMOTE_BIND` | unset | Set to `1` to permit a non-loopback `COMFY_MCP_HOST`. |
+
+`COMFY_MCP_HOST` and `COMFY_MCP_PORT` are read **only** on the HTTP transport. Set
+alongside stdio they are ignored rather than rejected, so forgetting
+`COMFY_MCP_TRANSPORT` leaves you with the old behaviour and nothing listening.
+
+### The bind is loopback by default
+
+**This server has no authentication**, and neither does the ComfyUI it drives. A
+listener on `0.0.0.0` therefore hands every tool here — running arbitrary
+workflows, and reading and writing files under whichever directories ComfyUI was
+started with — to anything that can route to the machine. So a non-loopback bind
+is refused unless you ask for it explicitly:
+
+```bash
+$ COMFY_MCP_TRANSPORT=http COMFY_MCP_HOST=0.0.0.0 comfy-mcp
+comfy-mcp: COMFY_MCP_HOST='0.0.0.0' is not a loopback address, and this server has
+NO authentication: … To bind it anyway, set COMFY_MCP_ALLOW_REMOTE_BIND=1.
+```
+
+Prefer keeping the listener on loopback and reaching it through something that
+authenticates — an SSH tunnel, a tailnet, or a reverse proxy in front of it.
+`COMFY_MCP_ALLOW_REMOTE_BIND=1` is for when you have decided the network it is
+exposed to is one you trust; it is read from the environment, so only whoever
+launches the process can set it.
+
+Anything that cannot be positively identified as loopback — including a hostname,
+which is not resolved — counts as remote and needs the opt-in.
+
+**Loopback is not a user boundary on a shared host.** Any local user or process
+can connect to a loopback listener, whereas stdio was reachable only by the client
+that spawned the server. A consent prompt goes to whichever client is connected,
+and `COMFY_MCP_ASSUME_CONSENT` pre-answers those prompts for every client that
+reaches the listener, so the server prints a warning on stderr when both are set.
+On a machine other people can log in to, keep `COMFY_MCP_ASSUME_CONSENT` unset or
+stay on stdio.
+
+### Inside a Docker container
+
+A loopback listener inside a container is **not** reachable through a published
+port: Docker forwards the connection to the container's own network address, not
+to its `127.0.0.1`, so `-p 8765:8765` against the default bind gets a connection
+reset. Bind to all interfaces inside the container and keep the exposure decision
+in the port mapping, publishing to the host's loopback only:
+
+```bash
+docker run -p 127.0.0.1:8765:8765 \
+  -e COMFY_MCP_TRANSPORT=http \
+  -e COMFY_MCP_HOST=0.0.0.0 \
+  -e COMFY_MCP_ALLOW_REMOTE_BIND=1 \
+  your-comfyui-image
+```
+
+The opt-in is still required because, from the server's side, `0.0.0.0` is a
+non-loopback bind. With the `127.0.0.1:` prefix on `-p`, only the host itself can
+connect; drop that prefix and anything that can route to the host can.
+
+### Checking it came up
+
+```bash
+$ curl -sS -D headers.txt -X POST http://127.0.0.1:8765/mcp \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
+$ sid=$(awk 'tolower($1)=="mcp-session-id:" {print $2}' headers.txt | tr -d '\r')
+$ curl -sS -X DELETE http://127.0.0.1:8765/mcp -H "mcp-session-id: $sid"
+```
+
+A working server answers `200` with an `mcp-session-id` header and an
+`initialize` result naming `comfy-mcp` and its version. The `DELETE` matters:
+the server holds one session at a time, so a check that leaves its session open
+makes the next real client get `503` until the idle timeout (10 minutes) frees it.
 
 ## Smoke test
 
