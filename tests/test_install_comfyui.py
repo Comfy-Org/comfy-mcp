@@ -230,3 +230,47 @@ def test_busy_lock_refuses_before_asking(patched_plain_run, no_workspace):
 
     assert ctx.elicitations == []
     assert calls == []
+
+
+# --- review-panel follow-ups ------------------------------------------------
+
+
+def test_relative_workspace_is_refused_before_prompting(
+    patched_plain_run, no_workspace
+):
+    calls = patched_plain_run(0)
+    ctx = _FakeCtx(action="accept", approve=True)
+    with pytest.raises(server.ComfyCliError, match="absolute path"):
+        _install("cpu", workspace="relative/dir", ctx=ctx)
+    assert ctx.elicitations == [] and calls == []
+
+
+def test_remote_target_is_refused(patched_plain_run, no_workspace, monkeypatch):
+    monkeypatch.setattr(server, "_remote_target_configured", lambda: True)
+    calls = patched_plain_run(0)
+    ctx = _FakeCtx(action="accept", approve=True)
+    with pytest.raises(server.ComfyCliError, match="remote"):
+        _install("cpu", ctx=ctx)
+    assert ctx.elicitations == [] and calls == []
+
+
+def test_a_file_at_the_workspace_path_counts_as_taken(tmp_path):
+    f = tmp_path / "afile"
+    f.write_text("x")
+    assert server._existing_comfyui_workspace(str(f)) == str(f)
+    assert server._existing_comfyui_workspace(str(tmp_path / "missing")) is None
+
+
+def test_install_rechecks_the_target_after_approval(
+    patched_plain_run, no_workspace, tmp_path, monkeypatch
+):
+    target = tmp_path / "ws"
+    seen = iter([None, str(target)])
+    monkeypatch.setattr(server, "_existing_comfyui_workspace", lambda _w: next(seen))
+    calls = patched_plain_run(0)
+    with pytest.raises(server.ComfyCliError, match="while this request waited"):
+        _install(
+            "cpu", workspace=str(target), ctx=_FakeCtx(action="accept", approve=True)
+        )
+    assert calls == []
+    assert not server._UPDATE_LOCK.locked()

@@ -9724,15 +9724,24 @@ def _existing_comfyui_workspace(workspace: str | None) -> str | None:
     """
     if workspace:
         path = os.path.expanduser(workspace)
-        try:
-            return path if os.path.isdir(path) and os.listdir(path) else None
-        except OSError:
+        if not os.path.lexists(path):
             return None
+        if not os.path.isdir(path):
+            return path  # a file or broken link is not an empty target
+        try:
+            return path if os.listdir(path) else None
+        except OSError:
+            return path  # unreadable counts as taken: fail closed
     report = _workspace_report()
     path = report.get("path") if report else None
     if isinstance(path, str) and os.path.isfile(os.path.join(path, "main.py")):
         return path
     return None
+
+
+def _is_absolute_workspace(workspace: str) -> bool:
+    """Pure string check (``expanduser`` reads only ``$HOME``), kept sync."""
+    return os.path.isabs(os.path.expanduser(workspace))
 
 
 def _install_comfyui_argv(gpu: str, workspace: str | None) -> list[str]:
@@ -9803,7 +9812,7 @@ async def install_comfyui(
         gpu: ``"auto"`` (detects Apple silicon / ``nvidia-smi`` /
             ``rocm-smi``, else CPU), ``"nvidia"``, ``"amd"``, ``"apple"``,
             ``"cpu"``.
-        workspace: target directory (empty or absent); default is
+        workspace: absolute target directory (empty or absent); default is
             comfy-cli's.
         confirm_install: True ONLY once the user agreed, for a client that
             cannot be prompted; never to clear an error.
@@ -9825,13 +9834,28 @@ async def install_comfyui(
         raise ComfyCliError(
             "workspace must be a non-empty path or omitted. Nothing was installed."
         )
+    if workspace is not None and not _is_absolute_workspace(workspace):
+        # comfy-cli may run from a different cwd than this server, so a
+        # relative path could be checked here and installed somewhere else.
+        raise ComfyCliError(
+            f"workspace must be an absolute path (got {workspace!r}). Nothing "
+            "was installed."
+        )
+    if _remote_target_configured():
+        raise ComfyCliError(
+            "install_comfyui is local-only and this session targets a remote "
+            "ComfyUI (COMFYUI_URL/COMFYUI_HOST is set), which needs no local "
+            "install. Unset those to install locally. Nothing was installed."
+        )
     resolved = _detect_install_gpu() if normalized == "auto" else normalized
     existing = await asyncio.to_thread(_existing_comfyui_workspace, workspace)
     if existing:
         raise ComfyCliError(
             f"ComfyUI is already installed at {_display_caller_text(existing, _ELICIT_PATH_DISPLAY_MAX)}; "
             "install_comfyui never overwrites a workspace. Use update_comfyui "
-            "to update it, or launch_comfyui to start it. Nothing was installed."
+            "to update it, or launch_comfyui to start it. If an earlier install "
+            "failed part-way, ask the user to remove that directory or pass "
+            "another empty workspace. Nothing was installed."
         )
     if _UPDATE_LOCK.locked():
         raise ComfyCliError(_UPDATE_BUSY)
@@ -9840,6 +9864,21 @@ async def install_comfyui(
     await _resolve_install_comfyui_consent(confirm_install, resolved, workspace, ctx)
     if not _UPDATE_LOCK.acquire(blocking=False):
         raise ComfyCliError(_UPDATE_BUSY)
+    # Again under the lock: the prompt above can sit for minutes, during which
+    # a concurrent call may have installed into the same target.
+    try:
+        existing = await asyncio.to_thread(_existing_comfyui_workspace, workspace)
+    except BaseException:
+        _UPDATE_LOCK.release()
+        raise
+    if existing:
+        _UPDATE_LOCK.release()
+        raise ComfyCliError(
+            f"ComfyUI was installed at {_display_caller_text(existing, _ELICIT_PATH_DISPLAY_MAX)} "
+            "while this request waited for approval; install_comfyui never "
+            "overwrites a workspace. Use launch_comfyui to start it. Nothing "
+            "was installed."
+        )
     args = _install_comfyui_argv(resolved, workspace)
     try:
         job = _UPDATE_EXECUTOR.submit(
