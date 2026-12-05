@@ -9401,7 +9401,8 @@ _UPDATE_LOCK = threading.Lock()
 # hunting for an in-flight call that does not exist. Same reasoning as
 # `_SWITCH_UPDATE_BUSY` / `_INSTALL_UPDATE_BUSY`; keep the three in step.
 _UPDATE_BUSY = (
-    "an update, version switch or node install is already running in this server; "
+    "a ComfyUI install, update, version switch or node install is already running "
+    "in this server; "
     "`comfy update` mutates the ComfyUI git checkout and Python environment, so "
     "two at once can corrupt the install. Wait for the in-flight call to finish "
     "(up to 30 minutes for a core update) and call again. Nothing was updated."

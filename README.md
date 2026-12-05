@@ -604,7 +604,7 @@ server also retries a transient credential failure briefly before surfacing it.
 
 ## Confirmation prompts on clients that can't show them
 
-Several tools ask you to confirm before they act: `install_node`,
+Several tools ask you to confirm before they act: `install_comfyui`, `install_node`,
 `update_comfyui(target="all")`, `switch_comfyui_version`, `restart_comfyui` when it must stop a
 server it did not start, and `launch_comfyui` with `--listen` (which exposes an unauthenticated
 ComfyUI to your network). Each raises an MCP *elicitation* and **fails closed** if it is not
@@ -621,7 +621,7 @@ environment — the `env` block of your client registration, alongside `COMFY_BI
 "env": { "COMFY_MCP_ASSUME_CONSENT": "install_node,update_all" }
 ```
 
-Accepted names: `install_node`, `update_all`, `version_switch`, `kill_untracked`,
+Accepted names: `install_comfyui`, `install_node`, `update_all`, `version_switch`, `kill_untracked`,
 `network_exposure` — or `all` for every one of them. List only what you want; authorizing node
 installs should not silently also authorize binding ComfyUI to every network interface.
 
