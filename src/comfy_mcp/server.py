@@ -9625,6 +9625,237 @@ async def update_comfyui(
     return await asyncio.wrap_future(job)
 
 
+# ---------------------------------------------------------------------------
+# install_comfyui — first-run setup on a machine with no ComfyUI
+# ---------------------------------------------------------------------------
+
+# A fresh install downloads ComfyUI, torch and every requirement: the same
+# shape as a core update, and measured at ~170s for a CPU install on a clean
+# Linux container. Same ceiling as `_UPDATE_TIMEOUT` so slow torch wheels are
+# never killed halfway. Named apart from `_INSTALL_TIMEOUT`, which is the
+# custom-node install's.
+_COMFYUI_INSTALL_TIMEOUT = _UPDATE_TIMEOUT
+
+# The caller's `gpu` never reaches argv: it is looked up here. `"auto"` is
+# resolved by :func:`_detect_install_gpu` before lookup. comfy-cli also has a
+# hidden `--intel-arc`; it is left out on purpose rather than exposing a flag
+# the CLI itself hides.
+_INSTALL_GPU_FLAGS: dict[str, str] = {
+    "nvidia": "--nvidia",
+    "amd": "--amd",
+    "apple": "--m-series",
+    "cpu": "--cpu",
+}
+_INSTALL_GPU_CHOICES = ("auto", *_INSTALL_GPU_FLAGS)
+
+
+def _detect_install_gpu() -> str:
+    """Best local guess for ``gpu="auto"``.
+
+    Needed because ``comfy --skip-prompt install`` with no GPU flag does not pick
+    one: its GPU question is skipped, it prints "No GPU option selected" and
+    exits 1. Apple silicon -> ``apple``; an ``nvidia-smi`` on PATH -> ``nvidia``;
+    a ``rocm-smi`` -> ``amd``; anything else -> ``cpu``, which always installs.
+    The guess is shown to the user in the consent prompt before anything runs.
+    """
+    if sys.platform == "darwin":
+        import platform as _platform
+
+        return "apple" if _platform.machine() == "arm64" else "cpu"
+    if shutil.which("nvidia-smi"):
+        return "nvidia"
+    if shutil.which("rocm-smi"):
+        return "amd"
+    return "cpu"
+
+
+class InstallComfyUIApproval(BaseModel):
+    """What the client returns from the first-install prompt.
+
+    Same affirmative-answer design as :class:`UpdateAllApproval`: an accept that
+    never actually answered lands on the ``False`` default and is a refusal.
+    """
+
+    approve: bool = Field(
+        default=False,
+        title="Install ComfyUI on this machine?",
+        description=(
+            "Yes downloads ComfyUI and its Python dependencies (several GB, "
+            "including PyTorch) and sets it up as comfy-cli's workspace. No "
+            "cancels it and installs nothing."
+        ),
+    )
+
+
+_INSTALL_COMFYUI_APPROVAL_WORDING = _ApprovalWording(
+    subject="ComfyUI install",
+    what="installing ComfyUI",
+    nothing_done="Nothing was installed.",
+    escape_hatch=(
+        " If this client cannot show prompts, run `comfy install` in a terminal "
+        "instead."
+    ),
+    consent_token="install_comfyui",
+)
+
+
+def _install_comfyui_stakes(gpu: str, workspace: str | None) -> str:
+    where = (
+        f"into {_display_caller_text(workspace, _ELICIT_PATH_DISPLAY_MAX)}"
+        if workspace
+        else "into comfy-cli's default workspace"
+    )
+    return (
+        f"This downloads ComfyUI and its Python dependencies {where}, for "
+        f"{gpu!r} hardware: several GB including PyTorch, usually a few minutes "
+        "and up to 30. It runs `pip install` for ComfyUI's own requirements "
+        "and the ComfyUI-Manager node manager."
+    )
+
+
+def _existing_comfyui_workspace(workspace: str | None) -> str | None:
+    """The path of a ComfyUI already at the install target, or ``None``.
+
+    With an explicit ``workspace``, that directory counts as taken if it holds
+    anything. Without one, ``comfy env``'s resolved workspace counts if it is a
+    directory with ComfyUI's ``main.py``. Fails OPEN when ``comfy env`` cannot
+    be read: comfy-cli's own install then decides, and on a machine where
+    ComfyUI was never installed that read is exactly what tends to fail.
+    """
+    if workspace:
+        path = os.path.expanduser(workspace)
+        try:
+            return path if os.path.isdir(path) and os.listdir(path) else None
+        except OSError:
+            return None
+    report = _workspace_report()
+    path = report.get("path") if report else None
+    if isinstance(path, str) and os.path.isfile(os.path.join(path, "main.py")):
+        return path
+    return None
+
+
+def _install_comfyui_argv(gpu: str, workspace: str | None) -> list[str]:
+    """``--skip-prompt`` and ``--workspace`` are comfy-cli GLOBAL options, so
+    they go before ``install``; ``gpu`` is already a key of the flag table."""
+    args = ["--skip-prompt"]
+    if workspace:
+        args += ["--workspace", os.path.expanduser(workspace)]
+    return [*args, "install", _INSTALL_GPU_FLAGS[gpu]]
+
+
+async def _resolve_install_comfyui_consent(
+    confirm_install: bool, gpu: str, workspace: str | None, ctx: Context | None
+) -> None:
+    """Return only if the USER approved this install; otherwise raise.
+
+    Same posture as :func:`_resolve_update_all_consent`: a client that can be
+    prompted is ALWAYS prompted (``confirm_install=True`` does not skip it), an
+    unknown capability counts as capable, and only a client that cannot be
+    prompted falls back to the explicit flag.
+    """
+    stakes = _install_comfyui_stakes(gpu, workspace)
+    if _client_elicitation_support(ctx) is not False:
+        approved = await _elicit_approval(
+            ctx,
+            f"Install ComfyUI on this machine? {stakes} Declining cancels it "
+            "and installs nothing.",
+            InstallComfyUIApproval,
+            _INSTALL_COMFYUI_APPROVAL_WORDING,
+        )
+        if approved:
+            return
+        raise ComfyCliError(
+            "ComfyUI install not confirmed: the prompt to install ComfyUI was "
+            f"declined. Nothing was installed.{_DECLINE_MAY_BE_AUTOMATIC}"
+        )
+    if not confirm_install:
+        raise ComfyCliError(
+            "ComfyUI install not confirmed: this client cannot show a "
+            f"confirmation prompt, so install_comfyui requires "
+            f"confirm_install=True. {stakes} Ask the USER first and pass it only "
+            "once they have actually agreed, never just to clear this error. "
+            "Nothing was installed."
+        )
+
+
+@mcp.tool(
+    annotations=types.ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=True,
+    )
+)
+@_resumable_consent
+async def install_comfyui(
+    gpu: str = "auto",
+    workspace: str | None = None,
+    confirm_install: bool = False,
+    ctx: Context | None = None,
+) -> Any:
+    """Install ComfyUI on a machine that has none. Asks the user first.
+
+    Wraps ``comfy install``. Use when no ComfyUI workspace exists, then call
+    ``launch_comfyui``.
+
+    Args:
+        gpu: ``"auto"`` (detects Apple silicon / ``nvidia-smi`` /
+            ``rocm-smi``, else CPU), ``"nvidia"``, ``"amd"``, ``"apple"``,
+            ``"cpu"``.
+        workspace: target directory (empty or absent); default is
+            comfy-cli's.
+        confirm_install: True ONLY once the user agreed, for a client that
+            cannot be prompted; never to clear an error.
+
+    Gotchas:
+        - Refuses if ComfyUI is already there (use ``update_comfyui``).
+        - Takes minutes; refused while an update or node install runs.
+    """
+    normalized = gpu.strip().lower() if isinstance(gpu, str) else ""
+    if normalized not in _INSTALL_GPU_CHOICES:
+        raise ComfyCliError(
+            f"invalid gpu: {gpu!r} — expected one of "
+            f"{', '.join(repr(c) for c in _INSTALL_GPU_CHOICES)}. Nothing was "
+            "installed."
+        )
+    if workspace is not None and (
+        not isinstance(workspace, str) or not workspace.strip()
+    ):
+        raise ComfyCliError(
+            "workspace must be a non-empty path or omitted. Nothing was installed."
+        )
+    resolved = _detect_install_gpu() if normalized == "auto" else normalized
+    existing = await asyncio.to_thread(_existing_comfyui_workspace, workspace)
+    if existing:
+        raise ComfyCliError(
+            f"ComfyUI is already installed at {_display_caller_text(existing, _ELICIT_PATH_DISPLAY_MAX)}; "
+            "install_comfyui never overwrites a workspace. Use update_comfyui "
+            "to update it, or launch_comfyui to start it. Nothing was installed."
+        )
+    if _UPDATE_LOCK.locked():
+        raise ComfyCliError(_UPDATE_BUSY)
+    # Before the lock, for the reason `update_comfyui` gives: a prompt can sit
+    # for `_ELICIT_TIMEOUT`.
+    await _resolve_install_comfyui_consent(confirm_install, resolved, workspace, ctx)
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        raise ComfyCliError(_UPDATE_BUSY)
+    args = _install_comfyui_argv(resolved, workspace)
+    try:
+        job = _UPDATE_EXECUTOR.submit(
+            _run_comfy, *args, timeout=_COMFYUI_INSTALL_TIMEOUT, plain_ok=True
+        )
+    except BaseException:
+        _UPDATE_LOCK.release()
+        raise
+    # The lock belongs to the subprocess, not the request (see update_comfyui).
+    job.add_done_callback(lambda _job: _UPDATE_LOCK.release())
+    result = await asyncio.wrap_future(job)
+    out = dict(result) if isinstance(result, dict) else {"ok": True, "message": result}
+    out.update(gpu=resolved, workspace=workspace, next="launch_comfyui")
+    return out
+
+
 class VersionSwitchApproval(BaseModel):
     """What the client returns from the version-switch confirmation prompt.
 

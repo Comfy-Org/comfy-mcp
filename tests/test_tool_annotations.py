@@ -42,6 +42,7 @@ _EXPECTED = {
     "stop_comfyui": (False, True, True, False, None),
     "restart_comfyui": (False, True, False, False, None),
     "update_comfyui": (False, True, False, True, None),
+    "install_comfyui": (False, True, False, True, None),
     "switch_comfyui_version": (False, True, False, True, None),
     "install_node": (False, True, False, True, None),
     "preview_media": (False, True, True, False, None),
