@@ -137,7 +137,13 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # proof clauses into one sentence paid 5 tokens back, so the measurement is 16,467 of
 # 16,500 after the edit, and the next growth is still a decision. `download`'s own
 # per-tool ceiling in `test_downloads.py` moved 245 -> 255 for the same clause.
-_BUDGET_TOKENS = 16_500
+#
+# 16,500 -> 16,725 for `install_comfyui`, a NEW tool (43rd): on a machine with no ComfyUI
+# no tool could install it, so an assistant could not get a new user to a first image.
+# Docstring trimmed to the agent contract and one instructions line added so an agent
+# finds it; together they measure 16,690 (+223). 25 tokens of headroom kept, the same
+# step as the last bump, so an unrelated word elsewhere does not fail a PR here.
+_BUDGET_TOKENS = 16_725
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

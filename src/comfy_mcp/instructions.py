@@ -122,6 +122,8 @@ flows:
   (2) set `COMFY_API_KEY` in the MCP client's registration env, or (3)
   persist a key with `comfy auth set comfy-cloud-api-key --key <KEY>`.
   Never put a key in a workflow file.
+- No ComfyUI on this machine yet: `install_comfyui` (asks the user), then
+  `launch_comfyui`.
 - After a detached `launch_comfyui`, read the background server's own output
   with `get_logs` — it tails the captured ComfyUI log (invisible otherwise).
 - Rolling ComfyUI back (or forward) to a specific version — "does this break
