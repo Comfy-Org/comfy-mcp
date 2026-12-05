@@ -7,9 +7,47 @@ behaviour changes, even though that would be a major bump after 1.0 — while th
 project is pre-1.0, minor is the strongest signal available, so read it as
 "check the notes before upgrading".
 
-## Unreleased
+## 0.12.0
+
+A failing tool now tells the agent why. In 0.11.0 every tool failure reached
+the client as the single line `Error executing tool <name>`, so an agent could
+not tell "ComfyUI is not installed" from "the workflow is invalid" and had
+nothing to act on. Minor rather than patch: the data tools gain an
+`outputSchema` and `structuredContent`, every tool now declares explicit
+`ToolAnnotations`, and consent prompts move to `InputRequiredResult` on the
+2026-07-28 protocol revision.
+
+The comfy-cli floor stays **>= 1.14.0**.
 
 ### Added
+
+- **Tool failures carry their reason to the client (#284, fixes #267).**
+  `ComfyCliError` is now a `ToolError`, so the message and hint comfy-cli
+  returned reach the agent instead of a bare `Error executing tool <name>`.
+- **Workflow validation errors keep their details (#319).** A rejected
+  workflow's `details.errors` and `details.node_errors` are included in the
+  error, so the agent can name the node and input to fix.
+- **`check_template` and `search_templates(runnable_only=True)` (#320).** Ask
+  whether this install can run a template before running it: `runnable`,
+  `missing-models` (with file names and download URLs), `api-required`, or
+  `unknown`.
+- **Inline output viewer for MCP Apps hosts (#311, #312).** `fetch_outputs`
+  and `preview_media` link a `ui://comfy-mcp/output-viewer` resource, so hosts
+  that support MCP Apps show the result in the chat. Other hosts get the same
+  text as before.
+- **`fetch_outputs` reports video and audio outputs (#315).** Short audio is
+  embedded; video and large files come back as a path and size.
+- **Structured results for the data tools (#314).** `job`, `fetch_outputs`,
+  `server_info`, `run_workflow`, `run_template`, `partner_generate`,
+  `download` and `download_model` publish an `outputSchema` and return
+  `structuredContent` equal to the existing text block.
+- **Explicit `ToolAnnotations` on all 41 tools (#313).** Reads such as
+  `server_info` and `nodes` are marked read-only and non-destructive, so hosts
+  that confirm on the spec defaults stop prompting for them.
+- **Consent prompts work on MCP 2026-07-28 (#317).** That revision has no
+  server-to-client back-channel; spend and install gates now return an
+  `InputRequiredResult` and read the answer back. Older protocol versions keep
+  `ctx.elicit()`. Both fail closed.
 
 - **Comfy Desktop's port is discovered when nothing is configured.** Comfy
   Desktop picks its port per launch (it moves off 8000 when that is taken), so
@@ -27,6 +65,17 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   parsed.
 
 ### Fixed
+
+- **`search_models` asks the configured ComfyUI, not the local machine
+  (#318).** `--host`/`--port` are forwarded to `comfy models`.
+- **Cancelling `job(action="wait")` stops the wait (#316)** instead of polling
+  for up to an hour on an abandoned thread.
+- **A source or editable comfy-cli install is no longer refused as too old
+  (#327).** Its unstamped `0.0.0` is treated as unknown, which fails open as
+  the floor documents.
+- **`emit_partner_workflow` names the aliases comfy-cli can emit (#221)**
+  (`flux-ultra`, not `flux-pro`), and `validate_workflow` documents its
+  `partner_nodes` / `spends_credits` cost signal.
 
 - **`search_models` worked everywhere except on a Comfy Desktop install.** The
   verbs that take `--host`/`--port` forward a discovered Desktop port the same
