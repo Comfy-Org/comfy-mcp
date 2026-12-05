@@ -11,6 +11,12 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Added
 
+- **`install_comfyui`: an assistant can now install ComfyUI on a machine that has
+  none.** Before this, no tool could, so a new user asking for a first image hit a
+  dead end. Wraps `comfy --skip-prompt install --<gpu>`; asks the user every call
+  (or `confirm_install=True` on a client that cannot prompt); `gpu="auto"` picks a
+  concrete flag; refuses if ComfyUI is already there. Then `launch_comfyui`.
+
 - **Comfy Desktop's port is discovered when nothing is configured.** Comfy
   Desktop picks its port per launch (it moves off 8000 when that is taken), so
   the hardcoded `127.0.0.1:8188` default was frequently the wrong ComfyUI. With
