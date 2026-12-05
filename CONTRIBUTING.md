@@ -94,11 +94,15 @@ repository secrets and a read-only token, and running the panel with secrets
 over fork code would hand those secrets to unreviewed code. Nothing you change
 in your PR will make it run.
 
-Before a fork PR can merge, three things have to happen:
+Before a fork PR can merge, up to three things have to happen:
 
-- **CI approval.** GitHub holds workflow runs from outside contributors until a
-  maintainer approves them, and asks again after each push. If your checks show
-  as waiting, nothing is wrong with your change; it needs a maintainer click.
+- **CI approval, on your first PR only.** This repository uses GitHub's
+  "first-time contributors" approval policy: until you have had a PR merged
+  here, GitHub holds your workflow runs until a maintainer approves them, and
+  asks again after each push. If your checks show as waiting for approval,
+  nothing is wrong with your change; it needs a maintainer click. Once you have
+  a merged PR, your runs start on their own, so a failing check is a real
+  failure to read, not a wait.
 - **CLA.** Sign the CLA when the `cla-assistant` check asks you to. It is a
   required check, and nobody can bypass it for you.
 - **Rebase.** If `main` moved and your branch conflicts, rebase it yourself. A
