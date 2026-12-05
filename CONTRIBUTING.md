@@ -81,6 +81,29 @@ credential to this repository outright. If a push is rejected that way, rotate
 the credential and rewrite it out of your commits rather than bypassing the block —
 see [`SECURITY.md`](SECURITY.md#automated-security-tooling).
 
+### How a pull request from a fork is reviewed
+
+A PR from a fork is reviewed by CodeRabbit and a maintainer reading the diff.
+That is the whole review path for external PRs, and it is how every fork PR
+merged so far has landed.
+
+The multi-model panel behind the `cursor-review` label does not run on a fork
+PR. Its Gate job succeeds and every panel job skips, so the label alone does
+not mean a panel review happened. The skip is deliberate: a fork run gets no
+repository secrets and a read-only token, and running the panel with secrets
+over fork code would hand those secrets to unreviewed code. Nothing you change
+in your PR will make it run.
+
+Before a fork PR can merge, three things have to happen:
+
+- **CI approval.** GitHub holds workflow runs from outside contributors until a
+  maintainer approves them, and asks again after each push. If your checks show
+  as waiting, nothing is wrong with your change; it needs a maintainer click.
+- **CLA.** Sign the CLA when the `cla-assistant` check asks you to. It is a
+  required check, and nobody can bypass it for you.
+- **Rebase.** If `main` moved and your branch conflicts, rebase it yourself. A
+  maintainer cannot do it without force-pushing your branch.
+
 ## Reporting bugs and requesting features
 
 Use the [issue templates](.github/ISSUE_TEMPLATE/) — a bug report or a feature
