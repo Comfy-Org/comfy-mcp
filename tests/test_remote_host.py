@@ -2224,3 +2224,70 @@ def test_resource_tool_malformed_target_error_redacts_a_query_secret(
     message = str(excinfo.value)
     assert "<sekret>" not in message
     assert "?<redacted>" in message  # ...but the user still sees they wrote one
+
+
+# --- install_node: LOCAL-ONLY, refused with a remote configured --------------
+
+
+def _install(**kwargs):
+    """Drive the async ``install_node`` tool from these synchronous tests."""
+    return asyncio.run(server.install_node(**kwargs))
+
+
+def test_install_node_refuses_configured_url_target(patched_run, monkeypatch):
+    """A COMFYUI_URL remote fails the call before any prompt or spawn."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"installed": ["comfyui-impact-pack"]}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _install(names=["comfyui-impact-pack"], confirm_install=True)
+
+    message = str(excinfo.value)
+    assert "LOCAL-ONLY" in message
+    assert "gpu.example:9001" in message  # names the remote that would NOT get it
+    assert "COMFYUI_URL" in message
+    assert "Nothing was installed" in message
+    # Third-party code on the wrong machine is not undoable: nothing may spawn.
+    assert calls == []
+
+
+def test_install_node_refuses_configured_host_target(patched_run, monkeypatch):
+    """The COMFYUI_HOST spelling is guarded too, and userinfo never leaks."""
+    monkeypatch.setenv("COMFYUI_HOST", "<user>:<pass>@gpu.example")
+    calls = patched_run(envelope(data={"installed": []}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _install(names=["comfyui-impact-pack"], confirm_install=True)
+
+    message = str(excinfo.value)
+    assert "<user>" not in message and "<pass>" not in message
+    assert f"***@gpu.example:{target.DEFAULT_COMFYUI_PORT}" in message
+    assert calls == []
+
+
+def test_install_node_raises_on_malformed_url_target(patched_run, monkeypatch):
+    """A malformed remote config fails loudly rather than installing locally."""
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")  # scheme rejected
+    calls = patched_run(envelope(data={"installed": []}))
+
+    with pytest.raises(server.ComfyCliError, match="scheme"):
+        _install(names=["comfyui-impact-pack"], confirm_install=True)
+
+    assert calls == []
+
+
+def test_install_node_reject_guard_ignores_a_lone_port(monkeypatch):
+    """A port alone selects no remote, so it must not block a LOCAL install."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFYUI_PORT", "8189")
+
+    assert target._reject_remote_node_install() is None
+
+
+def test_install_node_reject_guard_is_a_no_op_when_unconfigured(monkeypatch):
+    """No remote configured -> the guard returns without raising."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+
+    assert target._reject_remote_node_install() is None

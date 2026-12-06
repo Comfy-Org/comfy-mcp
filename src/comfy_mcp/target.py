@@ -714,6 +714,44 @@ def _reject_remote_restart() -> None:
     )
 
 
+def _reject_remote_node_install() -> None:
+    """Refuse a LOCAL custom-node install while a REMOTE ComfyUI target is configured.
+
+    ``install_node`` wraps ``comfy node install``, which accepts no ``--host`` /
+    ``--port``: comfy-cli installs into the workspace on the machine running
+    THIS server. With ``COMFYUI_URL`` / ``COMFYUI_HOST`` pointing elsewhere, the
+    call would download and run third-party code here and report it installed,
+    while the remote the run tools submit to never gets the pack, so the next
+    run there still fails on the missing node. Same family as
+    :func:`_reject_remote_restart`, with the same rules: fail loudly on a
+    malformed value, ignore a lone ``COMFYUI_PORT``, and no loopback carve-out
+    (``127.0.0.1:<p>`` is as often a tunnel to a remote box as a second local
+    server). No shared-storage escape hatch either: unlike a model file, a node
+    pack's Python dependencies install into the local environment, so a shared
+    ``custom_nodes`` volume does not make the install correct on the remote.
+    """
+    if not (
+        os.environ.get("COMFYUI_URL", "").strip()
+        or os.environ.get("COMFYUI_HOST", "").strip()
+    ):
+        return
+    target = _comfy_target()
+    if target is None:
+        return
+    host, port, source = target
+    endpoint = _format_target_endpoint(_redact_target_host(host), port)
+    raise ComfyCliError(
+        "install_node is LOCAL-ONLY, but a remote ComfyUI is configured "
+        f"({source} -> {endpoint}). It wraps `comfy node install`, which takes "
+        "no --host/--port and installs into the ComfyUI workspace on the "
+        "machine running this MCP server, so the pack would land here and the "
+        f"remote at {endpoint} would NOT get it. Nothing was installed. To add "
+        "nodes to that remote, install them on the remote host itself (its own "
+        "comfy-cli / ComfyUI-Manager / MCP server). To install locally from "
+        "here, unset COMFYUI_URL/COMFYUI_HOST."
+    )
+
+
 def _local_launch_refusal_for_remote_target() -> dict[str, Any] | None:
     """The structured refusal ``launch_comfyui`` returns when a remote is configured.
 
