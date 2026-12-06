@@ -484,6 +484,14 @@ def _redact_target_host(host: str) -> str:
     delimiters (base64 routinely contains ``/``) would otherwise fall outside
     the inspected slice and be returned in full.
     """
+    if "@" in host:
+        userinfo, rest = host.rsplit("@", 1)
+        # A ``?``/``#`` before the last ``@``, or query punctuation after it,
+        # means the ``@`` sat inside a query (``gpu.example/?user=a@b&token=…``):
+        # cutting there would drop the delimiter and echo the query's tail, so
+        # mask it all. A ``/`` alone is not a signal: base64 userinfo holds one.
+        if any(c in userinfo for c in "?#") or any(c in rest for c in "&=;"):
+            return "***"
     masked = host if "@" not in host else f"***@{host.rsplit('@', 1)[1]}"
     # A bare host has no path, query or fragment either, so anything after the
     # first ``/``, ``?`` or ``#`` (left once userinfo is gone) is misconfiguration
@@ -777,7 +785,8 @@ def _reject_remote_node_install() -> None:
         f"the ComfyUI at {endpoint} would NOT get it. Nothing was installed. To "
         "add nodes to a remote, install them on that host itself (its own "
         "comfy-cli / ComfyUI-Manager / MCP server). To install into this "
-        f"machine's comfy-cli workspace from here, unset {source}."
+        "machine's comfy-cli workspace from here, unset COMFYUI_URL, "
+        "COMFYUI_HOST and COMFY_LOCAL_URL (a lone COMFYUI_PORT may stay)."
     )
 
 

@@ -2340,6 +2340,39 @@ def test_install_node_refusal_masks_a_query_in_a_verbatim_host(
     assert calls == []
 
 
+def test_install_node_refusal_masks_an_ambiguous_verbatim_host(
+    patched_run, monkeypatch
+):
+    """An ``@`` inside a query must not let the token past the userinfo cut."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.setenv("COMFYUI_HOST", "gpu.example/?user=a@b&token=s3cret")
+    calls = patched_run(envelope(data={"installed": []}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _install(names=["comfyui-impact-pack"], confirm_install=True)
+
+    message = str(excinfo.value)
+    assert "s3cret" not in message
+    assert "token" not in message
+    assert calls == []
+
+
+def test_install_node_refusal_names_every_target_setting_to_clear(
+    patched_run, monkeypatch
+):
+    """With URL and HOST both set, unsetting only one would refuse again."""
+    monkeypatch.setenv("COMFYUI_URL", "http://10.0.0.5:8188")
+    monkeypatch.setenv("COMFYUI_HOST", "10.0.0.6")
+    patched_run(envelope(data={"installed": []}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _install(names=["comfyui-impact-pack"], confirm_install=True)
+
+    message = str(excinfo.value)
+    for var in ("COMFYUI_URL", "COMFYUI_HOST", "COMFY_LOCAL_URL"):
+        assert var in message.split("unset", 1)[1]
+
+
 def test_a_loopback_url_target_refusal_says_it_may_be_a_tunnel(
     patched_run, monkeypatch
 ):
