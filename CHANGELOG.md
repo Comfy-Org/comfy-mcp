@@ -44,11 +44,12 @@ The comfy-cli floor stays **>= 1.14.0**.
   `server_info`, `run_workflow`, `run_template`, `partner_generate`,
   `download` and `download_model` publish an `outputSchema` and return
   `structuredContent` that mirrors the text block. **Behaviour change:** a
-  payload that is not an object (a list, `null` or a scalar, e.g.
-  `job(action="queue")`'s list) is now wrapped as `{"data": ...}` in the text
-  block too, so a caller that parsed the old bare value must read `data`.
-  `fetch_outputs(inline_images=True)` also adds a `media` manifest to
-  `structuredContent` that the text block does not carry.
+  payload that is not an object (a list, `null` or a scalar) is now wrapped
+  as `{"data": ...}` in the text block too, so a caller that parsed the old
+  bare value must read `data`. `fetch_outputs(inline_images=True)` also adds
+  a `media` manifest to `structuredContent` that the text block does not
+  carry; the manifest is absent when `url_only=True` or when no output
+  directory resolves.
 - **Explicit `ToolAnnotations` on all 42 tools (#313).** Reads such as
   `server_info` and `nodes` are marked read-only and non-destructive, so hosts
   that confirm on the spec defaults stop prompting for them.
@@ -141,8 +142,8 @@ The comfy-cli floor stays **>= 1.14.0**.
   degrade was therefore "the common result today". The verb shipped in
   comfy-cli **1.17.0 on 2026-08-22**, nine releases before 0.11.0 went out,
   so on any install at or above **1.17.0** the degrade is unreachable
-  and the message asking the user to upgrade reached only users who were
-  already current. The degrade now names the floor it is about — comfy-cli
+  and the message asking the user to upgrade could reach only installs
+  still below comfy-cli **1.17.0**. The degrade now names the floor it is about — comfy-cli
   1.17.0 — the way `job(action="watch")` names 1.16.0, and a scheduled
   contract test asserts the real binary still has the verb, so the claim
   cannot go stale again without something failing.
