@@ -494,10 +494,11 @@ def _redact_target_host(host: str) -> str:
             return "***"
     masked = host if "@" not in host else f"***@{host.rsplit('@', 1)[1]}"
     # A bare host has no path, query or fragment either, so anything after the
-    # first ``/``, ``?`` or ``#`` (left once userinfo is gone) is misconfiguration
-    # that can carry a token (``gpu.example/?token=…``): replaced wholesale, the
-    # way :func:`_redact_config_url` treats the same parts of ``COMFYUI_URL``.
-    cut = min((i for i in (masked.find(c) for c in "/?#") if i != -1), default=-1)
+    # first ``/``, ``;``, ``?`` or ``#`` (left once userinfo is gone) is
+    # misconfiguration that can carry a token (``gpu.example/?token=…``,
+    # ``gpu.example;token=…``): replaced wholesale, the way
+    # :func:`_redact_config_url` treats the same parts of ``COMFYUI_URL``.
+    cut = min((i for i in (masked.find(c) for c in "/;?#") if i != -1), default=-1)
     if cut != -1:
         masked = masked[:cut] + "/***"
     return masked

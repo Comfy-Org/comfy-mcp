@@ -2340,6 +2340,23 @@ def test_install_node_refusal_masks_a_query_in_a_verbatim_host(
     assert calls == []
 
 
+def test_install_node_refusal_masks_semicolon_params_in_a_verbatim_host(
+    patched_run, monkeypatch
+):
+    """A ``;token=`` on a verbatim COMFYUI_HOST is cut like ``/`` or ``?``."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.setenv("COMFYUI_HOST", "gpu.example;token=s3cret")
+    calls = patched_run(envelope(data={"installed": []}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _install(names=["comfyui-impact-pack"], confirm_install=True)
+
+    message = str(excinfo.value)
+    assert "s3cret" not in message
+    assert "gpu.example/***" in message
+    assert calls == []
+
+
 def test_install_node_refusal_masks_an_ambiguous_verbatim_host(
     patched_run, monkeypatch
 ):
