@@ -28,6 +28,21 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- **`install_node` no longer installs onto the wrong machine when a remote
+  ComfyUI is configured.** It wraps `comfy node install`, which takes no
+  `--host`/`--port`, so with `COMFYUI_URL` / `COMFYUI_HOST` set it installed the
+  pack (and ran its install code) on the machine running this server and
+  reported success, while the remote the run tools submit to never got it. It
+  now refuses up front, before the consent prompt and before anything spawns,
+  naming the remote and how to install there, the same way `restart_comfyui`
+  and `download_model` already do. A set `COMFY_LOCAL_URL` (comfy-cli's
+  variable, checked for presence only) is refused the same way, since it can
+  point the run tools at another machine. **Behaviour change:** a loopback
+  `COMFYUI_URL`/`COMFYUI_HOST` (e.g. `http://127.0.0.1:8189`) is now refused
+  too, because it is as often a tunnel to another machine; unset it to install
+  into this machine's comfy-cli workspace. A lone `COMFYUI_PORT` or no target
+  config behaves as before.
+
 - **`search_models` worked everywhere except on a Comfy Desktop install.** The
   verbs that take `--host`/`--port` forward a discovered Desktop port the same
   way they forward a configured remote, but `search_models`' version-skew retry
