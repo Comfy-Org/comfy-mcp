@@ -11,6 +11,16 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- **`install_node` no longer installs onto the wrong machine when a remote
+  ComfyUI is configured.** It wraps `comfy node install`, which takes no
+  `--host`/`--port`, so with `COMFYUI_URL` / `COMFYUI_HOST` set it installed the
+  pack (and ran its install code) on the machine running this server and
+  reported success, while the remote the run tools submit to never got it. It
+  now refuses up front, before the consent prompt and before anything spawns,
+  naming the remote and how to install there, the same way `restart_comfyui`
+  and `download_model` already do. A lone `COMFYUI_PORT` or no remote config
+  behaves as before.
+
 - **`search_templates(exclude_api=True)` could return MORE rows than the same
   search without it, and every extra row was wrong.** A filter is a narrowing
   instruction, so it must not turn a filtering miss into loose matches. `image to image` with
