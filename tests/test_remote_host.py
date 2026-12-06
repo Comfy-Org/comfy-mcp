@@ -2291,3 +2291,65 @@ def test_install_node_reject_guard_is_a_no_op_when_unconfigured(monkeypatch):
     monkeypatch.delenv("COMFYUI_HOST", raising=False)
 
     assert target._reject_remote_node_install() is None
+
+
+def test_install_node_refuses_an_off_box_comfy_local_url(patched_run, monkeypatch):
+    """COMFY_LOCAL_URL repoints the run tools off-box with no target set here."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://gpu.example:8188/?token=s3cret")
+    calls = patched_run(envelope(data={"installed": ["comfyui-impact-pack"]}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _install(names=["comfyui-impact-pack"], confirm_install=True)
+
+    message = str(excinfo.value)
+    assert "COMFY_LOCAL_URL" in message
+    assert "gpu.example" not in message and "s3cret" not in message  # never echoed
+    assert calls == []
+
+
+@pytest.mark.parametrize("value", ["http://127.0.0.1:8189", "localhost:8190"])
+def test_install_node_refuses_any_set_comfy_local_url(patched_run, monkeypatch, value):
+    """Presence only: this server never parses comfy-cli's variable, so it cannot place it."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", value)
+    calls = patched_run(envelope(data={"installed": []}))
+
+    with pytest.raises(server.ComfyCliError, match="COMFY_LOCAL_URL"):
+        _install(names=["comfyui-impact-pack"], confirm_install=True)
+
+    assert calls == []
+
+
+def test_install_node_refusal_masks_a_query_in_a_verbatim_host(
+    patched_run, monkeypatch
+):
+    """COMFYUI_HOST is taken verbatim, so a stray ?token= must not be echoed."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.setenv("COMFYUI_HOST", "gpu.example/?token=s3cret")
+    calls = patched_run(envelope(data={"installed": []}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _install(names=["comfyui-impact-pack"], confirm_install=True)
+
+    message = str(excinfo.value)
+    assert "s3cret" not in message
+    assert "gpu.example/***" in message
+    assert calls == []
+
+
+def test_a_loopback_url_target_refusal_says_it_may_be_a_tunnel(
+    patched_run, monkeypatch
+):
+    """No loopback carve-out, but the message must not assert a remote exists."""
+    monkeypatch.setenv("COMFYUI_URL", "http://127.0.0.1:8189")
+    patched_run(envelope(data={"installed": []}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _install(names=["comfyui-impact-pack"], confirm_install=True)
+
+    message = str(excinfo.value)
+    assert "tunnel" in message
+    assert "unset COMFYUI_URL" in message
