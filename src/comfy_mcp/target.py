@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -169,6 +170,9 @@ def _strip_brackets(host: str) -> str:
     return host
 
 
+_SCHEME_PREFIX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
 def _redact_config_url(url: str) -> str:
     """:func:`textutil._redact_url`, plus the query/fragment/params a secret hides in.
 
@@ -207,8 +211,12 @@ def _redact_config_url(url: str) -> str:
     # the `@` is inside the query, and keeping the text after it would delete
     # the `?` the query cut below needs and echo `b`. With `/`, `?`, `#` or `;`
     # before the last `@`, nothing after the scheme is kept.
-    if "://" in masked:
-        user_from = masked.find("://") + 3
+    # Only a leading RFC 3986 scheme counts as the separator: a `://` later on
+    # sits inside a query, fragment or `;params` value, and scanning for
+    # userinfo from there would keep (and echo) everything before it.
+    scheme = _SCHEME_PREFIX.match(masked)
+    if scheme:
+        user_from = scheme.end()
     elif masked.startswith("//"):
         user_from = 2
     else:
@@ -218,11 +226,9 @@ def _redact_config_url(url: str) -> str:
         if any(c in userinfo for c in "/?#;"):
             return f"{masked[:user_from]}<redacted>"
         masked = f"{masked[:user_from]}***@{after_at}"
-    scheme_sep = masked.find("://")
-    semi_from = scheme_sep + 3 if scheme_sep != -1 else 0
     cuts = [
         i
-        for i in (masked.find("?"), masked.find("#"), masked.find(";", semi_from))
+        for i in (masked.find("?"), masked.find("#"), masked.find(";", user_from))
         if i != -1
     ]
     if not cuts:

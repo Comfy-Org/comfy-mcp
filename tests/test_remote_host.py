@@ -272,6 +272,25 @@ def test_target_url_redacts_secret_with_at_in_query(monkeypatch, url):
     assert "<abc>" not in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        # A `://` inside the query is not a scheme separator; treating it as one
+        # started the userinfo scan inside the query and echoed the token
+        # before it (#345 review).
+        f"gpu.example:8188/?token=<private-token>://a/b{_AT}c",
+        f"http://gpu.example:8188/?token=<private-token>://a/b{_AT}c",
+        f"gpu.example:8188/;token=<private-token>://a/b{_AT}c",
+    ],
+)
+def test_target_url_redacts_query_holding_a_scheme_separator(monkeypatch, url):
+    """A `://` after the host does not move the mask past a query secret."""
+    monkeypatch.setenv("COMFYUI_URL", url)
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        target._comfy_target()
+    assert "private-token" not in str(excinfo.value)
+
+
 def test_target_url_rejects_empty_userinfo(monkeypatch):
     """A bare `@` before the host is refused with the credentials message."""
     monkeypatch.setenv("COMFYUI_URL", f"http://{_AT}gpu.example:8188")
