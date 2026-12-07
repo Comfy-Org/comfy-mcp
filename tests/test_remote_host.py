@@ -253,6 +253,25 @@ def test_target_url_redacts_userinfo_past_a_delimiter(monkeypatch, url):
     assert "<user>" not in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        # An `@` inside a query, fragment or `;params` value must not move the
+        # userinfo mask past the delimiter and expose the value (#345 review).
+        f"http://gpu.example:8188/?token=<abc>{_AT}<private-token>",
+        f"http://gpu.example:8188/#token=<abc>{_AT}<private-token>",
+        f"http://gpu.example:8188/;token=<abc>{_AT}<private-token>",
+    ],
+)
+def test_target_url_redacts_secret_with_at_in_query(monkeypatch, url):
+    """A secret holding `@` after a `?`, `#` or `;` is not echoed in part."""
+    monkeypatch.setenv("COMFYUI_URL", url)
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        target._comfy_target()
+    assert "private-token" not in str(excinfo.value)
+    assert "<abc>" not in str(excinfo.value)
+
+
 def test_target_url_rejects_empty_userinfo(monkeypatch):
     """A bare `@` before the host is refused with the credentials message."""
     monkeypatch.setenv("COMFYUI_URL", f"http://{_AT}gpu.example:8188")

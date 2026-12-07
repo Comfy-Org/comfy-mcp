@@ -202,10 +202,22 @@ def _redact_config_url(url: str) -> str:
     # echoed raw by the earlier malformed-port or path checks: a password with
     # a `/`, `?` or `#` in it (a `<user>:ab/cd` userinfo; base64 tokens carry
     # `/`), and a protocol-relative value (no scheme, leading `//`). Masking up to the
-    # LAST `@` can only hide more, never less.
-    user_from = masked.find("://") + 3 if "://" in masked else 0
+    # LAST `@` can only hide more, never less -- unless a delimiter sits before
+    # that `@`. Then the boundary is ambiguous: in `http://h:8188/?token=a@b`
+    # the `@` is inside the query, and keeping the text after it would delete
+    # the `?` the query cut below needs and echo `b`. With `/`, `?`, `#` or `;`
+    # before the last `@`, nothing after the scheme is kept.
+    if "://" in masked:
+        user_from = masked.find("://") + 3
+    elif masked.startswith("//"):
+        user_from = 2
+    else:
+        user_from = 0
     if "@" in masked[user_from:]:
-        masked = f"{masked[:user_from]}***@{masked.rsplit('@', 1)[1]}"
+        userinfo, after_at = masked[user_from:].rsplit("@", 1)
+        if any(c in userinfo for c in "/?#;"):
+            return f"{masked[:user_from]}<redacted>"
+        masked = f"{masked[:user_from]}***@{after_at}"
     scheme_sep = masked.find("://")
     semi_from = scheme_sep + 3 if scheme_sep != -1 else 0
     cuts = [
