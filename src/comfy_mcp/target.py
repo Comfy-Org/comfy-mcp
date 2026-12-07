@@ -195,6 +195,17 @@ def _redact_config_url(url: str) -> str:
     which "silently dropped" would not.
     """
     masked = textutil._redact_url(url)
+    # `_redact_url` masks only an `@` before the first `/`, `?` or `#`, because
+    # a URL's path may hold a stray `@`. A COMFYUI_URL may hold no path at all
+    # (every path is rejected), so here ANY `@` after the scheme separator is
+    # userinfo, and two realistic spellings would otherwise slip past it and be
+    # echoed raw by the earlier malformed-port or path checks: a password with
+    # a `/`, `?` or `#` in it (a `<user>:ab/cd` userinfo; base64 tokens carry
+    # `/`), and a protocol-relative value (no scheme, leading `//`). Masking up to the
+    # LAST `@` can only hide more, never less.
+    user_from = masked.find("://") + 3 if "://" in masked else 0
+    if "@" in masked[user_from:]:
+        masked = f"{masked[:user_from]}***@{masked.rsplit('@', 1)[1]}"
     scheme_sep = masked.find("://")
     semi_from = scheme_sep + 3 if scheme_sep != -1 else 0
     cuts = [
@@ -394,8 +405,12 @@ def _comfy_target() -> tuple[str, int, str] | None:
             parsed = urlparse(url if "://" in url else f"//{url}")
             host, port = parsed.hostname, parsed.port
         except ValueError as exc:  # bad port, or malformed URL (IPv6 brackets)
+            # urlparse's own text quotes the bad port ("...as 'ab'"), and with a
+            # password containing `/`, `?` or `#` that "port" IS the start of
+            # the password; drop the detail whenever userinfo may be present.
+            detail = "" if "@" in url else f" ({exc})"
             raise ComfyCliError(
-                f"COMFYUI_URL is malformed: {_redact_config_url(url)!r} ({exc})."
+                f"COMFYUI_URL is malformed: {_redact_config_url(url)!r}{detail}."
             ) from exc
         if parsed.scheme and parsed.scheme != "http":
             raise ComfyCliError(
@@ -422,6 +437,27 @@ def _comfy_target() -> tuple[str, int, str] | None:
                 "spelling goes the same way — it is a path parameter, so it is "
                 "neither the path this checks above nor a query. Point "
                 "COMFYUI_URL at the bare host:port and carry the credential "
+                "another way."
+            )
+        # Userinfo (a `user:pass` before an `@` in the netloc) is the plain-http spelling of
+        # Basic auth. urlparse files it under .username/.password, so every
+        # check above passes and the host/port below would go out without it:
+        # the same silent drop of auth intent, so the same rejection.
+        # An `@` in the netloc is all it takes (`parsed.username` is never None
+        # once one is there); a bare `@` before the host is refused too, since an
+        # empty userinfo is a typo of the same intent, not a credential-free URL.
+        #
+        # COMFYUI_HOST is deliberately NOT refused the same way: it is forwarded
+        # verbatim as `--host`, so a `user:pass@host` there reaches comfy-cli
+        # intact rather than being dropped, and its echo is masked by
+        # `_redact_target_host`. This check covers only the URL path, where
+        # urlparse provably discards the userinfo.
+        if "@" in parsed.netloc:
+            raise ComfyCliError(
+                f"COMFYUI_URL must not include credentials ({_redact_config_url(url)!r}): "
+                "comfy-cli forwards only host/port, so a userinfo@ prefix "
+                "would be silently dropped and the request sent unauthenticated. "
+                "Point COMFYUI_URL at the bare host:port and carry the credential "
                 "another way."
             )
         if not host:
