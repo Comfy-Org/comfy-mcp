@@ -502,6 +502,20 @@ def _format_target_endpoint(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
+def _host_fits_local_url(host: str) -> bool:
+    """Can ``host`` ride inside a ``COMFY_LOCAL_URL`` that comfy-cli will parse?
+
+    comfy-cli IGNORES a ``COMFY_LOCAL_URL`` it cannot parse (a stderr warning,
+    then its 127.0.0.1:8188 default), so handing it an empty host, or one with
+    whitespace or URL-special characters, would silently answer for THIS
+    machine instead of the configured target. Callers refuse such a host rather
+    than forward it.
+    """
+    return bool(host) and not any(
+        c.isspace() or not c.isprintable() or c in "/@?#[]\\" for c in host
+    )
+
+
 def _malformed_target_note(exc: ComfyCliError) -> dict[str, str]:
     """The error-shaped remote-target block for a malformed ``COMFYUI_URL``/``_HOST``.
 

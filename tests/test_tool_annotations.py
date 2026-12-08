@@ -65,6 +65,8 @@ _EXPECTED = {
     "list_workflow_notes": (True, False, True, False, None),
     "set_workflow_slot": (False, True, False, False, None),
     "vary_workflow": (False, True, True, False, None),
+    "list_saved_workflows": (True, False, True, False, None),
+    "get_saved_workflow": (False, True, True, False, None),
 }
 
 
