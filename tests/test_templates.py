@@ -647,12 +647,51 @@ def test_fetch_template_relative_path_follows_comfy_project(
 def test_fetch_template_expands_home(monkeypatch, patched_run, tmp_path):
     """`~` is expanded before the spawn, so path and --out agree."""
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     calls = patched_run(envelope(data=None))
 
     result = server.fetch_template("flux_dev", "~/flux.json", check_local=False)
 
-    assert result["path"] == str(tmp_path / "flux.json")
+    assert result["path"] == os.path.join(str(tmp_path), "flux.json")
     assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_does_not_expand_tilde_name(monkeypatch, patched_run, tmp_path):
+    """`~name` is a literal relative name under the project root, not a user's home."""
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "~draft.json", check_local=False)
+
+    assert os.path.basename(result["path"]) == "~draft.json"
+    assert os.path.realpath(os.path.dirname(result["path"])) == os.path.realpath(
+        str(tmp_path)
+    )
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_keeps_dotdot_through_symlink(
+    monkeypatch, patched_run, tmp_path
+):
+    """`link/../x` must reach comfy-cli unnormalized: the kernel resolves `..`
+    after following `link`, so collapsing it as text would redirect the write."""
+    project = tmp_path / "project"
+    other = tmp_path / "other" / "child"
+    project.mkdir()
+    other.mkdir(parents=True)
+    (project / "link").symlink_to(other)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    calls = patched_run(envelope(data=None))
+
+    out = os.path.join("link", os.pardir, "flux.json")
+    result = server.fetch_template("flux_dev", out, check_local=False)
+
+    assert result["path"].endswith(out)
+    assert calls[0]["cmd"][-1] == result["path"]
+    # The path comfy-cli receives names the symlink target's sibling.
+    assert os.path.realpath(os.path.dirname(result["path"])) == os.path.realpath(
+        str(tmp_path / "other")
+    )
 
 
 def test_get_template_rejects_option_like_name(monkeypatch):

@@ -32,9 +32,10 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   runs in the `COMFY_PROJECT` directory when one is set, so a relative
   `out_path` was written there while the tool returned a path under the
   server's own working directory, and `run_workflow` then read a missing or
-  stale file. `out_path` is now resolved once (`~` expanded, relative paths
-  joined to comfy-cli's working directory), passed to `--out` as that absolute
-  path, and returned unchanged.
+  stale file. `out_path` is now anchored once (a leading `~` or `~/`
+  expanded, relative paths joined to comfy-cli's working directory, `..` and
+  symlinks left for the filesystem to resolve), passed to `--out` as that
+  absolute path, and returned unchanged.
 
 - **`search_models` worked everywhere except on a Comfy Desktop install.** The
   verbs that take `--host`/`--port` forward a discovered Desktop port the same
