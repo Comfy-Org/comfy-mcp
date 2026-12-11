@@ -619,12 +619,40 @@ def test_fetch_template_argv_and_returns_abspath(patched_run, tmp_path):
     assert len(calls) == 1  # no validate call when the check is skipped
 
 
-def test_fetch_template_resolves_relative_path(monkeypatch):
+def test_fetch_template_resolves_relative_path(patched_run):
     """A relative out_path is returned as an absolute path (ready for run_workflow)."""
-    monkeypatch.setattr(server, "_run_comfy", lambda *a, **k: None)
+    calls = patched_run(envelope(data=None))
     result = server.fetch_template("flux_dev", "flux.json", check_local=False)
     assert result["path"] == os.path.abspath("flux.json")
     assert os.path.isabs(result["path"])
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_relative_path_follows_comfy_project(
+    monkeypatch, patched_run, tmp_path
+):
+    """With COMFY_PROJECT set, comfy-cli runs there, so a relative out_path lands
+    there too. The tool hands comfy-cli that absolute path and returns the same
+    one, never one under this server's cwd."""
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "flux.json", check_local=False)
+
+    expected = os.path.join(os.path.realpath(str(tmp_path)), "flux.json")
+    assert os.path.realpath(result["path"]) == expected
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_expands_home(monkeypatch, patched_run, tmp_path):
+    """`~` is expanded before the spawn, so path and --out agree."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "~/flux.json", check_local=False)
+
+    assert result["path"] == str(tmp_path / "flux.json")
+    assert calls[0]["cmd"][-1] == result["path"]
 
 
 def test_get_template_rejects_option_like_name(monkeypatch):

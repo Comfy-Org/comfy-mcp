@@ -11689,8 +11689,14 @@ def fetch_template(name: str, out_path: str, check_local: bool = True) -> dict:
     )
     argv._reject_nul("name", name)
     argv._reject_nul("out_path", out_path)
-    _run_comfy("templates", "fetch", name, "--out", out_path, timeout=60.0)
-    path = os.path.abspath(out_path)
+    # comfy-cli runs with `cwd=_project_root()`, so a relative `out_path` lands
+    # under COMFY_PROJECT, not this server's cwd. Resolve it once against the
+    # child's cwd and hand comfy-cli that same absolute path, so the returned
+    # `path` is the file actually written.
+    path = os.path.abspath(
+        os.path.join(_project_root() or os.curdir, os.path.expanduser(out_path))
+    )
+    _run_comfy("templates", "fetch", name, "--out", path, timeout=60.0)
     return {
         "path": path,
         "local_check": _local_template_check(path)
