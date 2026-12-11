@@ -152,3 +152,19 @@ def test_get_rejects_embedded_nul(patched_run):
     with pytest.raises(errors.ComfyCliError):
         server.get_saved_workflow("flux\x00.json", "flux.json")
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: server.list_saved_workflows(),
+        lambda: server.get_saved_workflow("a.json", "a.json"),
+    ],
+    ids=["list", "get"],
+)
+def test_always_reads_the_local_store_never_cloud(patched_run, call):
+    calls = patched_run(envelope())
+
+    call()
+
+    assert calls[0]["cmd"][1:4] == ["--json", "--where", "local"]
