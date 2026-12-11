@@ -12864,14 +12864,11 @@ def search_models(query: str = "", folder: str = "") -> Any:
         if resolved is None:  # unreachable: nothing forwarded means no `--host`
             raise
         host, port, _source = resolved
-        # comfy-cli IGNORES a `COMFY_LOCAL_URL` it cannot parse (a stderr warning,
-        # then its 127.0.0.1:8188 default) — that silent fallback would list THIS
-        # machine's catalog as the remote's, so a host that cannot ride inside a
-        # URL — or an empty one (`COMFYUI_HOST="[]"` strips to "") — is refused
-        # rather than retried.
-        if not host or any(
-            c.isspace() or not c.isprintable() or c in "/@?#[]\\" for c in host
-        ):
+        # A host that cannot ride inside a URL — or an empty one
+        # (`COMFYUI_HOST="[]"` strips to "") — is refused rather than retried, or
+        # comfy-cli's silent fallback would list THIS machine's catalog as the
+        # remote's (see `target._host_fits_local_url`).
+        if not target._host_fits_local_url(host):
             raise ComfyCliError(
                 "the installed comfy-cli cannot point `comfy models` at a remote "
                 "ComfyUI: it does not accept `--host` (which comfy-cli "
@@ -14476,6 +14473,93 @@ def vary_workflow(
         argv._reject_nul("out_dir", out_dir)
         args += ["--out-dir", out_dir]
     return _run_comfy(*args, timeout=120.0)
+
+
+def _saved_workflow_local_url() -> str | None:
+    """The target for ``comfy workflow list/get``, handed over as ``COMFY_LOCAL_URL``.
+
+    Those verbs take no ``--host``/``--port`` (so they are not in
+    ``target._TARGET_AWARE_SUBCOMMANDS``), but comfy-cli resolves their local
+    ComfyUI through ``COMFY_LOCAL_URL`` — the same route ``search_models``' retry
+    uses. ``None`` (nothing configured or discovered, or the operator set
+    ``COMFY_LOCAL_URL`` themselves) leaves comfy-cli's own resolution alone.
+    """
+    resolved = target._forward_target()
+    if resolved is None:
+        return None
+    host, port, _source = resolved
+    if not target._host_fits_local_url(host):
+        raise ComfyCliError(
+            "cannot point `comfy workflow` at the configured ComfyUI: the host is "
+            "empty or contains whitespace or URL-special characters, so it cannot be "
+            "handed over as COMFY_LOCAL_URL. Nothing was read, and this machine's "
+            "saved workflows were NOT returned instead. Set COMFYUI_HOST / "
+            "COMFYUI_URL to a plain host name or IP address."
+        )
+    return f"http://{target._format_target_endpoint(host, port)}"
+
+
+@mcp.tool(
+    annotations=types.ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def list_saved_workflows(name: str = "", limit: int = 20, offset: int = 0) -> Any:
+    """List workflows saved in the target ComfyUI's library (``comfy workflow list``).
+
+    Follows ``COMFYUI_URL``/``COMFYUI_HOST`` like the run tools. Pass a row's
+    ``id`` to ``get_saved_workflow``. ``name`` filters by substring; page with
+    ``offset`` = the previous ``next_offset``.
+    """
+    args = ["workflow", "list", "--limit", str(limit), "--offset", str(offset)]
+    if name:
+        argv._reject_nul("name", name)
+        args += ["--name", name]
+    return _run_comfy(*args, timeout=60.0, local_url=_saved_workflow_local_url())
+
+
+@mcp.tool(
+    annotations=types.ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def get_saved_workflow(workflow_id: str, out_path: str) -> Any:
+    """Write a saved workflow to ``out_path`` on THIS machine (``comfy workflow get``).
+
+    ``workflow_id`` is a ``list_saved_workflows`` row's ``id``. Follows
+    ``COMFYUI_URL``/``COMFYUI_HOST``. Returns comfy-cli's payload plus ``path``
+    (absolute) for ``run_workflow``. Replaces an existing ``out_path``.
+    """
+    argv._reject_option_like(
+        "workflow_id", workflow_id, expected="a saved workflow id (e.g. 'flux.json')"
+    )
+    argv._guard_arg_len("out_path", out_path)
+    argv._reject_option_like(
+        "out_path",
+        out_path,
+        expected="a file path (prefix a dash-leading name with './')",
+    )
+    argv._reject_nul("workflow_id", workflow_id)
+    argv._reject_nul("out_path", out_path)
+    data = _run_comfy(
+        "workflow",
+        "get",
+        workflow_id,
+        "--out",
+        out_path,
+        timeout=60.0,
+        local_url=_saved_workflow_local_url(),
+    )
+    path = os.path.abspath(out_path)
+    if isinstance(data, dict):
+        return {**data, "path": path}
+    return {"path": path, "result": data}
 
 
 # How long the startup snapshot probe may hold up the handshake, WALL-CLOCK.

@@ -11,6 +11,15 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Added
 
+- **`list_saved_workflows` / `get_saved_workflow` read ComfyUI's own workflow
+  library.** They wrap `comfy workflow list` and `comfy workflow get --out`, so
+  an agent can run a workflow the user saved in the ComfyUI frontend by name:
+  list it, write it to a local file, hand the path to `run_workflow`. Both
+  follow `COMFYUI_URL` / `COMFYUI_HOST` like the run tools; `comfy workflow`
+  takes no `--host`/`--port`, so the target reaches comfy-cli as
+  `COMFY_LOCAL_URL` in the child's environment, and a host that cannot ride in
+  a URL is refused rather than answered from this machine's library.
+
 - **Comfy Desktop's port is discovered when nothing is configured.** Comfy
   Desktop picks its port per launch (it moves off 8000 when that is taken), so
   the hardcoded `127.0.0.1:8188` default was frequently the wrong ComfyUI. With

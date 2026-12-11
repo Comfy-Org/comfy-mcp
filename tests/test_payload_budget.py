@@ -137,7 +137,12 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # proof clauses into one sentence paid 5 tokens back, so the measurement is 16,467 of
 # 16,500 after the edit, and the next growth is still a decision. `download`'s own
 # per-tool ceiling in `test_downloads.py` moved 245 -> 255 for the same clause.
-_BUDGET_TOKENS = 16_500
+#
+# 16,500 -> 16,675 when `list_saved_workflows` / `get_saved_workflow` were added. Two
+# whole new TOOLS, each docstring cut to its agent contract (what it wraps, that it
+# follows `COMFYUI_URL`, the hand-off to `run_workflow`); the tree was at 16,467, so
+# no version of two tools fit the 33-token slack. Measured 16,641 after the edit.
+_BUDGET_TOKENS = 16_675
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
