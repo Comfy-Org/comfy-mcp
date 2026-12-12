@@ -33,9 +33,9 @@ jobs:
     # SHA-pinned. Bump this SHA to pick up upstream changes; keep workflows_ref
     # matching so prompts/scripts load from the same commit. The
     # bump-cursor-review-callers workflow updates this automatically.
-    uses: Comfy-Org/github-workflows/.github/workflows/cursor-review.yml@49c752aed37349ef89d1d5e8c85b367733141e86 # github-workflows main (49c752a)
+    uses: Comfy-Org/github-workflows/.github/workflows/cursor-review.yml@914b7998b1ed8d511ba70bcae302799bf878d0f7 # github-workflows main (914b799)
     with:
-      workflows_ref: 49c752aed37349ef89d1d5e8c85b367733141e86
+      workflows_ref: 914b7998b1ed8d511ba70bcae302799bf878d0f7
       # Lockfiles, venvs, caches, and egg-info carry no review signal and would
       # only eat into the diff size cap. LICENSE/NOTICE are legal source-of-truth
       # files, so they stay in scope for future licensing-change review.
