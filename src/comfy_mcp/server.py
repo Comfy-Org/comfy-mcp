@@ -11718,6 +11718,10 @@ def _expand_home(path: str) -> str:
     seps = (os.sep, os.altsep) if os.altsep else (os.sep,)
     if path != "~" and not any(path.startswith("~" + sep) for sep in seps):
         return path
+    # POSIX expanduser maps an empty HOME to "/", which would root the path
+    # there; check the variable itself first. Windows reads USERPROFILE.
+    if os.name != "nt" and os.environ.get("HOME") == "":
+        return path
     home = os.path.expanduser("~")
     if not home or home == "~":
         return path
