@@ -61,6 +61,7 @@ _EXPECTED = {
     "download": (False, True, False, False, None),
     "upload_file": (False, True, False, False, None),
     "validate_workflow": (True, False, True, False, None),
+    "workflow_models": (True, False, True, False, None),
     "list_workflow_slots": (True, False, True, False, None),
     "list_workflow_notes": (True, False, True, False, None),
     "set_workflow_slot": (False, True, False, False, None),
