@@ -3567,10 +3567,23 @@ def server_info() -> dict[str, Any]:
     Wraps ``comfy env``. Call this first to confirm a local ComfyUI is up before
     running a workflow.
 
+    No tool on this server installs ComfyUI. Suspect it is not installed only
+    when ``workspace.exists`` is false (``warnings`` holds
+    ``workspace_not_found``), ``server.running`` is false and there is no
+    ``comfy_target`` or ``comfy_local_url``; older comfy-cli omits ``exists``,
+    which proves nothing. A Desktop/portable install comfy-cli does not know
+    also shows ``exists: false``. Then tell the user to run ``comfy install`` in a terminal
+    (with the comfy-cli this server uses, ``COMFY_BIN`` if set), or
+    ``comfy set-default <path>`` for an install they already have. Without a
+    shell tool of your own, do not offer to run either; with one, ask first.
+
     Returns:
-        ``running``/``url``/``workspace``/``python`` — the LOCAL comfy-cli
-        install, always, even with a remote ComfyUI configured (see below).
-        Plus:
+        ``server.running``/``server.url``/``workspace``/``python`` — the
+        local comfy-cli install, never a ``comfy_target`` remote (see below);
+        ``server.url`` is the address comfy-cli resolves.
+        ``comfy_local_url``: true when ``COMFY_LOCAL_URL`` is set (it can
+        name another host).
+        ``warnings``: comfy-cli's ``{code, message}`` list. Plus:
         - ``hardware`` (GPU/VRAM/RAM), present only when the installed
           comfy-cli reports one — check for the key, then consult the routing
           guidance in the server instructions before starting local generation.
@@ -3610,6 +3623,11 @@ def server_info() -> dict[str, Any]:
     report = _with_reconciled_background(report)
     report["compatibility"] = compat
     report["freshness"] = freshness
+    # COMFY_LOCAL_URL repoints comfy-cli without producing a `comfy_target`, so
+    # a stopped server there must not read as "nothing installed" (presence
+    # only; the value can carry credentials and is never echoed).
+    if target._comfy_local_url_is_set():
+        report["comfy_local_url"] = True
     # server_info is the "call first" diagnostic, so surface a malformed remote
     # config as a data field rather than raising — an agent debugging its env
     # then sees WHAT is wrong instead of an opaque failure of the whole tool.
