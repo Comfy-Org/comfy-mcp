@@ -3567,6 +3567,11 @@ def server_info() -> dict[str, Any]:
     Wraps ``comfy env``. Call this first to confirm a local ComfyUI is up before
     running a workflow.
 
+    No tool on this server installs ComfyUI. When ``workspace.exists`` is false
+    (warning ``workspace_not_found``), ComfyUI is not installed: tell the user to
+    run ``comfy install`` in a terminal, or run it yourself only if your client
+    gives you a shell. Do not offer to install it with these tools.
+
     Returns:
         ``running``/``url``/``workspace``/``python`` — the LOCAL comfy-cli
         install, always, even with a remote ComfyUI configured (see below).

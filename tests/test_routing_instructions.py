@@ -432,3 +432,16 @@ def test_server_info_adds_no_hardware_parsing(monkeypatch, patched_run):
     assert result["hardware"] == hardware
     # `hardware` rides the FIRST call, `comfy env` — not a probe of our own.
     assert "env" in calls[0]["cmd"]
+
+
+def test_server_info_docstring_says_no_tool_installs_comfyui():
+    """With no workspace, the agent must hand ``comfy install`` to the user.
+
+    No tool here installs ComfyUI from nothing. Without this paragraph, an agent
+    in a client with no shell offered "I'll install it" in 4 of 4 runs after
+    ``server_info`` reported ``workspace_not_found``; with it, 0 of 3 did.
+    """
+    doc = " ".join((server.server_info.__doc__ or "").split())
+    assert "No tool on this server installs ComfyUI" in doc
+    assert "workspace_not_found" in doc
+    assert "comfy install" in doc

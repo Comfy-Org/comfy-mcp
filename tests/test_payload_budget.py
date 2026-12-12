@@ -145,7 +145,12 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # comments). Review added the completed-first, user-consent and no-re-download
 # caveats, so it measures 16,793: the budget keeps the same ~25-token step above
 # that measurement as the previous bump, so the next growth is still a decision.
-_BUDGET_TOKENS = 16_825
+#
+# 16,825 -> 16,890 for one `server_info` paragraph: no tool here installs ComfyUI,
+# so on `workspace_not_found` the agent hands `comfy install` to the user. Without
+# it, a shell-less agent offered "I'll install it" in 4 of 4 runs; with this exact
+# wording, 0 of 3. It measures 16,866; same ~25-token step above that.
+_BUDGET_TOKENS = 16_890
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
