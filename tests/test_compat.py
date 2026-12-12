@@ -1132,3 +1132,25 @@ def test_the_degrade_messages_name_the_release_that_carries_their_verb():
         # `ast.walk` yields the joined string AND the leading fragment it was
         # concatenated from, so take the longest — the fully assembled message.
         assert expected in max(matches, key=len)
+
+
+def test_server_info_reports_the_resolved_comfy_bin(patched_env, monkeypatch):
+    # A shell-enabled client should not have to hunt for `comfy`; it gets the
+    # absolute path of the binary this server runs, resolved from COMFY_BIN.
+    monkeypatch.setattr(server, "MIN_COMFY_CLI_VERSION", None)
+    patched_env(
+        {
+            "schema": "envelope/1",
+            "type": "envelope",
+            "ok": True,
+            "data": {"running": True},
+        }
+    )
+    monkeypatch.setattr(server, "COMFY_BIN", "comfy-renamed")
+    monkeypatch.setattr(
+        server.shutil,
+        "which",
+        lambda name: "/opt/cli/bin/comfy-renamed" if name == "comfy-renamed" else None,
+    )
+
+    assert server.server_info()["comfy_bin"] == "/opt/cli/bin/comfy-renamed"

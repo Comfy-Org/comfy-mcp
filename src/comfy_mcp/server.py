@@ -3582,6 +3582,7 @@ def server_info() -> dict[str, Any]:
           pack) before concluding the catalog lacks something.
           ``{"unsupported": true}`` means this comfy-cli cannot answer —
           nothing is broken.
+        - ``comfy_bin``: path of the ``comfy`` binary used; reuse it in a shell.
         - ``comfy_target`` (host/port), only when a remote ComfyUI is
           configured (``COMFYUI_URL``/``COMFYUI_HOST``) — the submit/poll
           tools follow it; this call never probes it.
@@ -3610,6 +3611,10 @@ def server_info() -> dict[str, Any]:
     report = _with_reconciled_background(report)
     report["compatibility"] = compat
     report["freshness"] = freshness
+    # The binary this server actually runs, resolved as `_run_comfy` would. A
+    # client with a shell otherwise spends several calls finding `comfy`, and
+    # may find a different one than this server uses.
+    report["comfy_bin"] = shutil.which(COMFY_BIN)
     # server_info is the "call first" diagnostic, so surface a malformed remote
     # config as a data field rather than raising — an agent debugging its env
     # then sees WHAT is wrong instead of an opaque failure of the whole tool.
