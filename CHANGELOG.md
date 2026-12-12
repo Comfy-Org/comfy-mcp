@@ -40,11 +40,12 @@ The comfy-cli floor stays **>= 1.14.0**; `workflow_models` needs comfy-cli
 - **`check_template` and `search_templates(runnable_only=True)` (#320).** Ask
   whether this install can run a template before running it: `runnable`,
   `missing-models` (with file names and download URLs), `api-required`, or
-  `unknown`.
+  `unknown`. It checks model files only, not custom nodes or input values, so
+  validate with `local_check` before running.
 - **Inline output viewer for MCP Apps hosts (#311, #312).** `fetch_outputs`
   and `preview_media` link a `ui://comfy-mcp/output-viewer` resource, so hosts
-  that support MCP Apps show the result in the chat. Other hosts get the same
-  text as before.
+  that support MCP Apps show inline images in the chat; audio and video are not
+  previewed there yet. Other hosts get the same text as before.
 - **`fetch_outputs` reports video and audio outputs (#315).** With
   `inline_images=True` (default `False`), short audio is embedded and listed in
   the media manifest within the same count and size budget as images; video and
