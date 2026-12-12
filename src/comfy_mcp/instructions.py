@@ -91,7 +91,9 @@ flows:
   `restart_comfyui`. `nodes(action="search")` only searches its selected
   `object_info` catalog; live is default. A `workflow_deps` key that is a repo URL rather
   than a registry id is NOT installable by `install_node`; hand those to the
-  USER. A missing MODEL is `download_model`.
+  USER. A missing MODEL: `workflow_models` names each missing file with
+  its `download_model` arguments; download them, then call `workflow_models`
+  again — `ready: true`, not the transfer status, proves they arrived.
 - Manage in-flight work with `job(action="queue")` (list jobs) and
   `job(action="cancel")`.
 - VRAM is shared with everything else on the machine. Before a heavy run,

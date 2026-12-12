@@ -11,6 +11,12 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Added
 
+- **`workflow_models`: a workflow's missing models, with how to get each.**
+  Wraps comfy-cli 1.31.0's `comfy workflow models`. Each missing file comes back
+  with its models folder and, when the workflow's own notes give an https link,
+  the exact `download_model` arguments, so an agent can fetch the files without
+  the user naming a path, then call it again: `ready: true` proves they arrived.
+  Read-only; an older comfy-cli gets an upgrade message.
 - **Comfy Desktop's port is discovered when nothing is configured.** Comfy
   Desktop picks its port per launch (it moves off 8000 when that is taken), so
   the hardcoded `127.0.0.1:8188` default was frequently the wrong ComfyUI. With

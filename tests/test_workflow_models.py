@@ -1,0 +1,201 @@
+"""``workflow_models``: a thin passthrough to ``comfy workflow models``.
+
+Pins the argv (bare positional, ``--input`` for a saved catalog, the target
+forwarded only when one resolves), that comfy-cli's report comes back untouched
+(its ``missing[].download`` keys are exactly ``download_model``'s arguments), the
+missing-verb upgrade message, and that a remote answer carries the
+"download_model writes locally" note.
+"""
+
+from __future__ import annotations
+
+import inspect
+
+import pytest
+from conftest import envelope
+
+from comfy_mcp import server, target
+
+# The shape comfy-cli 1.31.0 emits (comfy_cli/schemas/workflow_models.json).
+REPORT = {
+    "workflow": "/tmp/wf.json",
+    "format": "ui",
+    "ready": False,
+    "stale": False,
+    "models": [
+        {
+            "node_id": "3",
+            "class_type": "UpscaleModelLoader",
+            "widget": "model_name",
+            "value": "RealESRGAN_x2.pth",
+            "filename": "RealESRGAN_x2.pth",
+            "folder": "upscale_models",
+            "url": "https://example.com/RealESRGAN_x2.pth",
+            "status": "missing",
+            "installed_as": None,
+        }
+    ],
+    "missing": [
+        {
+            "filename": "RealESRGAN_x2.pth",
+            "folder": "upscale_models",
+            "url": "https://example.com/RealESRGAN_x2.pth",
+            "values": ["RealESRGAN_x2.pth"],
+            "node_ids": ["3"],
+            "download": {
+                "url": "https://example.com/RealESRGAN_x2.pth",
+                "relative_path": "models/upscale_models",
+                "filename": "RealESRGAN_x2.pth",
+            },
+            "reason": None,
+        }
+    ],
+    "nodes_missing": [],
+    "skipped": [],
+    "warnings": [],
+}
+
+
+def _subcommand(cmd: list[str]) -> list[str]:
+    return cmd[cmd.index("workflow") :]
+
+
+def test_passthrough_argv_and_report(patched_run):
+    calls = patched_run(envelope(data=REPORT))
+
+    result = server.workflow_models("wf.json")
+
+    assert result == REPORT
+    cmd = calls[0]["cmd"]
+    assert cmd[1:4] == ["--json", "--where", "local"]
+    assert _subcommand(cmd) == ["workflow", "models", "wf.json"]
+
+
+def test_saved_catalog_is_forwarded_and_no_target(patched_run, monkeypatch):
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data=REPORT))
+
+    result = server.workflow_models("wf.json", object_info_path="oi.json")
+
+    assert _subcommand(calls[0]["cmd"]) == [
+        "workflow",
+        "models",
+        "wf.json",
+        "--input",
+        "oi.json",
+    ]
+    # A saved catalog is not a server: no target note either.
+    assert "comfy_target_note" not in result
+
+
+def test_configured_target_is_forwarded_and_noted(patched_run, monkeypatch):
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data=REPORT))
+
+    result = server.workflow_models("wf.json")
+
+    assert _subcommand(calls[0]["cmd"]) == [
+        "workflow",
+        "models",
+        "wf.json",
+        "--host",
+        "gpu.example",
+        "--port",
+        "9001",
+    ]
+    note = result["comfy_target_note"]
+    assert note["host"] == "gpu.example"
+    assert "download_model" in note["note"]
+    assert result["missing"] == REPORT["missing"]
+
+
+def test_discovered_desktop_port_is_forwarded_without_a_note(patched_run, monkeypatch):
+    monkeypatch.setattr(
+        target,
+        "_forward_target",
+        lambda: ("127.0.0.1", 8000, target._COMFY_DESKTOP_PORT_LOCK_SOURCE),
+    )
+    calls = patched_run(envelope(data=REPORT))
+
+    result = server.workflow_models("wf.json")
+
+    assert _subcommand(calls[0]["cmd"])[-4:] == [
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+    ]
+    # Desktop is this machine: download_model works there, nothing to note.
+    assert "comfy_target_note" not in result
+
+
+def test_download_rows_are_download_model_arguments():
+    """``missing[].download`` must splat into ``download_model`` unchanged."""
+    params = inspect.signature(server.download_model).parameters
+    for key in REPORT["missing"][0]["download"]:
+        assert key in params
+
+
+def test_missing_verb_names_the_release(patched_run):
+    patched_run(
+        "",
+        returncode=2,
+        stderr=(
+            "Usage: comfy workflow [OPTIONS] COMMAND [ARGS]...\n"
+            "Error: No such command 'models'."
+        ),
+    )
+
+    with pytest.raises(server.ComfyCliError, match="workflow_models unavailable") as ei:
+        server.workflow_models("wf.json")
+
+    assert "1.31.0" in str(ei.value)
+
+
+def test_echoed_path_is_not_mistaken_for_a_missing_verb(patched_run):
+    """A path that itself spells the phrase must not trigger the upgrade text."""
+    path = "No such command 'models'.json"
+    patched_run(
+        "",
+        returncode=2,
+        stderr=f"Usage: comfy workflow models [OPTIONS] WORKFLOW\nError: bad path {path}",
+    )
+
+    with pytest.raises(server.ComfyCliError) as ei:
+        server.workflow_models(path)
+
+    assert "unavailable" not in str(ei.value)
+
+
+def test_other_failures_are_relayed(patched_run):
+    patched_run(
+        envelope(
+            ok=False,
+            error={"code": "cql_no_graph", "message": "Could not read the node list"},
+        ),
+        returncode=1,
+    )
+
+    with pytest.raises(server.ComfyCliError) as ei:
+        server.workflow_models("wf.json")
+
+    assert "unavailable" not in str(ei.value)
+    assert ei.value.code == "cql_no_graph"
+
+
+@pytest.mark.parametrize("bad", ["--help", "-x.json"])
+def test_option_like_path_is_refused_before_spawning(patched_run, bad):
+    calls = patched_run(envelope(data=REPORT))
+
+    with pytest.raises(server.ComfyCliError):
+        server.workflow_models(bad)
+
+    assert calls == []
+
+
+def test_instructions_route_missing_models_through_the_tool():
+    from comfy_mcp import instructions
+
+    flat = " ".join(instructions.INSTRUCTIONS.split())
+    assert "`workflow_models`" in flat
+    assert "`ready: true`" in flat
