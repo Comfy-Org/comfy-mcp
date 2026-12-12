@@ -90,7 +90,9 @@ import anyio.to_thread
 from mcp import types
 from mcp.server.elicitation import render_elicitation_schema
 from mcp.server.mcpserver import Context, Image, MCPServer, RequestStateSecurity
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types.version import is_version_at_least
+from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS as _HANDSHAKE_VERSIONS
 from pydantic import BaseModel, Field
 
 from . import (
@@ -3998,6 +4000,7 @@ class _LoginChild:
         "stderr_task",
         "reader",
         "result",
+        "owner",
     )
 
     def __init__(
@@ -4017,6 +4020,8 @@ class _LoginChild:
         self.stderr_task = stderr_task
         self.reader: Any = None
         self.result: tuple[int | None, str, str] | None = None
+        # The MCP session that started this flow; see `auth_login`.
+        self.owner: Any = None
 
     def expires_in_s(self) -> int:
         """Seconds left on the child's own callback deadline (never negative).
@@ -4309,7 +4314,7 @@ async def _abandon_login_child(child: _LoginChild) -> None:
         openWorldHint=True,
     )
 )
-async def auth_login() -> Any:
+async def auth_login(ctx: Context | None = None) -> Any:
     """Start Comfy Cloud sign-in; returns an OAuth URL for the USER to open.
 
     Wraps ``comfy cloud login --no-browser``; sign-in continues in the
@@ -4330,8 +4335,18 @@ async def auth_login() -> Any:
     ``comfy cloud login`` in a terminal.
     """
     global _login_child
+    owner = _login_owner(ctx)
     async with _login_lock_for_loop():
         child = _login_child
+        if child is not None and child.owner != owner:
+            # Started by another MCP session (HTTP: a client that connected
+            # after the first one's session ended). Handing it this flow would
+            # give it someone else's OAuth URL, or let it finish that sign-in
+            # with its own account. Reap it and start a flow of its own. Under
+            # stdio there is one session, so this never fires.
+            _login_child = None
+            await _abandon_login_child(child)
+            child = None
         if child is not None and child.is_overdue():
             # Wedged past its own deadline: drop it and fall through to a fresh
             # spawn rather than report a URL nobody can still use.
@@ -4345,8 +4360,61 @@ async def auth_login() -> Any:
             _login_child = None
             return report
         child, payload = await _start_login()
+        child.owner = owner
         _login_child = child
+        _reap_login_at_session_end(ctx, child)
         return payload
+
+
+def _login_owner(ctx: Context | None) -> str | None:
+    """The calling HTTP session's ``Mcp-Session-Id``, or None (stdio, no request).
+
+    Not ``ctx.session``: the SDK builds a fresh ``ServerSession`` for every
+    request, so its identity differs between two calls from the same client and
+    a pending sign-in would be reaped on the very next poll. The transport's
+    session id is stable for the life of an HTTP session, and absent under
+    stdio, where there is only ever one client.
+    """
+    if ctx is None:
+        return None
+    try:
+        headers = ctx.headers
+    except (AttributeError, ValueError):
+        # `Context.request_context` raises ValueError outside a live request.
+        return None
+    if not headers:
+        return None
+    return headers.get("mcp-session-id") or None
+
+
+def _reap_login_at_session_end(ctx: Context | None, child: _LoginChild) -> None:
+    """Abandon ``child`` when the HTTP session that started it ends.
+
+    Without this, a login started by a session that then ends (client DELETE,
+    idle timeout, crash) keeps running until another session calls
+    ``auth_login``, so the first client's browser could still finish that
+    sign-in and change the shared credentials after a new client connected.
+    Registered only for an HTTP session (``child.owner`` set): a stdio
+    connection's teardown is process exit, and a sessionless single-exchange
+    connection closes after every request, which would kill the flow at once.
+    """
+    if child.owner is None or ctx is None:
+        return
+    try:
+        connection = ctx.request_context.session._connection  # SDK keeps it private
+        stack = connection.exit_stack
+    except (AttributeError, ValueError):
+        return
+
+    async def _reap() -> None:
+        global _login_child
+        async with _login_lock_for_loop():
+            if _login_child is not child:
+                return
+            _login_child = None
+        await _abandon_login_child(child)
+
+    stack.push_async_callback(_reap)
 
 
 @mcp.tool(
@@ -14846,6 +14914,350 @@ def _warm_template_gallery() -> None:
             return
 
 
+# ---------------------------------------------------------------------------
+# Transport selection
+# ---------------------------------------------------------------------------
+# `comfy-mcp` has served stdio and only stdio since it existed, and stdio stays
+# the DEFAULT: every client config in the README launches this as a subprocess
+# and speaks JSON-RPC over the pipe. What the default does not cover is the
+# shape asked for in comfy-mcp#273 — a server already running next to ComfyUI
+# (commonly in the same container) that several clients, or a client on another
+# machine, connect to over HTTP. That cannot be done by a client spawning a
+# subprocess, so it needs a listener.
+#
+# Configured by ENVIRONMENT, not by new flags. Two reasons, in order of weight:
+# `cli._handle_argv` deliberately intercepts exactly two human-facing flags and
+# lets everything else fall through untouched, so adding option parsing there
+# would widen a surface that module exists to keep narrow; and an `env` block is
+# how every MCP client config already passes settings to a server, so this is
+# the knob users can actually reach.
+_TRANSPORT_ENV = "COMFY_MCP_TRANSPORT"
+_HTTP_HOST_ENV = "COMFY_MCP_HOST"
+_HTTP_PORT_ENV = "COMFY_MCP_PORT"
+_ALLOW_REMOTE_BIND_ENV = "COMFY_MCP_ALLOW_REMOTE_BIND"
+
+#: The SDK's transport names. `http` is accepted as an alias for
+#: `streamable-http` because that is what people type and what the issue asked
+#: for; `sse` is deliberately NOT offered — it is deprecated in the MCP spec,
+#: and offering a transport this server would then have to keep working is a
+#: cost with no asked-for benefit.
+_STDIO_TRANSPORT = "stdio"
+_HTTP_TRANSPORT = "streamable-http"
+_TRANSPORTS = {
+    "stdio": _STDIO_TRANSPORT,
+    "streamable-http": _HTTP_TRANSPORT,
+    "http": _HTTP_TRANSPORT,
+}
+
+#: Loopback, matching the SDK's own default for `run_streamable_http_async`.
+#: Stated here anyway rather than left implicit: the loopback default is the
+#: security property this whole block is organized around, and a default that
+#: lives only in a dependency is one an upgrade can change silently.
+_DEFAULT_HTTP_HOST = "127.0.0.1"
+#: NOT the SDK's default (8000): that is ComfyUI Desktop's preferred port, and
+#: Desktop walks upward from it when it is taken, so serving there either fails
+#: with EADDRINUSE or pushes Desktop elsewhere and makes `launch_comfyui` /
+#: `restart_comfyui` on 8000 treat this listener as a ComfyUI to kill. 8188 is
+#: ComfyUI's own default. 8765 sits clear of both.
+_DEFAULT_HTTP_PORT = 8765
+#: See `_resolve_transport`: process-global state assumes one session.
+_HTTP_MAX_SESSIONS = 1
+_HTTP_SESSION_IDLE_TIMEOUT_S = 600.0
+
+
+def _resolve_transport(env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
+    """The transport to serve and its keyword arguments, read from ``env``.
+
+    Returns ``("stdio", {})`` when ``COMFY_MCP_TRANSPORT`` is unset or empty, so
+    an install that sets none of this serves exactly what it served before.
+
+    Raises :class:`ComfyCliError` rather than falling back to stdio on a bad
+    value. A typo (``COMFY_MCP_TRANSPORT=htp``) that quietly served stdio would
+    present to the user as a server that starts, accepts no connection on the
+    port they expected, and says nothing — the same silent-hang failure
+    :mod:`comfy_mcp.cli` exists to prevent for a human running the bare command.
+    """
+    requested = env.get(_TRANSPORT_ENV, "").strip()
+    if not requested:
+        return _STDIO_TRANSPORT, {}
+    transport = _TRANSPORTS.get(requested.lower())
+    if transport is None:
+        accepted = ", ".join(sorted(_TRANSPORTS))
+        raise ComfyCliError(
+            f"{_TRANSPORT_ENV}={requested!r} is not a transport this server "
+            f"serves (accepted: {accepted})."
+        )
+    if transport == _STDIO_TRANSPORT:
+        # Host and port are read ONLY on the HTTP path, so `COMFY_MCP_HOST` set
+        # alongside stdio is ignored rather than rejected. Ignoring is the safe
+        # direction here and is the reason it is not an error: the combination a
+        # user reaches it by — host set, transport forgotten — binds nothing at
+        # all, and refusing to start would turn a harmless leftover variable
+        # into an outage.
+        return _STDIO_TRANSPORT, {}
+    host = _resolve_http_host(env)
+    kwargs: dict[str, Any] = {
+        "host": host,
+        "port": _resolve_http_port(env),
+        # One session at a time. Module-level state — the in-flight
+        # `auth_login` child in `_login_child`, among others — was designed for
+        # the single stdio session, so a second concurrent HTTP session could
+        # receive the first one's pending OAuth URL or finish that sign-in with
+        # its own account. The SDK answers a second `initialize` with 503 until
+        # the first session ends. Per-session scoping would lift this; until
+        # then the cap is the safe shape. The SDK routes sessionless
+        # modern-protocol requests around the cap; `_serve_http` refuses them.
+        # A login child is reaped when the session that started it ends.
+        "max_sessions": _HTTP_MAX_SESSIONS,
+        # Shorter than the SDK's 30 minutes so a client that crashed without
+        # closing its session frees the one slot reasonably soon.
+        "session_idle_timeout": _HTTP_SESSION_IDLE_TIMEOUT_S,
+    }
+    if _address_is_loopback(host):
+        kwargs["transport_security"] = _loopback_transport_security(host)
+    return _HTTP_TRANSPORT, kwargs
+
+
+#: Header the SDK routes on; handshake versions (read from the SDK, so an
+#: upgrade that adds one keeps working) take the stateful, session-counted path.
+_PROTOCOL_VERSION_HEADER = b"mcp-protocol-version"
+
+
+def _refuse_sessionless_http(app: Any) -> Any:
+    """Wrap the Streamable HTTP app so every request goes through the session cap.
+
+    ``max_sessions`` bounds STATEFUL sessions only. The SDK sends any request
+    whose ``MCP-Protocol-Version`` is not a handshake version to its sessionless
+    modern entry before it checks that limit, so a second client could call
+    ``auth_login`` while the admitted one holds the session, and read or finish
+    that client's pending sign-in. Process-global state here assumes one client,
+    so those requests are refused with a 400 that says to open a session.
+    Non-HTTP scopes (lifespan) pass through untouched; the session manager's
+    task group starts there.
+    """
+
+    async def guarded(scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            version = next(
+                (
+                    v.decode("latin-1")
+                    for k, v in scope.get("headers", [])
+                    if k.lower() == _PROTOCOL_VERSION_HEADER
+                ),
+                None,
+            )
+            if version is not None and version not in _HANDSHAKE_VERSIONS:
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": (
+                                f"comfy-mcp serves one stateful session over HTTP; "
+                                f"MCP-Protocol-Version {version!r} requests without "
+                                f"a session are not accepted. Send initialize with "
+                                f"one of {', '.join(_HANDSHAKE_VERSIONS)}."
+                            ),
+                        },
+                    }
+                ).encode()
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 400,
+                        "headers": [(b"content-type", b"application/json")],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+        await app(scope, receive, send)
+
+    return guarded
+
+
+def _serve_http(server_obj: Any, kwargs: Mapping[str, Any]) -> None:
+    """Serve Streamable HTTP with :func:`_refuse_sessionless_http` in front.
+
+    Mirrors the SDK's ``run_streamable_http_async`` (build the Starlette app,
+    hand it to uvicorn) because that method offers no hook for ASGI middleware.
+    """
+    import uvicorn
+
+    options = dict(kwargs)
+    host = options.pop("host")
+    port = options.pop("port")
+    starlette_app = server_obj.streamable_http_app(host=host, **options)
+    config = uvicorn.Config(
+        _refuse_sessionless_http(starlette_app),
+        host=host,
+        port=port,
+        log_level=server_obj.settings.log_level.lower(),
+    )
+    anyio.run(uvicorn.Server(config).serve)
+
+
+def _loopback_transport_security(host: str) -> TransportSecuritySettings:
+    """DNS-rebinding protection for a loopback bind, stated rather than inherited.
+
+    The SDK turns Host/Origin validation on by itself only when ``host`` is one
+    of the exact strings ``127.0.0.1``, ``localhost`` or ``::1``. Every other
+    spelling :func:`_address_is_loopback` accepts without an opt-in —
+    ``127.0.0.53``, ``LOCALHOST``, ``::ffff:127.0.0.1`` — would otherwise get an
+    unauthenticated listener with no Host check, which a web page can reach
+    through DNS rebinding. So the settings are built here for every loopback
+    bind: the SDK's own three names plus the address actually bound.
+
+    A non-loopback bind (``COMFY_MCP_ALLOW_REMOTE_BIND=1``) gets none, because
+    the Host header a client sends through a tunnel or proxy is not knowable
+    here; that bind is the operator's explicit choice and the refusal message
+    already tells them to put an authenticating proxy in front of it.
+    """
+    names = ["127.0.0.1", "localhost", "[::1]"]
+    bound = f"[{host}]" if ":" in host else host
+    if bound.lower() not in names:
+        names.append(bound.lower())
+    # Both forms per name: the SDK's ``name:*`` wildcard requires a colon, so a
+    # client on the scheme's default port (``COMFY_MCP_PORT=80``) that sends a
+    # bare ``Host: 127.0.0.53`` or ``Origin: http://127.0.0.53`` would get 421.
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[form for n in names for form in (n, f"{n}:*")],
+        allowed_origins=[
+            form for n in names for form in (f"http://{n}", f"http://{n}:*")
+        ],
+    )
+
+
+def _resolve_http_host(env: Mapping[str, str]) -> str:
+    """The bind address for the HTTP transport, loopback unless opted out of.
+
+    This is the decision comfy-mcp#273 settled: **loopback by default, with an
+    explicit opt-in for anything wider.** The reason is the one
+    :data:`_NETWORK_EXPOSURE_STAKES` already states for ComfyUI itself and which
+    applies with equal force to this server — it has no authentication, and
+    every tool it exposes drives a ComfyUI that has none either, so a bind to
+    ``0.0.0.0`` hands workflow execution and file access under ComfyUI's
+    directories to anything that can route to this host.
+
+    The opt-in is its own variable rather than a token in
+    ``COMFY_MCP_ASSUME_CONSENT``. That mechanism pre-answers an elicitation
+    PROMPT on behalf of an operator who will not be present when a tool call
+    asks; there is no prompt to pre-answer here, because the bind happens in
+    :func:`main` before any session exists and therefore before there is anyone
+    to ask. Keeping them separate also keeps the property that block's own
+    comment claims: authorizing one gate must not silently authorize a bind.
+
+    Classification is :func:`_address_is_loopback`, unchanged and fail-closed —
+    anything it cannot positively place as loopback (a DNS name, an obfuscated
+    literal, a typo) needs the opt-in. The cost of being wrong in that direction
+    is one environment variable; the cost the other way is an unauthenticated
+    listener.
+    """
+    host = env.get(_HTTP_HOST_ENV, "").strip() or _DEFAULT_HTTP_HOST
+    if host.startswith("[") and host.endswith("]"):
+        # `[::1]` is how a v6 literal is copied out of a URL, but the bracketed
+        # form is not an address: uvicorn hands it to `getaddrinfo`, which fails
+        # with a resolver error that never names this variable. Bind the bare
+        # literal instead.
+        host = host[1:-1]
+    if _address_is_loopback(host):
+        return host
+    if _env_opted_in(env, _ALLOW_REMOTE_BIND_ENV):
+        if not _is_bindable_host_syntax(host):
+            # The opt-in widens WHERE to bind, not what counts as an address.
+            # Unchecked, a URL or `host:port` reached uvicorn after the startup
+            # probes as a resolver error that never named this variable.
+            raise ComfyCliError(
+                f"{_HTTP_HOST_ENV}={host!r} is not a bind address. Give a bare "
+                f"IP address or hostname (for example 0.0.0.0 or comfy.internal) "
+                f"with no scheme, port or path; the port is {_HTTP_PORT_ENV}."
+            )
+        return host
+    raise ComfyCliError(
+        f"{_HTTP_HOST_ENV}={host!r} is not a loopback address, and this server "
+        f"has NO authentication: binding it there would publish every tool it "
+        f"exposes — running arbitrary workflows, and reading and writing files "
+        f"under whichever directories ComfyUI was started with — to every "
+        f"machine that can reach this one. Serving on loopback and reaching it "
+        f"through a tunnel or a reverse proxy that authenticates is the safer "
+        f"shape. To bind it anyway, set {_ALLOW_REMOTE_BIND_ENV}=1."
+    )
+
+
+_HOSTNAME_LABEL = re.compile(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)")
+
+
+def _is_bindable_host_syntax(host: str) -> bool:
+    """True for a bare IP literal or an RFC 1123 hostname, nothing else."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    name = host[:-1] if host.endswith(".") else host
+    if not name or len(name) > 253:
+        return False
+    return all(_HOSTNAME_LABEL.fullmatch(label) for label in name.split("."))
+
+
+def _resolve_http_port(env: Mapping[str, str]) -> int:
+    """The listen port for the HTTP transport.
+
+    Defaults to :data:`_DEFAULT_HTTP_PORT`. A value that is not an integer in
+    range is named here rather than reaching the SDK, where it surfaces as a
+    ``uvicorn``/``socket`` error with no mention of the variable that caused it.
+    """
+    raw = env.get(_HTTP_PORT_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_HTTP_PORT
+    try:
+        port = int(raw, 10)
+    except ValueError:
+        raise ComfyCliError(f"{_HTTP_PORT_ENV}={raw!r} is not an integer.") from None
+    try:
+        return argv._guard_log_port(port)
+    except ComfyCliError as exc:
+        # The shared guard's text says "invalid port" and nothing else; the
+        # person reading it typed a value into an `env` block, so name it.
+        raise ComfyCliError(f"{_HTTP_PORT_ENV}={raw!r}: {exc}") from None
+
+
+def _env_opted_in(env: Mapping[str, str], name: str) -> bool:
+    """Whether ``name`` carries an affirmative opt-in.
+
+    Deliberately narrow — ``1``, ``true``, ``yes``, ``on``, case-insensitive.
+    Anything else, INCLUDING a non-empty value like ``0`` or ``false``, is not
+    an opt-in: "the variable is set to something" is the wrong test for a
+    security decision, because the shape a user reaches it by is
+    ``COMFY_MCP_ALLOW_REMOTE_BIND=0`` meaning "no".
+    """
+    return env.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _warn_http_preauthorized_consent(env: Mapping[str, str]) -> None:
+    """Warn on stderr when HTTP serving meets a pre-authorized consent gate.
+
+    ``COMFY_MCP_ASSUME_CONSENT`` pre-answers consent prompts for whoever is
+    connected. Under stdio that is only the parent client; over HTTP it is any
+    client that reaches the listener, and loopback is not a user boundary on a
+    shared host. Neither bind mode authenticates clients. Refusing outright
+    would break the headless-container case (comfy-mcp#273) whose client cannot
+    answer prompts, so this names the exposure instead; a bearer token is the
+    real fix and is out of scope here.
+    """
+    if not env.get(_ASSUME_CONSENT_ENV, "").strip():
+        return
+    print(
+        f"comfy-mcp: warning: {_ASSUME_CONSENT_ENV} is set and the HTTP transport "
+        f"does not authenticate clients, so every client that can reach this "
+        f"listener gets those consent gates pre-answered. On a shared host, "
+        f"loopback is not a user boundary.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def main(args: list[str] | None = None) -> None:
     """Entry point: answer ``--help`` / ``--version``, else serve over stdio.
 
@@ -14880,6 +15292,24 @@ def main(args: list[str] | None = None) -> None:
         # the same translated guidance as the rest.
         if cli._handle_argv(sys.argv[1:] if args is None else args, _MIN_COMFY_CLI_STR):
             return
+        # Resolve the transport BEFORE the startup probe and the gallery-warm
+        # child below: a typo'd transport, host or port is a value a human typed
+        # into an `env` block, so it should fail at once rather than wait on a
+        # `comfy` probe, and it must not leave the warm thread's `comfy` child
+        # orphaned when the process exits. The `except` is scoped to this one
+        # call so a `ComfyCliError` raised while serving keeps its traceback
+        # instead of being reported as a configuration error.
+        try:
+            transport, transport_kwargs = _resolve_transport(os.environ)
+        except ComfyCliError as exc:
+            # Reported on stderr — where MCP clients collect server logs, and
+            # the only channel that is safe before the transport is chosen —
+            # then a non-zero exit, the same posture the TCC branch below takes.
+            # Not a traceback: the useful output names the variable.
+            print(f"comfy-mcp: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(2) from exc
+        if transport == _HTTP_TRANSPORT:
+            _warn_http_preauthorized_consent(os.environ)
         # Before serving: enrich the handshake instructions with the one-shot
         # machine snapshot. Runs inside this try on purpose — the
         # probe swallows its own failures (including a PermissionError, an
@@ -14923,7 +15353,17 @@ def main(args: list[str] | None = None) -> None:
         # JSON-RPC channel and must never be written to is only true under
         # stdio. 2.x defaults to "stdio" today, but a default is a thing a
         # future SDK is free to change, and this one is load-bearing.
-        mcp.run(transport="stdio")
+        #
+        # Resolved from the environment, defaulting to stdio (see
+        # `_resolve_transport`). The stdout rule is NOT relaxed under HTTP even
+        # though it could be: `failure_log` keeping one discipline for both
+        # transports is a smaller thing to reason about than a rule that holds
+        # conditionally, and nothing here needs stdout. Resolved at the top of
+        # this function, before any probe or child process.
+        if transport == _HTTP_TRANSPORT:
+            _serve_http(mcp, transport_kwargs)
+        else:
+            mcp.run(transport=transport, **transport_kwargs)
     except PermissionError as exc:
         # Prefer the exception's structured `filename` over re-parsing its text:
         # it is the authoritative path, and it is present for errnos the text
