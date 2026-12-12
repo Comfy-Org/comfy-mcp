@@ -153,9 +153,10 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 #
 # 16,890 -> 16,985 for review of that paragraph: only conclude "not installed"
 # when nothing is running and no remote target is set, name COMFY_BIN and
-# `comfy set-default`, require the user's agreement before an agent runs the
-# install, and document `warnings`. It measures 16,960; same ~25-token step.
-_BUDGET_TOKENS = 16_985
+# `comfy set-default`, ask before an agent with a shell runs the install, and
+# document `warnings`. "Run it ... only if the user agrees" brought the false
+# offer back (1 of 2); this wording, 0 of 2. It measures 16,951; same step.
+_BUDGET_TOKENS = 16_975
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
