@@ -1233,6 +1233,55 @@ def test_comfy_bin_and_child_path_agree_through_symlink_dotdot(tmp_path, monkeyp
     assert os.path.samefile(os.path.join(first, "comfy"), want)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH and exec semantics")
+def test_comfy_bin_follows_child_path_when_prepend_is_skipped(tmp_path, monkeypatch):
+    # The server cwd contains `:`, so `_comfy_env` cannot prepend its
+    # directory; the child then resolves the relative PATH entry `bin` under
+    # COMFY_PROJECT, and the report must name that file.
+    odd = tmp_path / "a:b"
+    _exe(odd / "bin" / "comfy")
+    project = tmp_path / "project"
+    want = _exe(project / "bin" / "comfy")
+    monkeypatch.chdir(odd)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setenv("PATH", "bin")
+    monkeypatch.setattr(server, "COMFY_BIN", "comfy")
+    assert server._comfy_env()["PATH"] == "bin"
+    assert server._spawned_comfy_bin() == str(want)
+
+
+def test_relative_comfy_bin_resolves_per_platform(tmp_path, monkeypatch):
+    # POSIX: the child chdirs to COMFY_PROJECT before exec. Windows:
+    # CreateProcess resolves against the server's own cwd.
+    here = tmp_path / "here"
+    project = tmp_path / "project"
+    in_here = _exe(here / "bin" / "comfy")
+    in_project = _exe(project / "bin" / "comfy")
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setattr(server, "COMFY_BIN", os.path.join("bin", "comfy"))
+    want = in_here if os.name == "nt" else in_project
+    assert os.path.samefile(server._spawned_comfy_bin(), want)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="simulates the Windows branch on POSIX")
+def test_relative_comfy_bin_uses_server_cwd_on_windows_branch(tmp_path, monkeypatch):
+    here = tmp_path / "here"
+    project = tmp_path / "project"
+    in_here = _exe(here / "bin" / "comfy")
+    _exe(project / "bin" / "comfy")
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setattr(server, "COMFY_BIN", os.path.join("bin", "comfy"))
+    monkeypatch.setattr(server.os, "name", "nt")
+    got = server._spawned_comfy_bin()
+    monkeypatch.undo()
+    assert os.path.samefile(got, in_here)
+
+
 def test_comfy_bin_is_none_when_not_found(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(server, "COMFY_BIN", "comfy-missing")

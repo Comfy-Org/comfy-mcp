@@ -865,6 +865,12 @@ def _spawned_comfy_bin() -> str | None:
     ``_comfy_env`` sets to the absolutized directory of ``shutil.which`` here,
     so the absolutized ``which`` result is what runs. Absolute either way, so
     a shell in another directory can still use it.
+
+    Two exceptions follow the spawn too. On Windows ``CreateProcess`` resolves
+    a relative path against the SERVER's cwd, not ``cwd=``, so the project root
+    is not used there. And when ``_comfy_env`` skips the prepend (the found
+    directory contains ``os.pathsep``), the child searches the inherited
+    ``PATH`` after its ``chdir``, so relative entries resolve under the root.
     """
     try:
         root = _project_root()
@@ -872,8 +878,22 @@ def _spawned_comfy_bin() -> str | None:
         return None
     candidate = COMFY_BIN
     if os.path.dirname(COMFY_BIN) and not os.path.isabs(COMFY_BIN):
-        candidate = os.path.join(root or os.getcwd(), COMFY_BIN)
+        base = os.getcwd() if os.name == "nt" else (root or os.getcwd())
+        candidate = os.path.join(base, COMFY_BIN)
     resolved = shutil.which(candidate)
+    if (
+        resolved
+        and root
+        and os.name != "nt"
+        and not os.path.dirname(COMFY_BIN)
+        and os.pathsep in os.path.dirname(_absolute_keeping_links(resolved))
+    ):
+        inherited = os.environ.get("PATH")
+        entries = (os.defpath if inherited is None else inherited).split(os.pathsep)
+        child_path = os.pathsep.join(
+            e if os.path.isabs(e) else os.path.join(root, e) for e in entries
+        )
+        resolved = shutil.which(COMFY_BIN, path=child_path)
     return _absolute_keeping_links(resolved) if resolved else None
 
 
