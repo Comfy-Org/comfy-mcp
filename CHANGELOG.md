@@ -7,6 +7,21 @@ behaviour changes, even though that would be a major bump after 1.0 — while th
 project is pre-1.0, minor is the strongest signal available, so read it as
 "check the notes before upgrading".
 
+## Unreleased
+
+### Fixed
+
+- **The "upgrade comfy-cli" messages work again on comfy-cli 1.25.0 and newer.**
+  From 1.25.0 comfy-cli reports an unknown verb or option as a `usage_error`
+  envelope (exit 2) instead of a bare Click usage dump, and every missing-verb
+  and missing-option degrade here required the bare dump. So on comfy-cli
+  1.25.0 to 1.30.0, `workflow_models` (needs 1.31.0) returned
+  `No such command 'models'.` with a `comfy workflow --help` hint instead of
+  naming the release to upgrade to, and the same held for every other tool
+  that gates on a newer verb or option. Both detectors now also accept
+  comfy-cli's own `usage_error` envelope; an exit-2 envelope with any other
+  code is still relayed as is.
+
 ## 0.12.0
 
 A failing tool now tells the agent why. In 0.11.0 every tool failure reached
