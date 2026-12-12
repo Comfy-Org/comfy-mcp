@@ -138,12 +138,14 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # 16,500 after the edit, and the next growth is still a decision. `download`'s own
 # per-tool ceiling in `test_downloads.py` moved 245 -> 255 for the same clause.
 #
-# 16,500 -> 16,800 for `workflow_models`, a new tool (the missing-model check that
+# 16,500 -> 16,825 for `workflow_models`, a new tool (the missing-model check that
 # hands `download_model` its arguments) plus the routing sentence that sends a
 # missing MODEL through it. Main measured 16,500 of 16,500, so no new tool fits
 # without a bump; the docstring was cut to the agent contract (rationale lives in
-# comments) and measures 16,771, leaving the same ~25-token step as above.
-_BUDGET_TOKENS = 16_800
+# comments). Review added the completed-first, user-consent and no-re-download
+# caveats, so it measures 16,793: the budget keeps the same ~25-token step above
+# that measurement as the previous bump, so the next growth is still a decision.
+_BUDGET_TOKENS = 16_825
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

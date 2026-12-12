@@ -109,7 +109,9 @@ def test_configured_target_is_forwarded_and_noted(patched_run, monkeypatch):
     assert result["missing"] == REPORT["missing"]
 
 
-def test_discovered_desktop_port_is_forwarded_without_a_note(patched_run, monkeypatch):
+def test_discovered_desktop_port_is_forwarded_with_a_download_caveat(
+    patched_run, monkeypatch
+):
     monkeypatch.setattr(
         target,
         "_forward_target",
@@ -125,8 +127,30 @@ def test_discovered_desktop_port_is_forwarded_without_a_note(patched_run, monkey
         "--port",
         "8000",
     ]
-    # Desktop is this machine: download_model works there, nothing to note.
+    # Desktop is not a remote, so no target note; but comfy-cli's workspace need
+    # not be the folder Desktop reads, so the re-download trap is named.
     assert "comfy_target_note" not in result
+    assert "Comfy Desktop" in result["download_note"]
+    assert "do not download it again" in result["download_note"]
+
+
+def test_comfy_local_url_gets_the_download_caveat(patched_run, monkeypatch):
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://box.example:8188")
+    calls = patched_run(envelope(data=REPORT))
+
+    result = server.workflow_models("wf.json")
+
+    # comfy-cli resolves COMFY_LOCAL_URL itself: nothing is forwarded.
+    assert _subcommand(calls[0]["cmd"]) == ["workflow", "models", "wf.json"]
+    assert "COMFY_LOCAL_URL" in result["download_note"]
+
+
+def test_plain_local_default_is_returned_untouched(patched_run):
+    patched_run(envelope(data=REPORT))
+
+    result = server.workflow_models("wf.json")
+
+    assert "download_note" not in result and "comfy_target_note" not in result
 
 
 def test_download_rows_are_download_model_arguments():
@@ -198,4 +222,5 @@ def test_instructions_route_missing_models_through_the_tool():
 
     flat = " ".join(instructions.INSTRUCTIONS.split())
     assert "`workflow_models`" in flat
-    assert "`ready: true`" in flat
+    assert 'download_model(**row["download"])' in flat
+    assert "re-check live" in flat
