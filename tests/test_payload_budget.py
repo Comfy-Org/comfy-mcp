@@ -150,7 +150,12 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # so on `workspace_not_found` the agent hands `comfy install` to the user. Without
 # it, a shell-less agent offered "I'll install it" in 4 of 4 runs; with this exact
 # wording, 0 of 3. It measures 16,866; same ~25-token step above that.
-_BUDGET_TOKENS = 16_890
+#
+# 16,890 -> 16,985 for review of that paragraph: only conclude "not installed"
+# when nothing is running and no remote target is set, name COMFY_BIN and
+# `comfy set-default`, require the user's agreement before an agent runs the
+# install, and document `warnings`. It measures 16,960; same ~25-token step.
+_BUDGET_TOKENS = 16_985
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
