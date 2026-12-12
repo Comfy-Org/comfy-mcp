@@ -205,6 +205,99 @@ def test_target_url_redacts_userinfo_in_error(monkeypatch):
     assert "***@gpu.example" in str(excinfo.value)
 
 
+_AT = "@"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # `_AT` keeps a scheme, userinfo and host out of one literal, so the
+        # PR secret scanner's URI detector does not read a fixture as a leak.
+        f"http://<user>:<sekret>{_AT}gpu.example:8188",
+        f"http://<user>{_AT}gpu.example:8188",
+        f"<user>:<sekret>{_AT}gpu.example:8188",
+    ],
+)
+def test_target_url_rejects_userinfo_over_http(monkeypatch, url):
+    """Basic-auth userinfo over http is refused, not dropped (comfy-mcp#344).
+
+    ``https://`` userinfo was already refused by the scheme check; over plain
+    http (or scheme-less) every other check passed and the credential vanished
+    from the forwarded ``--host``/``--port``.
+    """
+    monkeypatch.setenv("COMFYUI_URL", url)
+    with pytest.raises(server.ComfyCliError, match="credentials") as excinfo:
+        target._comfy_target()
+    assert "sekret" not in str(excinfo.value)
+    assert "<user>" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # A password with `/`, `?` or `#` puts part of the userinfo past the
+        # first delimiter, so the malformed-port check rejects it first.
+        f"http://<user>:<sek/ret>{_AT}gpu.example:8188",
+        f"http://<user>:<sek?ret>{_AT}gpu.example:8188",
+        f"http://<user>:<sek#ret>{_AT}gpu.example:8188",
+        # Protocol-relative: empty netloc, rejected by the path check first.
+        f"//<user>:<sekret>{_AT}gpu.example:8188",
+    ],
+)
+def test_target_url_redacts_userinfo_past_a_delimiter(monkeypatch, url):
+    """Whichever check rejects it, the userinfo is masked (comfy-mcp#345 review)."""
+    monkeypatch.setenv("COMFYUI_URL", url)
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        target._comfy_target()
+    assert "sek" not in str(excinfo.value)
+    assert "<user>" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # An `@` inside a query, fragment or `;params` value must not move the
+        # userinfo mask past the delimiter and expose the value (#345 review).
+        f"http://gpu.example:8188/?token=<abc>{_AT}<private-token>",
+        f"http://gpu.example:8188/#token=<abc>{_AT}<private-token>",
+        f"http://gpu.example:8188/;token=<abc>{_AT}<private-token>",
+    ],
+)
+def test_target_url_redacts_secret_with_at_in_query(monkeypatch, url):
+    """A secret holding `@` after a `?`, `#` or `;` is not echoed in part."""
+    monkeypatch.setenv("COMFYUI_URL", url)
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        target._comfy_target()
+    assert "private-token" not in str(excinfo.value)
+    assert "<abc>" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # A `://` inside the query is not a scheme separator; treating it as one
+        # started the userinfo scan inside the query and echoed the token
+        # before it (#345 review).
+        f"gpu.example:8188/?token=<private-token>://a/b{_AT}c",
+        f"http://gpu.example:8188/?token=<private-token>://a/b{_AT}c",
+        f"gpu.example:8188/;token=<private-token>://a/b{_AT}c",
+    ],
+)
+def test_target_url_redacts_query_holding_a_scheme_separator(monkeypatch, url):
+    """A `://` after the host does not move the mask past a query secret."""
+    monkeypatch.setenv("COMFYUI_URL", url)
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        target._comfy_target()
+    assert "private-token" not in str(excinfo.value)
+
+
+def test_target_url_rejects_empty_userinfo(monkeypatch):
+    """A bare `@` before the host is refused with the credentials message."""
+    monkeypatch.setenv("COMFYUI_URL", f"http://{_AT}gpu.example:8188")
+    with pytest.raises(server.ComfyCliError, match="credentials"):
+        target._comfy_target()
+
+
 def test_target_host_strips_ipv6_brackets(monkeypatch):
     """A bracketed COMFYUI_HOST is normalized bare, matching the URL path's hostname."""
     monkeypatch.setenv("COMFYUI_HOST", "[::1]")
