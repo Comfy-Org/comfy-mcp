@@ -145,7 +145,20 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # comments). Review added the completed-first, user-consent and no-re-download
 # caveats, so it measures 16,793: the budget keeps the same ~25-token step above
 # that measurement as the previous bump, so the next growth is still a decision.
-_BUDGET_TOKENS = 16_825
+#
+# 16,825 -> 16,925 when `run_workflow`'s `confirm_spend` regained the
+# spend-agreement requirement (comfy-mcp#322). On a client that cannot elicit,
+# `_resolve_optin_spend_consent` returns True with no prompt, so the caller's flag
+# is the only consent that exists. "Set True ONLY when the user has actually
+# agreed - never merely to clear an error" is therefore the agent contract on
+# exactly the path where nobody is asked; `run_template` and `partner_generate`
+# already carry the same line, and comfy-mcp#300 is the record of an agent passing
+# the flag prophylactically because the description had invited it. Merged onto
+# `main` after 0.12.0 this tree measures 16,830. The step is 100 rather than 25
+# because a 25-token step was consumed inside two days twice in a row on `main`;
+# 100 leaves ~95 tokens, about one parameter description. The next growth is
+# still a decision.
+_BUDGET_TOKENS = 16_925
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
