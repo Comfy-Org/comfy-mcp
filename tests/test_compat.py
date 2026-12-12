@@ -1132,3 +1132,68 @@ def test_the_degrade_messages_name_the_release_that_carries_their_verb():
         # `ast.walk` yields the joined string AND the leading fragment it was
         # concatenated from, so take the longest — the fully assembled message.
         assert expected in max(matches, key=len)
+
+
+# --- the freshness TIMEOUT degrade (`timed_out` marker) ---------------------
+
+
+def test_freshness_timeout_is_marked_machine_readably(patched_env_then_outdated):
+    """A probe killed at our own deadline carries ``timed_out``, not just prose.
+
+    The timeout is the one failure in this degrade that is not comfy-cli
+    misbehaving — we killed the child. `ComfyCliError` already knows that at the
+    raise site, and `str(exc)` was the only thing reaching the client, so a
+    client could tell "we ran out of time" from "comfy-cli failed" only by
+    matching the message text. The raw reason stays: for a timeout the reason IS
+    the diagnostic, so the marker is additive.
+
+    Driven through the shared fixture rather than a stub on `_run_comfy`, so the
+    `TimeoutExpired` enters where the real one does and the marker is asserted
+    at its actual producer — `_run_comfy` raising `ComfyCliError(timed_out=…)`
+    after the kill → reap → drain. A stub that hands `_freshness_report` a
+    pre-built error cannot see that flag stop being set.
+    """
+    import json
+
+    patched_env_then_outdated(
+        [
+            (0, json.dumps(_ENV_ENVELOPE), ""),
+            subprocess.TimeoutExpired(cmd=["comfy", "outdated"], timeout=15.0),
+        ]
+    )
+
+    result = server.server_info()
+
+    assert result["running"] is True  # env data intact — the probe never breaks it
+    assert result["freshness"]["timed_out"] is True
+    assert "timed out" in result["freshness"]["error"]
+    # NOT the capability gap: the verb exists and ran, it was just too slow.
+    assert "unsupported" not in result["freshness"]
+
+
+def test_freshness_non_timeout_failure_is_not_marked(patched_env_then_outdated):
+    """A comfy-cli failure that is not a timeout must NOT carry the marker.
+
+    `timed_out` asserts WHICH side ran out of time. Attaching it to an ordinary
+    error envelope would tell a client to skip staleness advice on a genuinely
+    broken install, which is the same masking the `unsupported` guard above
+    refuses. The non-timeout failure arrives as comfy-cli's own error envelope,
+    the shape the CLI really emits.
+    """
+    import json
+
+    error_envelope = {
+        "schema": "envelope/1",
+        "type": "envelope",
+        "ok": False,
+        "error": {"code": "pack_probe_failed", "message": "git exited 128"},
+    }
+    patched_env_then_outdated(
+        [(0, json.dumps(_ENV_ENVELOPE), ""), (1, json.dumps(error_envelope), "")]
+    )
+
+    result = server.server_info()
+
+    assert result["running"] is True
+    assert "timed_out" not in result["freshness"]
+    assert "git exited 128" in result["freshness"]["error"]
