@@ -1135,7 +1135,7 @@ def test_the_degrade_messages_name_the_release_that_carries_their_verb():
         assert expected in max(matches, key=len)
 
 
-def test_server_info_reports_the_resolved_comfy_bin(patched_env, monkeypatch):
+def test_server_info_reports_the_resolved_comfy_bin(patched_env, monkeypatch, tmp_path):
     # A shell-enabled client should not have to hunt for `comfy`; it gets the
     # absolute path of the binary this server runs, resolved from COMFY_BIN.
     monkeypatch.setattr(server, "MIN_COMFY_CLI_VERSION", None)
@@ -1147,14 +1147,17 @@ def test_server_info_reports_the_resolved_comfy_bin(patched_env, monkeypatch):
             "data": {"running": True},
         }
     )
+    # A native absolute path, so the assertion holds on Windows too, where the
+    # report's absolutization would rewrite a POSIX-style string.
+    found = str(tmp_path / "comfy-renamed")
     monkeypatch.setattr(server, "COMFY_BIN", "comfy-renamed")
     monkeypatch.setattr(
         server.shutil,
         "which",
-        lambda name: "/opt/cli/bin/comfy-renamed" if name == "comfy-renamed" else None,
+        lambda name: found if name == "comfy-renamed" else None,
     )
 
-    assert server.server_info()["comfy_bin"] == "/opt/cli/bin/comfy-renamed"
+    assert server.server_info()["comfy_bin"] == found
 
 
 def _exe(path):
