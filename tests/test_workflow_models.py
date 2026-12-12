@@ -176,6 +176,47 @@ def test_missing_verb_names_the_release(patched_run):
     assert "1.31.0" in str(ei.value)
 
 
+def test_missing_verb_names_the_release_on_an_enveloped_usage_error(patched_run):
+    """comfy-cli 1.25.0+ wraps Click's rejection in a ``usage_error`` envelope.
+
+    Measured on the published 1.30.0 wheel: exit 2, ``ok: false``, code
+    ``usage_error``, message ``No such command 'models'.`` Before this case the
+    upgrade text was unreachable on every comfy-cli from 1.25.0 to 1.30.0.
+    """
+    patched_run(
+        envelope(
+            ok=False,
+            error={
+                "code": "usage_error",
+                "message": "No such command 'models'.",
+                "hint": "run `comfy workflow --help` for the accepted arguments and options",
+            },
+        ),
+        returncode=2,
+    )
+
+    with pytest.raises(server.ComfyCliError, match="workflow_models unavailable") as ei:
+        server.workflow_models("wf.json")
+
+    assert "1.31.0" in str(ei.value)
+
+
+def test_a_relayed_phrase_under_another_code_is_not_a_missing_verb(patched_run):
+    """Only comfy-cli's own ``usage_error`` envelope counts, not any exit-2 envelope."""
+    patched_run(
+        envelope(
+            ok=False,
+            error={"code": "cql_no_graph", "message": "No such command 'models'."},
+        ),
+        returncode=2,
+    )
+
+    with pytest.raises(server.ComfyCliError) as ei:
+        server.workflow_models("wf.json")
+
+    assert "unavailable" not in str(ei.value)
+
+
 def test_echoed_path_is_not_mistaken_for_a_missing_verb(patched_run):
     """A path that itself spells the phrase must not trigger the upgrade text."""
     path = "No such command 'models'.json"
