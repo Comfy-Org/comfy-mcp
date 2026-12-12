@@ -1200,3 +1200,197 @@ def test_instructions_tell_agents_to_title_hand_written_nodes():
     doc = " ".join((server.run_workflow.__doc__ or "").split())
     assert "_meta.title" in doc
     assert "canvas label only, never execution" in doc
+
+
+# --- a filter must never WIDEN the result (comfy-mcp #221, unlanded since 08-08) -
+# `exclude_api=True` on `image to image` returned MORE rows than the same query
+# without it, and every extra row was wrong: the filter removed the only phrase
+# matches, the phrase pass came back empty, and the all-words fallback then
+# matched every `X to Image` row on the word `to`. Reproduced live on `main` at
+# 6c43880 before the fix -- 2 correct rows became 11 -- so these are regression
+# tests for a defect that shipped, not a hypothetical.
+
+_FILTER_ROWS = [
+    {
+        "name": "api_i2i_flux",
+        "title": "Flux: Image to Image",
+        "description": "Paid hosted image to image.",
+        "tags": ["API"],
+        "models": [],
+        "output_type": "image",
+        "category_title": "Image",
+    },
+    {
+        "name": "api_i2i_seedream",
+        "title": "Seedream: Image to Image",
+        "description": "Paid hosted image to image.",
+        "tags": ["API"],
+        "models": [],
+        "output_type": "image",
+        "category_title": "Image",
+    },
+] + [
+    {
+        "name": f"free_t2i_{i}",
+        "title": f"Free Text to Image {i}",
+        "description": "Local text to image.",
+        "tags": [],
+        "models": [],
+        "output_type": "image",
+        "category_title": "Image",
+    }
+    for i in range(1, 12)
+]
+
+
+def test_search_templates_exclude_api_cannot_widen_the_result(monkeypatch):
+    """The reproduction: `exclude_api` emptied the phrase pass, so no fallback.
+
+    Both phrase matches for `image to image` are API rows, so `exclude_api=True`
+    leaves nothing. The honest answer is "nothing matches your filters" -- the
+    all-words pass would have returned all eleven `Free Text to Image` rows on
+    the word `to`, which is a filter making a result BIGGER.
+    """
+    _patch_ls(monkeypatch, _FILTER_ROWS)
+
+    result = server.search_templates("image to image", exclude_api=True)
+
+    assert result["total"] == 0
+    assert _names(result) == []
+    # Not a widened match, because no widening was allowed to happen.
+    assert "match" not in result
+    # ...and the reply says the filter, not the gallery, emptied it.
+    assert result["excluded_api_matches"] == 2
+    assert "exclude_api" in result["hint"]
+    assert "unmatched_query_words" not in result
+
+
+def test_search_templates_exclude_api_never_calls_a_brand_word_dead(monkeypatch):
+    """`seedream image to image` must not claim `seedream` matched nothing.
+
+    The only row with `seedream` is API-tagged. Computing the dead-word
+    vocabulary after `exclude_api` would tell the agent to drop the brand word,
+    and dropping it hits the same empty result again.
+    """
+    _patch_ls(monkeypatch, _FILTER_ROWS)
+
+    result = server.search_templates("seedream image to image", exclude_api=True)
+
+    assert result["total"] == 0
+    assert result["excluded_api_matches"] == 1
+    assert "unmatched_query_words" not in result
+
+
+def test_search_templates_exclude_api_rescues_a_free_phrasing_miss_beside_an_api_phrase_match(
+    monkeypatch,
+):
+    """One API row matching the phrase must not cost a free row its rescue.
+
+    API `MiniMax: Text to Video` phrase-matches `MiniMax Text to Video`; free
+    `MiniMax H3: Text to Video` is a genuine phrasing miss (one word between).
+    With `exclude_api=True` the free row must still come back as all-words.
+    """
+    _patch_ls(
+        monkeypatch,
+        [
+            _QA_ROWS[0],
+            {
+                **_QA_ROWS[0],
+                "name": "api_minimax_t2v",
+                "title": "MiniMax: Text to Video",
+                "description": "Hosted MiniMax text to video.",
+                "tags": ["API"],
+            },
+        ],
+    )
+
+    result = server.search_templates("MiniMax Text to Video", exclude_api=True)
+
+    assert _names(result) == ["video_minimax_h3_t2v"]
+    assert result["match"] == "all-words"
+
+
+def test_search_templates_exclude_api_rescue_reads_models_items(monkeypatch):
+    """The in-order rescue scans ``models`` items, the phrase pass's vocabulary.
+
+    API `Alpha Beta` phrase-matches `alpha beta`; the free row carries the words
+    in order only inside one ``models`` item. It must come back, not an empty
+    reply claiming no free match.
+    """
+    free = {
+        **_QA_ROWS[0],
+        "name": "free_row_one",
+        "title": "Unrelated title",
+        "description": "Nothing here.",
+        "tags": [],
+        "models": ["Alpha X Beta"],
+    }
+    api = {
+        **free,
+        "name": "api_alpha_beta",
+        "title": "Alpha Beta",
+        "models": [],
+        "tags": ["API"],
+    }
+    _patch_ls(monkeypatch, [free, api])
+
+    result = server.search_templates("alpha beta", exclude_api=True)
+
+    assert _names(result) == ["free_row_one"]
+    assert result["match"] == "all-words"
+
+
+def test_search_templates_exclude_api_rescue_never_joins_two_fields(monkeypatch):
+    """Each field stands alone: words split across title and a tag do not count."""
+    free = {
+        **_QA_ROWS[0],
+        "name": "free_split",
+        "title": "Image something",
+        "description": "Nothing here.",
+        "tags": ["to image"],
+        "models": [],
+    }
+    api = {**free, "name": "api_i2i", "title": "Image to Image", "tags": ["API"]}
+    _patch_ls(monkeypatch, [free, api])
+
+    result = server.search_templates("image to image", exclude_api=True)
+
+    assert _names(result) == []
+    assert "within the active filters" in result["hint"]
+
+
+def test_search_templates_without_exclude_api_the_same_query_is_precise(monkeypatch):
+    """The control: the filter is what changed the answer, not the query.
+
+    Without it the phrase pass answers with exactly the two img2img rows, so the
+    test above is measuring the filter and not a broken phrase pass.
+    """
+    _patch_ls(monkeypatch, _FILTER_ROWS)
+
+    result = server.search_templates("image to image")
+
+    assert _names(result) == ["api_i2i_flux", "api_i2i_seedream"]
+    assert "match" not in result
+
+
+def test_search_templates_exclude_api_keeps_the_phrasing_rescue(monkeypatch):
+    """A PHRASING miss under `exclude_api` still gets the all-words fallback.
+
+    This is the case the cheap fix ("is any filter set? then never fall back")
+    gets wrong, and it is a case the tool's own docstring advertises. Nothing
+    here carries the phrase `minimax text to video`, filter or no filter, so the
+    emptiness is the phrasing's fault rather than `exclude_api`'s and the rescue
+    the fallback exists for must still fire.
+    """
+    _patch_ls(
+        monkeypatch,
+        [
+            _QA_ROWS[0],
+            {**_QA_ROWS[0], "name": "api_minimax_h3_t2v", "tags": ["API"]},
+        ],
+    )
+
+    result = server.search_templates("MiniMax Text to Video", exclude_api=True)
+
+    assert _names(result) == ["video_minimax_h3_t2v"]
+    assert result["match"] == "all-words"
