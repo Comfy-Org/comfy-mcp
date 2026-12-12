@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -1154,3 +1155,44 @@ def test_server_info_reports_the_resolved_comfy_bin(patched_env, monkeypatch):
     )
 
     assert server.server_info()["comfy_bin"] == "/opt/cli/bin/comfy-renamed"
+
+
+def _exe(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX exec semantics")
+def test_comfy_bin_relative_with_project_names_the_project_binary(
+    tmp_path, monkeypatch
+):
+    # The spawn chdirs to COMFY_PROJECT before exec, so `./bin/comfy` there is
+    # what runs, not the one under the server's own cwd.
+    server_cwd, project = tmp_path / "cwd", tmp_path / "proj"
+    _exe(server_cwd / "bin" / "comfy")
+    want = _exe(project / "bin" / "comfy")
+    monkeypatch.chdir(server_cwd)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setattr(server, "COMFY_BIN", "./bin/comfy")
+    assert server._spawned_comfy_bin() == str(want)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX exec semantics")
+def test_comfy_bin_from_a_relative_path_entry_is_absolute(tmp_path, monkeypatch):
+    want = _exe(tmp_path / "bin" / "comfy")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("COMFY_PROJECT", raising=False)
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setenv("PATH", "bin")
+    monkeypatch.setattr(server, "COMFY_BIN", "comfy")
+    got = server._spawned_comfy_bin()
+    assert got == str(want) and os.path.isabs(got)
+
+
+def test_comfy_bin_is_none_when_not_found(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(server, "COMFY_BIN", "comfy-missing")
+    assert server._spawned_comfy_bin() is None

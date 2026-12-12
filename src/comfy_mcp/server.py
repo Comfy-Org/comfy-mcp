@@ -855,6 +855,28 @@ def _project_root() -> str | None:
     return root
 
 
+def _spawned_comfy_bin() -> str | None:
+    """Absolute path of the binary a comfy-cli spawn would actually exec, or None.
+
+    Mirrors the spawn, not the server's own cwd. A RELATIVE ``COMFY_BIN`` with a
+    directory part is exec'd by the child after it ``chdir``s to
+    ``cwd=_project_root()``, so it resolves under ``COMFY_PROJECT`` when that is
+    set. A bare name is found through the child's ``PATH``, whose first entry
+    ``_comfy_env`` sets to the absolutized directory of ``shutil.which`` here,
+    so the absolutized ``which`` result is what runs. Absolute either way, so
+    a shell in another directory can still use it.
+    """
+    try:
+        root = _project_root()
+    except ComfyCliError:
+        return None
+    candidate = COMFY_BIN
+    if os.path.dirname(COMFY_BIN) and not os.path.isabs(COMFY_BIN):
+        candidate = os.path.join(root or os.getcwd(), COMFY_BIN)
+    resolved = shutil.which(candidate)
+    return os.path.abspath(resolved) if resolved else None
+
+
 def _comfy_bin_candidates() -> list[str]:
     """Every filesystem location ``COMFY_BIN`` could name, as ``which`` would look.
 
@@ -3582,7 +3604,7 @@ def server_info() -> dict[str, Any]:
           pack) before concluding the catalog lacks something.
           ``{"unsupported": true}`` means this comfy-cli cannot answer —
           nothing is broken.
-        - ``comfy_bin``: path of the ``comfy`` binary used; reuse it in a shell.
+        - ``comfy_bin``: absolute path of the ``comfy`` binary used.
         - ``comfy_target`` (host/port), only when a remote ComfyUI is
           configured (``COMFYUI_URL``/``COMFYUI_HOST``) — the submit/poll
           tools follow it; this call never probes it.
@@ -3611,10 +3633,9 @@ def server_info() -> dict[str, Any]:
     report = _with_reconciled_background(report)
     report["compatibility"] = compat
     report["freshness"] = freshness
-    # The binary this server actually runs, resolved as `_run_comfy` would. A
-    # client with a shell otherwise spends several calls finding `comfy`, and
-    # may find a different one than this server uses.
-    report["comfy_bin"] = shutil.which(COMFY_BIN)
+    # The binary this server actually runs. A client with a shell otherwise
+    # spends several calls finding `comfy`, and may find a different one.
+    report["comfy_bin"] = _spawned_comfy_bin()
     # server_info is the "call first" diagnostic, so surface a malformed remote
     # config as a data field rather than raising — an agent debugging its env
     # then sees WHAT is wrong instead of an opaque failure of the whole tool.
