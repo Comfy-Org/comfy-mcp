@@ -484,9 +484,24 @@ def _redact_target_host(host: str) -> str:
     delimiters (base64 routinely contains ``/``) would otherwise fall outside
     the inspected slice and be returned in full.
     """
-    if "@" not in host:
-        return host
-    return f"***@{host.rsplit('@', 1)[1]}"
+    if "@" in host:
+        userinfo, rest = host.rsplit("@", 1)
+        # A ``?``/``#`` before the last ``@``, or query punctuation after it,
+        # means the ``@`` sat inside a query (``gpu.example/?user=a@b&token=…``):
+        # cutting there would drop the delimiter and echo the query's tail, so
+        # mask it all. A ``/`` alone is not a signal: base64 userinfo holds one.
+        if any(c in userinfo for c in "?#") or any(c in rest for c in "&=;"):
+            return "***"
+    masked = host if "@" not in host else f"***@{host.rsplit('@', 1)[1]}"
+    # A bare host has no path, query or fragment either, so anything after the
+    # first ``/``, ``;``, ``?`` or ``#`` (left once userinfo is gone) is
+    # misconfiguration that can carry a token (``gpu.example/?token=…``,
+    # ``gpu.example;token=…``): replaced wholesale, the way
+    # :func:`_redact_config_url` treats the same parts of ``COMFYUI_URL``.
+    cut = min((i for i in (masked.find(c) for c in "/;?#") if i != -1), default=-1)
+    if cut != -1:
+        masked = masked[:cut] + "/***"
+    return masked
 
 
 def _format_target_endpoint(host: str, port: int) -> str:
@@ -721,6 +736,57 @@ def _reject_remote_restart() -> None:
         "itself (its own comfy-cli / MCP server, or however that ComfyUI is "
         "managed). To manage a local server from here, unset "
         "COMFYUI_URL/COMFYUI_HOST."
+    )
+
+
+def _reject_remote_node_install() -> None:
+    """Refuse a LOCAL custom-node install while a REMOTE ComfyUI target is configured.
+
+    ``install_node`` wraps ``comfy node install``, which accepts no ``--host`` /
+    ``--port``: comfy-cli installs into the workspace on the machine running
+    THIS server. With ``COMFYUI_URL`` / ``COMFYUI_HOST`` pointing elsewhere, the
+    call would download and run third-party code here and report it installed,
+    while the remote the run tools submit to never gets the pack, so the next
+    run there still fails on the missing node. Same family as
+    :func:`_reject_remote_restart`, with the same rules: fail loudly on a
+    malformed value, ignore a lone ``COMFYUI_PORT``, and no loopback carve-out
+    (``127.0.0.1:<p>`` is as often a tunnel to a remote box as a second local
+    server). No shared-storage escape hatch either: unlike a model file, a node
+    pack's Python dependencies install into the local environment, so a shared
+    ``custom_nodes`` volume does not make the install correct on the remote.
+
+    ``COMFY_LOCAL_URL`` is guarded too when neither variable above is set: it
+    repoints the run tools with no target configured here and can name another
+    machine. It is comfy-cli's variable, so only its PRESENCE is read
+    (:func:`_comfy_local_url_is_set`); like a loopback ``COMFYUI_URL``, a value this
+    server cannot place is refused rather than guessed at.
+    """
+    if (
+        os.environ.get("COMFYUI_URL", "").strip()
+        or os.environ.get("COMFYUI_HOST", "").strip()
+    ):
+        target = _comfy_target()
+        if target is None:
+            return
+        host, port, source = target
+        endpoint = _format_target_endpoint(_redact_target_host(host), port)
+    elif _comfy_local_url_is_set():
+        # comfy-cli's own variable: presence only, so the value is never echoed.
+        source, endpoint = "COMFY_LOCAL_URL", "the address it names"
+    else:
+        return
+    raise ComfyCliError(
+        "install_node is LOCAL-ONLY, but the run tools are configured to submit "
+        f"to a ComfyUI this server cannot place on this machine ({source} -> "
+        f"{endpoint}). It wraps `comfy node install`, which takes no "
+        "--host/--port and installs into the ComfyUI workspace on the machine "
+        "running this MCP server, so the pack would land here and, if that "
+        f"address is another machine (a loopback port can be a tunnel to one), "
+        f"the ComfyUI at {endpoint} would NOT get it. Nothing was installed. To "
+        "add nodes to a remote, install them on that host itself (its own "
+        "comfy-cli / ComfyUI-Manager / MCP server). To install into this "
+        "machine's comfy-cli workspace from here, unset COMFYUI_URL, "
+        "COMFYUI_HOST and COMFY_LOCAL_URL (a lone COMFYUI_PORT may stay)."
     )
 
 

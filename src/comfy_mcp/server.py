@@ -10455,6 +10455,11 @@ async def install_node(
     """
     guarded = argv._guard_node_names(names)
     names_display = ", ".join(guarded)
+    # `comfy node install` takes no --host/--port: with a remote configured it
+    # would install third-party code into THIS machine's workspace while the
+    # remote never gets the pack. Refused before the prompt and before any spawn.
+    # See `target._reject_remote_node_install`.
+    target._reject_remote_node_install()
     # Everything before the prompt answers one question: could this install
     # proceed at all? A user should not be asked to approve something that is then
     # refused. This peek is advisory — the authoritative, race-free acquire is
