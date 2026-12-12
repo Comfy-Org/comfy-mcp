@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -1132,3 +1133,156 @@ def test_the_degrade_messages_name_the_release_that_carries_their_verb():
         # `ast.walk` yields the joined string AND the leading fragment it was
         # concatenated from, so take the longest — the fully assembled message.
         assert expected in max(matches, key=len)
+
+
+def test_server_info_reports_the_resolved_comfy_bin(patched_env, monkeypatch, tmp_path):
+    # A shell-enabled client should not have to hunt for `comfy`; it gets the
+    # absolute path of the binary this server runs, resolved from COMFY_BIN.
+    monkeypatch.setattr(server, "MIN_COMFY_CLI_VERSION", None)
+    patched_env(
+        {
+            "schema": "envelope/1",
+            "type": "envelope",
+            "ok": True,
+            "data": {"running": True},
+        }
+    )
+    # A native absolute path, so the assertion holds on Windows too, where the
+    # report's absolutization would rewrite a POSIX-style string.
+    found = str(tmp_path / "comfy-renamed")
+    monkeypatch.setattr(server, "COMFY_BIN", "comfy-renamed")
+    monkeypatch.setattr(
+        server.shutil,
+        "which",
+        lambda name: found if name == "comfy-renamed" else None,
+    )
+
+    assert server.server_info()["comfy_bin"] == found
+
+
+def _exe(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX exec semantics")
+def test_comfy_bin_relative_with_project_names_the_project_binary(
+    tmp_path, monkeypatch
+):
+    # The spawn chdirs to COMFY_PROJECT before exec, so `./bin/comfy` there is
+    # what runs, not the one under the server's own cwd.
+    server_cwd, project = tmp_path / "cwd", tmp_path / "proj"
+    _exe(server_cwd / "bin" / "comfy")
+    want = _exe(project / "bin" / "comfy")
+    monkeypatch.chdir(server_cwd)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setattr(server, "COMFY_BIN", "./bin/comfy")
+    assert server._spawned_comfy_bin() == str(want)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX exec semantics")
+def test_comfy_bin_from_a_relative_path_entry_is_absolute(tmp_path, monkeypatch):
+    want = _exe(tmp_path / "bin" / "comfy")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("COMFY_PROJECT", raising=False)
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setenv("PATH", "bin")
+    monkeypatch.setattr(server, "COMFY_BIN", "comfy")
+    got = server._spawned_comfy_bin()
+    assert got == str(want) and os.path.isabs(got)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_comfy_bin_keeps_symlink_dotdot_as_the_kernel_resolves_it(
+    tmp_path, monkeypatch
+):
+    # `link/..` is the parent of the link's TARGET to the kernel, so the spawn
+    # runs other/bin/comfy; a lexical abspath would report tmp/bin/comfy, a
+    # different install.
+    _exe(tmp_path / "bin" / "comfy")
+    want = _exe(tmp_path / "other" / "bin" / "comfy")
+    (tmp_path / "other" / "nested").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "other" / "nested")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("COMFY_PROJECT", raising=False)
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setattr(server, "COMFY_BIN", "link/../bin/comfy")
+    got = server._spawned_comfy_bin()
+    assert os.path.isabs(got) and os.path.samefile(got, want)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_comfy_bin_and_child_path_agree_through_symlink_dotdot(tmp_path, monkeypatch):
+    # Bare name found via a PATH entry `link/../bin`: the report and the
+    # child's PATH prepend must name the same install, or the spawn runs a
+    # different comfy than server_info says.
+    _exe(tmp_path / "bin" / "comfy")
+    want = _exe(tmp_path / "other" / "bin" / "comfy")
+    (tmp_path / "other" / "nested").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "other" / "nested")
+    monkeypatch.delenv("COMFY_PROJECT", raising=False)
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setenv("PATH", f"{tmp_path}/link/../bin")
+    monkeypatch.setattr(server, "COMFY_BIN", "comfy")
+    got = server._spawned_comfy_bin()
+    assert os.path.samefile(got, want)
+    first = server._comfy_env()["PATH"].split(os.pathsep)[0]
+    assert os.path.samefile(os.path.join(first, "comfy"), want)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH and exec semantics")
+def test_comfy_bin_follows_child_path_when_prepend_is_skipped(tmp_path, monkeypatch):
+    # The server cwd contains `:`, so `_comfy_env` cannot prepend its
+    # directory; the child then resolves the relative PATH entry `bin` under
+    # COMFY_PROJECT, and the report must name that file.
+    odd = tmp_path / "a:b"
+    _exe(odd / "bin" / "comfy")
+    project = tmp_path / "project"
+    want = _exe(project / "bin" / "comfy")
+    monkeypatch.chdir(odd)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setenv("PATH", "bin")
+    monkeypatch.setattr(server, "COMFY_BIN", "comfy")
+    assert server._comfy_env()["PATH"] == "bin"
+    assert server._spawned_comfy_bin() == str(want)
+
+
+def test_relative_comfy_bin_resolves_per_platform(tmp_path, monkeypatch):
+    # POSIX: the child chdirs to COMFY_PROJECT before exec. Windows:
+    # CreateProcess resolves against the server's own cwd.
+    here = tmp_path / "here"
+    project = tmp_path / "project"
+    in_here = _exe(here / "bin" / "comfy")
+    in_project = _exe(project / "bin" / "comfy")
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setattr(server, "COMFY_BIN", os.path.join("bin", "comfy"))
+    want = in_here if os.name == "nt" else in_project
+    assert os.path.samefile(server._spawned_comfy_bin(), want)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="simulates the Windows branch on POSIX")
+def test_relative_comfy_bin_uses_server_cwd_on_windows_branch(tmp_path, monkeypatch):
+    here = tmp_path / "here"
+    project = tmp_path / "project"
+    in_here = _exe(here / "bin" / "comfy")
+    _exe(project / "bin" / "comfy")
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setattr(server, "COMFY_BIN", os.path.join("bin", "comfy"))
+    monkeypatch.setattr(server.os, "name", "nt")
+    got = server._spawned_comfy_bin()
+    monkeypatch.undo()
+    assert os.path.samefile(got, in_here)
+
+
+def test_comfy_bin_is_none_when_not_found(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(server, "COMFY_BIN", "comfy-missing")
+    assert server._spawned_comfy_bin() is None

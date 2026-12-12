@@ -7,6 +7,12 @@ behaviour changes, even though that would be a major bump after 1.0 — while th
 project is pre-1.0, minor is the strongest signal available, so read it as
 "check the notes before upgrading".
 
+## Unreleased
+
+- `server_info` now reports `comfy_bin`, the absolute path of the `comfy`
+  binary this server runs, so an assistant debugging its setup can see which
+  comfy-cli install is in use instead of searching for it.
+
 ## 0.12.0
 
 A failing tool now tells the agent why. In 0.11.0 every tool failure reached
