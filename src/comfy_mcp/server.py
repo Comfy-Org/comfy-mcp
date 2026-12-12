@@ -6208,12 +6208,12 @@ async def emit_partner_workflow(
     API-format graph containing the partner's API node and returns — calls no
     partner API, spends nothing. Chain::
 
-        emit_partner_workflow("flux-pro", "/tmp/flux.json", {"prompt": "a red fox"})
+        emit_partner_workflow("flux-ultra", "/tmp/flux.json", {"prompt": "a red fox"})
         run_workflow("/tmp/flux.json", confirm_spend=True)   # the node bills HERE
         fetch_outputs(prompt_id)
 
     Args:
-        model: only FIVE aliases map to a node — ``flux-2``, ``flux-pro``,
+        model: only FIVE aliases map to a node — ``flux-2``, ``flux-ultra``,
             ``kling-i2v``, ``nano-banana``, ``seedance``. Everything else
             raises; route to ``partner_generate`` instead (narrow coverage,
             not "unsupported").
@@ -8206,6 +8206,8 @@ def fetch_outputs(
     ``inline_images=True`` adds bounded MCP media (images, small audio) plus a
     ``structuredContent`` manifest of every output's path/type/size; video and
     over-cap files are path-only records (``preview_media`` renders a video).
+
+    A local job's ``url``/``urls`` is a filesystem path, not a URL.
     """
     prompt_id = argv._guard_prompt_id(prompt_id)
     # `out_dir` is the sibling client-supplied positional and rides the same argv
@@ -11657,6 +11659,53 @@ def _clean_finding_text(value: Any) -> str:
     return failure_log._scrub_text(str(value))[: errors._MAX_ERROR_FIELD_CHARS]
 
 
+# Findings whose fix is DOWNLOADING A FILE, not upgrading software. comfy-cli
+# emits `no_options_available` when a node's file-picker input has no installed
+# options — a missing checkpoint/LoRA/VAE.
+_MISSING_WEIGHT_CODES = frozenset({"no_options_available"})
+
+
+def _local_check_remedy(findings: list[Any]) -> str:
+    """Advice matched to WHY the template will not run.
+
+    This used to be one hardcoded sentence for every invalid template: "a
+    template served from the gallery can be newer than your install. Update
+    ComfyUI and its custom nodes (`update_comfyui`)". For a missing WEIGHT that
+    is wrong and expensive — no amount of updating ComfyUI produces
+    `sd_xl_base_1.0.safetensors`, and it sends a first-time user into a heavy
+    upgrade instead of a download. It also contradicted comfy-cli, which had
+    already returned the right hint on the identical finding and which
+    `validate_workflow` relays correctly.
+
+    Two independent QA passes reported it from opposite directions (a first-run
+    user following the documented on-ramp, and an error-quality audit), which is
+    what makes it worth branching rather than softening the wording.
+
+    The finding codes are already in hand, so use them.
+    """
+    codes = {str((f or {}).get("code") or "") for f in findings if isinstance(f, dict)}
+    missing_weights = bool(codes & _MISSING_WEIGHT_CODES)
+    other = bool(codes - _MISSING_WEIGHT_CODES)
+    if missing_weights and not other:
+        return (
+            "this template needs model files your install does not have. Fetch "
+            "them with `download_model` (`search_models` shows what is already "
+            "installed) — updating ComfyUI will not produce them."
+        )
+    if missing_weights and other:
+        return (
+            "this template needs BOTH model files and node classes/options your "
+            "install lacks. Fetch the weights with `download_model`, and update "
+            "ComfyUI and its custom nodes (`update_comfyui`) for the rest."
+        )
+    return (
+        "this template needs a node class or an input option your ComfyUI "
+        "install does not have — a template served from the gallery can be "
+        "newer than your install. Update ComfyUI and its custom nodes "
+        "(`update_comfyui`), or pick another template."
+    )
+
+
 def _finding_line(finding: Any) -> str:
     """Render one validator error/warning as a single readable clause.
 
@@ -11764,18 +11813,15 @@ def _local_template_check(workflow_path: str) -> dict:
             "your ComfyUI install. A clean check is necessary, not sufficient — "
             "see `validate_workflow` for what it cannot see."
         )
+    elif validation_errors:
+        summary = (
+            f"{len(validation_errors)} problem(s): {_local_check_remedy(validation_errors)} "
+            f"First: {_finding_line(validation_errors[0])}"
+        )
     else:
         summary = (
-            f"{len(validation_errors)} problem(s): this template needs a node "
-            "class or an input option your ComfyUI install does not have — a "
-            "template served from the gallery can be newer than your install. "
-            "Update ComfyUI and its custom nodes (`update_comfyui`), or pick "
-            f"another template. First: {_finding_line(validation_errors[0])}"
-            if validation_errors
-            else (
-                "this template did not validate against your ComfyUI install, "
-                "though comfy-cli listed no specific problem."
-            )
+            "this template did not validate against your ComfyUI install, "
+            "though comfy-cli listed no specific problem."
         )
 
     check = {
@@ -14300,7 +14346,8 @@ def validate_workflow(workflow_path: str, object_info_path: str = "") -> Any:
 
     Returns:
         comfy-cli's own report: ``{"valid": bool, "errors": [...], "warnings":
-        [...], ...}``. AN INVALID WORKFLOW IS A NORMAL RETURN, NOT AN ERROR —
+        [...], "spends_credits": bool, ...}``. A paid graph is ``valid``
+        too. AN INVALID WORKFLOW IS A NORMAL RETURN, NOT AN ERROR —
         read ``.get("valid")`` before running; a missing key means "not
         cleared". Each finding's keys (``node_id``, ``field``, ``code``,
         ``suggestions``) are OPTIONAL — use ``.get()``, never ``[]``. Raising
@@ -14378,6 +14425,142 @@ def validate_workflow(workflow_path: str, object_info_path: str = "") -> Any:
     if report is None:
         return _bounded_report_value(result)
     return _relayed_validation_report(report)
+
+
+# `comfy workflow models` ships in comfy-cli 1.31.0. Below that Click rejects the
+# verb with a usage dump (exit 2, no envelope); this is the number the refusal names.
+# Not a pre-call floor like `_MIN_SLOT_FILTER_COMFY_CLI`: a source install of
+# comfy-cli main carries the verb under an older version string, so the call is
+# tried and only a genuine missing-verb failure is translated (fails OPEN).
+_WORKFLOW_MODELS_COMFY_CLI_STR = "1.31.0"
+
+# The check reads the configured target (it forwards `--host`/`--port`), but the
+# fix for what it finds — `download_model` — always writes to THIS machine and
+# refuses a remote target, so a remote answer carries that caveat in-band.
+_WORKFLOW_MODELS_TARGET_NOTE = (
+    "this verdict is the configured ComfyUI's (host/port above); download_model "
+    "writes to THIS machine's models folder and refuses a remote target, so a "
+    "missing file listed here is fixed on that machine, not by download_model, "
+    "unless the two share a models folder (COMFY_MCP_REMOTE_SHARED_MODELS=1)."
+)
+
+# The same split without a configured remote: Comfy Desktop's discovered port or
+# comfy-cli's own COMFY_LOCAL_URL is checked, while `comfy model download` writes
+# into comfy-cli's WORKSPACE models folder, which need not be the one that
+# ComfyUI reads. The re-check then stays false forever; without this caveat an
+# agent following the loop re-downloads multi-GB files. Stated, not adjudicated:
+# this server cannot see which folders that ComfyUI reads.
+_WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY = "download_note"
+_WORKFLOW_MODELS_DOWNLOAD_NOTE = (
+    "this check read {where}; download_model writes into comfy-cli's workspace "
+    "models folder, which may not be one that ComfyUI reads. If a file is still "
+    "missing here after its download completed, do not download it again: tell "
+    "the user where it landed and which folder their ComfyUI reads models from."
+)
+
+
+@mcp.tool(
+    annotations=types.ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def workflow_models(workflow_path: str, object_info_path: str = "") -> Any:
+    """List the model files a workflow needs that this ComfyUI lacks, and how to get each.
+
+    Wraps ``comfy workflow models <path> [--input <object_info.json>]``
+    (comfy-cli 1.31.0+). Read-only; UI save or API export.
+
+    Returns comfy-cli's report: ``ready``; ``missing[]`` (per file:
+    ``filename``, ``folder``, ``url``, ``download``, ``reason``); ``models[]``
+    (each use; a ``remap`` is installed as ``installed_as``: edit the
+    workflow, do not download); ``nodes_missing[]`` (their models are not
+    checked; see ``workflow_deps``); ``warnings``; ``stale``.
+
+    Flow: name each file and host to the user (URLs come from third-party
+    notes), ``download_model(**row["download"])`` per row; once each is
+    ``completed``, call this again WITHOUT ``object_info_path``: ``ready:
+    true`` confirms. Still missing after ``completed``: it landed where this
+    ComfyUI does not read (``download_note``); never re-download, tell the
+    user. ``download`` null (``reason`` says why): ``search_models`` or ask
+    the user, never guess.
+    """
+    # Bare positional: a dash-leading path would be read by comfy-cli as an
+    # option (argument injection), so the shared guard is mandatory here.
+    argv._guard_workflow_path(workflow_path)
+    if object_info_path:
+        argv._guard_object_info_path(object_info_path)
+    args: tuple[str, ...] = (
+        "workflow",
+        "models",
+        workflow_path,
+        *_object_info_args(object_info_path),
+    )
+    # `workflow` is not in `target._TARGET_AWARE_SUBCOMMANDS` (most `workflow`
+    # verbs take no --host), so this one verb forwards the target itself, through
+    # the same resolver `_with_target` uses (Desktop's discovered port included).
+    # A saved catalog answers on its own, so no target is forwarded with it.
+    forward = None
+    if not object_info_path:
+        forward = target._forward_target()
+        if forward is not None:
+            host, port, _source = forward
+            args = (*args, "--host", host, "--port", str(port))
+    try:
+        # Under the ~120s client budget (`download_model` uses 110s for the same
+        # reason), so a hung ComfyUI surfaces as comfy-cli's timeout, not the client's.
+        data = _run_comfy(*args, timeout=100.0)
+    except ComfyCliError as exc:
+        # Same narrow degrade as `check_template`: only a usage-error rejection of
+        # the VERB itself (no envelope, exit 2, the phrase not merely echoed from
+        # the caller's path) becomes the upgrade message; anything else is a real
+        # failure (server unreachable, unreadable workflow) and is raised as is.
+        if not clitext._is_missing_verb_error(
+            exc, "models"
+        ) or clitext._phrase_is_only_the_caller_s(
+            exc,
+            clitext._MISSING_VERB_RE_TEMPLATE.format(verb=re.escape("models")),
+            workflow_path,
+            object_info_path,
+        ):
+            raise
+        raise ComfyCliError(
+            "workflow_models unavailable: the installed comfy-cli has no "
+            "`comfy workflow models` verb. It requires comfy-cli "
+            f"{_WORKFLOW_MODELS_COMFY_CLI_STR} or newer; upgrade with "
+            '`update_comfyui(target="cli")` or `pip install -U comfy-cli`. '
+            "Meanwhile `validate_workflow` reports a missing model as an invalid "
+            "dropdown value, without its folder or download link.",
+            no_envelope=exc.no_envelope,
+            returncode=exc.returncode,
+        ) from exc
+    if object_info_path:
+        return data
+    try:
+        configured = target._comfy_target()
+    except ComfyCliError:
+        configured = None
+    if configured is not None:
+        return target._annotate_comfy_target(data, _WORKFLOW_MODELS_TARGET_NOTE)
+    where = None
+    if target._comfy_local_url_is_set():
+        where = "the ComfyUI at COMFY_LOCAL_URL"
+    elif forward is not None and forward[2] == target._COMFY_DESKTOP_PORT_LOCK_SOURCE:
+        where = f"Comfy Desktop's ComfyUI (port {forward[1]})"
+    if (
+        where is None
+        or not isinstance(data, dict)
+        or _WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY in data
+    ):
+        return data
+    return {
+        **data,
+        _WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY: _WORKFLOW_MODELS_DOWNLOAD_NOTE.format(
+            where=where
+        ),
+    }
 
 
 def _slot_pairing_is_broken(slot: Any) -> bool:

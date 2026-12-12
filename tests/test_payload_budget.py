@@ -138,31 +138,27 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # 16,500 after the edit, and the next growth is still a decision. `download`'s own
 # per-tool ceiling in `test_downloads.py` moved 245 -> 255 for the same clause.
 #
-# 16,500 -> 16,600 when `run_workflow`'s `confirm_spend` regained the
-# spend-agreement requirement. On a client that cannot elicit,
+# 16,500 -> 16,825 for `workflow_models`, a new tool (the missing-model check that
+# hands `download_model` its arguments) plus the routing sentence that sends a
+# missing MODEL through it. Main measured 16,500 of 16,500, so no new tool fits
+# without a bump; the docstring was cut to the agent contract (rationale lives in
+# comments). Review added the completed-first, user-consent and no-re-download
+# caveats, so it measures 16,793: the budget keeps the same ~25-token step above
+# that measurement as the previous bump, so the next growth is still a decision.
+#
+# 16,825 -> 16,925 when `run_workflow`'s `confirm_spend` regained the
+# spend-agreement requirement (comfy-mcp#322). On a client that cannot elicit,
 # `_resolve_optin_spend_consent` returns True with no prompt, so the caller's flag
 # is the only consent that exists. "Set True ONLY when the user has actually
 # agreed - never merely to clear an error" is therefore the agent contract on
-# exactly the path where nobody is asked, it is the line `run_template` and
-# `partner_generate` both already carry, and comfy-mcp#300 is the record of an
-# agent passing the flag prophylactically because the description had invited it.
-# It costs ~29 tokens net of moving the `Gotchas` bullet about a gateless source
-# build into a comment, which it belongs in anyway (no parameter selects that
-# branch, so an agent cannot act on it).
-#
-# The step is 100 and not 25, and the two raises above are the evidence. This
-# branch first raised 16,450 -> 16,600 because `main` had reached ~16,449 of
-# 16,450 on its own. While it waited, `main` raised the ceiling twice more on
-# the same reasoning - 16,475's author found three tokens of slack and called it
-# "too thin to leave", then took the smallest step that is "not a trap", +25 -
-# and that step was consumed inside two days: rebased on `main` at 5fccf21 this
-# tree measures 16,496 of 16,500, four tokens clear. So a 25-token step is
-# demonstrably a tripwire at this repo's current rate, and it is the NEXT
-# author's innocent pull request that trips it. 100 leaves ~104 tokens, about
-# one parameter description. Measured 16,496 before this raise; the next growth
-# is still a decision, and the thing to check when it fires is whether `main`
-# ate the slack rather than whether your own branch did.
-_BUDGET_TOKENS = 16_600
+# exactly the path where nobody is asked; `run_template` and `partner_generate`
+# already carry the same line, and comfy-mcp#300 is the record of an agent passing
+# the flag prophylactically because the description had invited it. Merged onto
+# `main` after 0.12.0 this tree measures 16,830. The step is 100 rather than 25
+# because a 25-token step was consumed inside two days twice in a row on `main`;
+# 100 leaves ~95 tokens, about one parameter description. The next growth is
+# still a decision.
+_BUDGET_TOKENS = 16_925
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
