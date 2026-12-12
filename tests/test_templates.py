@@ -619,12 +619,99 @@ def test_fetch_template_argv_and_returns_abspath(patched_run, tmp_path):
     assert len(calls) == 1  # no validate call when the check is skipped
 
 
-def test_fetch_template_resolves_relative_path(monkeypatch):
+def test_fetch_template_resolves_relative_path(patched_run):
     """A relative out_path is returned as an absolute path (ready for run_workflow)."""
-    monkeypatch.setattr(server, "_run_comfy", lambda *a, **k: None)
+    calls = patched_run(envelope(data=None))
     result = server.fetch_template("flux_dev", "flux.json", check_local=False)
     assert result["path"] == os.path.abspath("flux.json")
     assert os.path.isabs(result["path"])
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_relative_path_follows_comfy_project(
+    monkeypatch, patched_run, tmp_path
+):
+    """With COMFY_PROJECT set, comfy-cli runs there, so a relative out_path lands
+    there too. The tool hands comfy-cli that absolute path and returns the same
+    one, never one under this server's cwd."""
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "flux.json", check_local=False)
+
+    expected = os.path.join(os.path.realpath(str(tmp_path)), "flux.json")
+    assert os.path.realpath(result["path"]) == expected
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_expands_home(monkeypatch, patched_run, tmp_path):
+    """`~` is expanded before the spawn, so path and --out agree."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "~/flux.json", check_local=False)
+
+    # _expand_home keeps the caller's separator, so expect "/" on every OS.
+    assert result["path"] == str(tmp_path) + "/flux.json"
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX HOME semantics")
+def test_fetch_template_empty_home_keeps_project_anchor(
+    monkeypatch, patched_run, tmp_path
+):
+    """An empty POSIX HOME makes expanduser("~") return "/", which would turn
+    `~/flux.json` into `//flux.json` and drop the project root. The `~/` prefix
+    stays a literal relative name under the project root instead."""
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "~/flux.json", check_local=False)
+
+    assert os.path.realpath(result["path"]) == os.path.join(
+        os.path.realpath(str(tmp_path)), "~", "flux.json"
+    )
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_does_not_expand_tilde_name(monkeypatch, patched_run, tmp_path):
+    """`~name` is a literal relative name under the project root, not a user's home."""
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "~draft.json", check_local=False)
+
+    assert os.path.basename(result["path"]) == "~draft.json"
+    assert os.path.realpath(os.path.dirname(result["path"])) == os.path.realpath(
+        str(tmp_path)
+    )
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_keeps_dotdot_through_symlink(
+    monkeypatch, patched_run, tmp_path
+):
+    """`link/../x` must reach comfy-cli unnormalized: the kernel resolves `..`
+    after following `link`, so collapsing it as text would redirect the write."""
+    project = tmp_path / "project"
+    other = tmp_path / "other" / "child"
+    project.mkdir()
+    other.mkdir(parents=True)
+    (project / "link").symlink_to(other)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    calls = patched_run(envelope(data=None))
+
+    out = os.path.join("link", os.pardir, "flux.json")
+    result = server.fetch_template("flux_dev", out, check_local=False)
+
+    assert result["path"].endswith(out)
+    assert calls[0]["cmd"][-1] == result["path"]
+    # The path comfy-cli receives names the symlink target's sibling.
+    assert os.path.realpath(os.path.dirname(result["path"])) == os.path.realpath(
+        str(tmp_path / "other")
+    )
 
 
 def test_get_template_rejects_option_like_name(monkeypatch):

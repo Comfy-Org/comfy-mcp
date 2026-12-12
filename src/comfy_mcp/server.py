@@ -11689,14 +11689,43 @@ def fetch_template(name: str, out_path: str, check_local: bool = True) -> dict:
     )
     argv._reject_nul("name", name)
     argv._reject_nul("out_path", out_path)
-    _run_comfy("templates", "fetch", name, "--out", out_path, timeout=60.0)
-    path = os.path.abspath(out_path)
+    # comfy-cli runs with `cwd=_project_root()`, so a relative `out_path` lands
+    # under COMFY_PROJECT, not this server's cwd. Anchor it once to the child's
+    # cwd and hand comfy-cli that same string, so the returned `path` is the file
+    # actually written. Joined, never normalized: `os.path.abspath` collapses
+    # `link/..` as text before the kernel follows `link`, which would redirect
+    # the write, and it drops a trailing separator. Only a bare `~` or a `~/`
+    # prefix is expanded; `~name` stays a literal relative name.
+    path = os.path.join(_project_root() or os.getcwd(), _expand_home(out_path))
+    argv._guard_arg_len("out_path", path)
+    _run_comfy("templates", "fetch", name, "--out", path, timeout=60.0)
     return {
         "path": path,
         "local_check": _local_template_check(path)
         if check_local
         else _check_not_requested(),
     }
+
+
+def _expand_home(path: str) -> str:
+    """Expand a bare ``~`` or a ``~/`` (or ``~\\``) prefix, and nothing else.
+
+    ``os.path.expanduser`` also maps ``~name`` to a user's home; on Windows it
+    does so without checking the user exists, so ``~draft.json`` would leave the
+    project root. An empty ``HOME`` leaves the path untouched rather than
+    rooting it at ``/``.
+    """
+    seps = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    if path != "~" and not any(path.startswith("~" + sep) for sep in seps):
+        return path
+    # POSIX expanduser maps an empty HOME to "/", which would root the path
+    # there; check the variable itself first. Windows reads USERPROFILE.
+    if os.name != "nt" and os.environ.get("HOME") == "":
+        return path
+    home = os.path.expanduser("~")
+    if not home or home == "~":
+        return path
+    return home + path[1:]
 
 
 def _node_row_is_api(row: Any) -> bool:

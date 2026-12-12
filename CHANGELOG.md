@@ -7,6 +7,19 @@ behaviour changes, even though that would be a major bump after 1.0 — while th
 project is pre-1.0, minor is the strongest signal available, so read it as
 "check the notes before upgrading".
 
+## Unreleased
+
+### Fixed
+
+- **`fetch_template` returns the path comfy-cli actually wrote.** comfy-cli
+  runs in the `COMFY_PROJECT` directory when one is set, so a relative
+  `out_path` was written there while the tool returned a path under the
+  server's own working directory, and `run_workflow` then read a missing or
+  stale file. `out_path` is now anchored once (a leading `~` or `~/`
+  expanded, relative paths joined to comfy-cli's working directory, `..` and
+  symlinks left for the filesystem to resolve), passed to `--out` as that
+  absolute path, and returned unchanged.
+
 ## 0.12.0
 
 A failing tool now tells the agent why. In 0.11.0 every tool failure reached
