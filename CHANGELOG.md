@@ -9,9 +9,9 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ## Unreleased
 
-- `server_info` now reports `comfy_bin`, the path of the `comfy` binary this
-  server runs, so an assistant with a shell can call the same comfy-cli
-  directly instead of searching for it.
+- `server_info` now reports `comfy_bin`, the absolute path of the `comfy`
+  binary this server runs, so an assistant debugging its setup can see which
+  comfy-cli install is in use instead of searching for it.
 
 ## 0.12.0
 
