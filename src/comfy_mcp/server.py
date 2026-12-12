@@ -764,7 +764,7 @@ def _comfy_env() -> dict[str, str]:
     # second failure mode.
     resolved = shutil.which(COMFY_BIN)
     if resolved:
-        bin_dir = os.path.dirname(os.path.abspath(resolved))
+        bin_dir = os.path.dirname(_absolute_keeping_links(resolved))
         # A directory whose own name contains `os.pathsep` cannot be expressed as
         # a PATH entry — the separator has no escape in either POSIX or Windows
         # PATH syntax, so writing it would split into fragments: the intended

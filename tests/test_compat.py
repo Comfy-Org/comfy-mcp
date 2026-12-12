@@ -1211,6 +1211,25 @@ def test_comfy_bin_keeps_symlink_dotdot_as_the_kernel_resolves_it(
     assert os.path.isabs(got) and os.path.samefile(got, want)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_comfy_bin_and_child_path_agree_through_symlink_dotdot(tmp_path, monkeypatch):
+    # Bare name found via a PATH entry `link/../bin`: the report and the
+    # child's PATH prepend must name the same install, or the spawn runs a
+    # different comfy than server_info says.
+    _exe(tmp_path / "bin" / "comfy")
+    want = _exe(tmp_path / "other" / "bin" / "comfy")
+    (tmp_path / "other" / "nested").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "other" / "nested")
+    monkeypatch.delenv("COMFY_PROJECT", raising=False)
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setenv("PATH", f"{tmp_path}/link/../bin")
+    monkeypatch.setattr(server, "COMFY_BIN", "comfy")
+    got = server._spawned_comfy_bin()
+    assert os.path.samefile(got, want)
+    first = server._comfy_env()["PATH"].split(os.pathsep)[0]
+    assert os.path.samefile(os.path.join(first, "comfy"), want)
+
+
 def test_comfy_bin_is_none_when_not_found(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(server, "COMFY_BIN", "comfy-missing")
