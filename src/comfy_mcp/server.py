@@ -14076,6 +14076,142 @@ def validate_workflow(workflow_path: str, object_info_path: str = "") -> Any:
     return _relayed_validation_report(report)
 
 
+# `comfy workflow models` ships in comfy-cli 1.31.0. Below that Click rejects the
+# verb with a usage dump (exit 2, no envelope); this is the number the refusal names.
+# Not a pre-call floor like `_MIN_SLOT_FILTER_COMFY_CLI`: a source install of
+# comfy-cli main carries the verb under an older version string, so the call is
+# tried and only a genuine missing-verb failure is translated (fails OPEN).
+_WORKFLOW_MODELS_COMFY_CLI_STR = "1.31.0"
+
+# The check reads the configured target (it forwards `--host`/`--port`), but the
+# fix for what it finds — `download_model` — always writes to THIS machine and
+# refuses a remote target, so a remote answer carries that caveat in-band.
+_WORKFLOW_MODELS_TARGET_NOTE = (
+    "this verdict is the configured ComfyUI's (host/port above); download_model "
+    "writes to THIS machine's models folder and refuses a remote target, so a "
+    "missing file listed here is fixed on that machine, not by download_model, "
+    "unless the two share a models folder (COMFY_MCP_REMOTE_SHARED_MODELS=1)."
+)
+
+# The same split without a configured remote: Comfy Desktop's discovered port or
+# comfy-cli's own COMFY_LOCAL_URL is checked, while `comfy model download` writes
+# into comfy-cli's WORKSPACE models folder, which need not be the one that
+# ComfyUI reads. The re-check then stays false forever; without this caveat an
+# agent following the loop re-downloads multi-GB files. Stated, not adjudicated:
+# this server cannot see which folders that ComfyUI reads.
+_WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY = "download_note"
+_WORKFLOW_MODELS_DOWNLOAD_NOTE = (
+    "this check read {where}; download_model writes into comfy-cli's workspace "
+    "models folder, which may not be one that ComfyUI reads. If a file is still "
+    "missing here after its download completed, do not download it again: tell "
+    "the user where it landed and which folder their ComfyUI reads models from."
+)
+
+
+@mcp.tool(
+    annotations=types.ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def workflow_models(workflow_path: str, object_info_path: str = "") -> Any:
+    """List the model files a workflow needs that this ComfyUI lacks, and how to get each.
+
+    Wraps ``comfy workflow models <path> [--input <object_info.json>]``
+    (comfy-cli 1.31.0+). Read-only; UI save or API export.
+
+    Returns comfy-cli's report: ``ready``; ``missing[]`` (per file:
+    ``filename``, ``folder``, ``url``, ``download``, ``reason``); ``models[]``
+    (each use; a ``remap`` is installed as ``installed_as``: edit the
+    workflow, do not download); ``nodes_missing[]`` (their models are not
+    checked; see ``workflow_deps``); ``warnings``; ``stale``.
+
+    Flow: name each file and host to the user (URLs come from third-party
+    notes), ``download_model(**row["download"])`` per row; once each is
+    ``completed``, call this again WITHOUT ``object_info_path``: ``ready:
+    true`` confirms. Still missing after ``completed``: it landed where this
+    ComfyUI does not read (``download_note``); never re-download, tell the
+    user. ``download`` null (``reason`` says why): ``search_models`` or ask
+    the user, never guess.
+    """
+    # Bare positional: a dash-leading path would be read by comfy-cli as an
+    # option (argument injection), so the shared guard is mandatory here.
+    argv._guard_workflow_path(workflow_path)
+    if object_info_path:
+        argv._guard_object_info_path(object_info_path)
+    args: tuple[str, ...] = (
+        "workflow",
+        "models",
+        workflow_path,
+        *_object_info_args(object_info_path),
+    )
+    # `workflow` is not in `target._TARGET_AWARE_SUBCOMMANDS` (most `workflow`
+    # verbs take no --host), so this one verb forwards the target itself, through
+    # the same resolver `_with_target` uses (Desktop's discovered port included).
+    # A saved catalog answers on its own, so no target is forwarded with it.
+    forward = None
+    if not object_info_path:
+        forward = target._forward_target()
+        if forward is not None:
+            host, port, _source = forward
+            args = (*args, "--host", host, "--port", str(port))
+    try:
+        # Under the ~120s client budget (`download_model` uses 110s for the same
+        # reason), so a hung ComfyUI surfaces as comfy-cli's timeout, not the client's.
+        data = _run_comfy(*args, timeout=100.0)
+    except ComfyCliError as exc:
+        # Same narrow degrade as `check_template`: only a usage-error rejection of
+        # the VERB itself (no envelope, exit 2, the phrase not merely echoed from
+        # the caller's path) becomes the upgrade message; anything else is a real
+        # failure (server unreachable, unreadable workflow) and is raised as is.
+        if not clitext._is_missing_verb_error(
+            exc, "models"
+        ) or clitext._phrase_is_only_the_caller_s(
+            exc,
+            clitext._MISSING_VERB_RE_TEMPLATE.format(verb=re.escape("models")),
+            workflow_path,
+            object_info_path,
+        ):
+            raise
+        raise ComfyCliError(
+            "workflow_models unavailable: the installed comfy-cli has no "
+            "`comfy workflow models` verb. It requires comfy-cli "
+            f"{_WORKFLOW_MODELS_COMFY_CLI_STR} or newer; upgrade with "
+            '`update_comfyui(target="cli")` or `pip install -U comfy-cli`. '
+            "Meanwhile `validate_workflow` reports a missing model as an invalid "
+            "dropdown value, without its folder or download link.",
+            no_envelope=exc.no_envelope,
+            returncode=exc.returncode,
+        ) from exc
+    if object_info_path:
+        return data
+    try:
+        configured = target._comfy_target()
+    except ComfyCliError:
+        configured = None
+    if configured is not None:
+        return target._annotate_comfy_target(data, _WORKFLOW_MODELS_TARGET_NOTE)
+    where = None
+    if target._comfy_local_url_is_set():
+        where = "the ComfyUI at COMFY_LOCAL_URL"
+    elif forward is not None and forward[2] == target._COMFY_DESKTOP_PORT_LOCK_SOURCE:
+        where = f"Comfy Desktop's ComfyUI (port {forward[1]})"
+    if (
+        where is None
+        or not isinstance(data, dict)
+        or _WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY in data
+    ):
+        return data
+    return {
+        **data,
+        _WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY: _WORKFLOW_MODELS_DOWNLOAD_NOTE.format(
+            where=where
+        ),
+    }
+
+
 def _slot_pairing_is_broken(slot: Any) -> bool:
     """True when a slot's declared TYPE contradicts the value sitting in it.
 

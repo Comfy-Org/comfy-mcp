@@ -561,12 +561,22 @@ def _forward_target() -> tuple[str, int, str] | None:
     explicit = _comfy_target()
     if explicit is not None:
         return explicit
-    if _comfy_local_url_set():
+    if _comfy_local_url_is_set():
         return None
     desktop_port = _discover_comfy_desktop_port()
     if desktop_port is None:
         return None
     return "127.0.0.1", desktop_port, _COMFY_DESKTOP_PORT_LOCK_SOURCE
+
+
+def _comfy_local_url_is_set() -> bool:
+    """Whether comfy-cli's own ``COMFY_LOCAL_URL`` is set — presence only, never parsed.
+
+    The one sanctioned read of comfy-cli's variable (``test_address_env_docs``):
+    the Desktop fallback stands down for it, and ``workflow_models`` names it as
+    the install its check read.
+    """
+    return bool(os.environ.get("COMFY_LOCAL_URL", "").strip())
 
 
 def _with_target(args: tuple[str, ...]) -> tuple[str, ...]:
@@ -729,17 +739,6 @@ def _reject_remote_restart() -> None:
     )
 
 
-def _comfy_local_url_set() -> bool:
-    """Whether comfy-cli's ``COMFY_LOCAL_URL`` is set — presence only, never parsed.
-
-    The variable is comfy-cli's (README, "who owns which address variable"), so
-    this server only asks whether the operator chose an address for comfy-cli,
-    never what it is. The single sanctioned read, shared by the Desktop
-    port-lock fallback and :func:`_reject_remote_node_install`.
-    """
-    return bool(os.environ.get("COMFY_LOCAL_URL", "").strip())
-
-
 def _reject_remote_node_install() -> None:
     """Refuse a LOCAL custom-node install while a REMOTE ComfyUI target is configured.
 
@@ -759,7 +758,7 @@ def _reject_remote_node_install() -> None:
     ``COMFY_LOCAL_URL`` is guarded too when neither variable above is set: it
     repoints the run tools with no target configured here and can name another
     machine. It is comfy-cli's variable, so only its PRESENCE is read
-    (:func:`_comfy_local_url_set`); like a loopback ``COMFYUI_URL``, a value this
+    (:func:`_comfy_local_url_is_set`); like a loopback ``COMFYUI_URL``, a value this
     server cannot place is refused rather than guessed at.
     """
     if (
@@ -771,7 +770,7 @@ def _reject_remote_node_install() -> None:
             return
         host, port, source = target
         endpoint = _format_target_endpoint(_redact_target_host(host), port)
-    elif _comfy_local_url_set():
+    elif _comfy_local_url_is_set():
         # comfy-cli's own variable: presence only, so the value is never echoed.
         source, endpoint = "COMFY_LOCAL_URL", "the address it names"
     else:
