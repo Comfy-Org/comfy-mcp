@@ -91,7 +91,9 @@ flows:
   `restart_comfyui`. `nodes(action="search")` only searches its selected
   `object_info` catalog; live is default. A `workflow_deps` key that is a repo URL rather
   than a registry id is NOT installable by `install_node`; hand those to the
-  USER. A missing MODEL is `download_model`.
+  USER. A missing MODEL: `workflow_models` lists each missing file; tell the
+  user the files and hosts, `download_model(**row["download"])` each (null
+  `download`: `search_models` or ask), then re-check live once `completed`.
 - Manage in-flight work with `job(action="queue")` (list jobs) and
   `job(action="cancel")`.
 - VRAM is shared with everything else on the machine. Before a heavy run,
@@ -158,7 +160,7 @@ flows:
   partner model on the user's OWN ComfyUI instead, use
   `emit_partner_workflow(model, out_path)` — it writes a runnable graph and
   spends nothing itself, but the `run_workflow` that executes it still needs
-  `confirm_spend=True`. It covers only `flux-2`, `flux-pro`, `kling-i2v`,
+  `confirm_spend=True`. It covers only `flux-2`, `flux-ultra`, `kling-i2v`,
   `nano-banana`, `seedance`; for any other model, run it locally via an
   existing `API`-tagged gallery template (`search_templates` ->
   `run_template`/`run_workflow`), or hosted via `partner_generate` — never

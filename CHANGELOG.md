@@ -30,6 +30,67 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   Every loopback bind also validates the `Host` and `Origin` headers, so a
   web page cannot reach the listener through DNS rebinding.
 
+## 0.12.0
+
+A failing tool now tells the agent why. In 0.11.0 every tool failure reached
+the client as the single line `Error executing tool <name>`, so an agent could
+not tell "ComfyUI is not installed" from "the workflow is invalid" and had
+nothing to act on. Minor rather than patch: the data tools gain an
+`outputSchema` and `structuredContent`, every tool now declares explicit
+`ToolAnnotations`, and consent prompts move to `InputRequiredResult` on the
+2026-07-28 protocol revision.
+
+The comfy-cli floor stays **>= 1.14.0**; `workflow_models` needs comfy-cli
+**>= 1.31.0** and says so on an older one.
+
+### Added
+
+- **`workflow_models`: a workflow's missing models, with how to get each.**
+  Wraps comfy-cli 1.31.0's `comfy workflow models`. Each missing file comes back
+  with its models folder and, when the workflow's own notes give an https link,
+  the exact `download_model` arguments, so an agent can fetch the files without
+  the user naming a path, then check again live: `ready: true` confirms ComfyUI
+  sees them. A check that read Comfy Desktop or `COMFY_LOCAL_URL` carries a
+  `download_note`: a file still missing after a completed download landed where
+  that ComfyUI does not read, so do not download it again.
+  Read-only; an older comfy-cli gets an upgrade message.
+- **Tool failures carry their reason to the client (#284, fixes #267).**
+  `ComfyCliError` is now a `ToolError`, so the message and hint comfy-cli
+  returned reach the agent instead of a bare `Error executing tool <name>`.
+- **Workflow validation errors keep their details (#319).** A rejected
+  workflow's `details.errors` and `details.node_errors` are included in the
+  error, so the agent can name the node and input to fix.
+- **`check_template` and `search_templates(runnable_only=True)` (#320).** Ask
+  whether this install can run a template before running it: `runnable`,
+  `missing-models` (with file names and download URLs), `api-required`, or
+  `unknown`. It checks model files only, not custom nodes or input values, so
+  validate with `local_check` before running.
+- **Inline output viewer for MCP Apps hosts (#311, #312).** `fetch_outputs`
+  and `preview_media` link a `ui://comfy-mcp/output-viewer` resource, so hosts
+  that support MCP Apps show inline images in the chat; audio and video are not
+  previewed there yet. Other hosts get the same text as before.
+- **`fetch_outputs` reports video and audio outputs (#315).** With
+  `inline_images=True` (default `False`), short audio is embedded and listed in
+  the media manifest within the same count and size budget as images; video and
+  large files come back as a path and size. A default call returns metadata
+  only.
+- **Structured results for the data tools (#314).** `job`, `fetch_outputs`,
+  `server_info`, `run_workflow`, `run_template`, `partner_generate`,
+  `download` and `download_model` publish an `outputSchema` and return
+  `structuredContent` that mirrors the text block. **Behaviour change:** a
+  payload that is not an object (a list, `null` or a scalar) is now wrapped
+  as `{"data": ...}` in the text block too, so a caller that parsed the old
+  bare value must read `data`. `fetch_outputs(inline_images=True)` also adds
+  a `media` manifest to `structuredContent` that the text block does not
+  carry; the manifest is absent when `url_only=True` or when no output
+  directory resolves.
+- **Explicit `ToolAnnotations` on every tool (#313).** Reads such as
+  `server_info` and `nodes` are marked read-only and non-destructive, so hosts
+  that confirm on the spec defaults stop prompting for them.
+- **Consent prompts work on MCP 2026-07-28 (#317).** That revision has no
+  server-to-client back-channel; spend and install gates now return an
+  `InputRequiredResult` and read the answer back. Older protocol versions keep
+  `ctx.elicit()`. Both fail closed.
 - **Comfy Desktop's port is discovered when nothing is configured.** Comfy
   Desktop picks its port per launch (it moves off 8000 when that is taken), so
   the hardcoded `127.0.0.1:8188` default was frequently the wrong ComfyUI. With
@@ -44,9 +105,32 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   `download_model`, `restart_comfyui` and `server_info` behave as they do for a
   plain local install. `COMFY_LOCAL_URL` is only checked for being set, never
   parsed.
+- **`list_workflow_slots` can answer for one node.** The new `node` parameter
+  forwards `comfy workflow slots --node`, which has existed engine-side since
+  comfy-cli 1.23.0 and was not reachable through this server. On a large graph
+  the unfiltered answer is most of what an agent spends its context on, which is
+  the first thing the reporter of
+  [#303](https://github.com/Comfy-Org/comfy-mcp/issues/303) asked for: "on
+  complex graph too much parameters occured as choice, waste of context". Takes
+  a node id or a subgraph instance id, and a subgraph instance brings every
+  `<id>/<inner>` slot inside it. On comfy-cli below 1.23.0 the call is refused
+  with the version named rather than answered unfiltered, because an agent that
+  believes the filter applied reads a whole graph's slots as one node's. An
+  unknown id is comfy-cli's own `workflow_slot_invalid`, which lists the ids
+  that do exist.
 
 ### Fixed
 
+- **`search_models` asks the configured ComfyUI, not the local machine
+  (#318).** `--host`/`--port` are forwarded to `comfy models`.
+- **Cancelling `job(action="wait")` stops the wait (#316)** instead of polling
+  for up to an hour on an abandoned thread.
+- **A source or editable comfy-cli install is no longer refused as too old
+  (#327).** Its unstamped `0.0.0` is treated as unknown, which fails open as
+  the floor documents.
+- **`emit_partner_workflow` names the aliases comfy-cli can emit (#221)**
+  (`flux-ultra`, not `flux-pro`), and `validate_workflow` documents its
+  `partner_nodes` / `spends_credits` cost signal.
 - **`search_models` worked everywhere except on a Comfy Desktop install.** The
   verbs that take `--host`/`--port` forward a discovered Desktop port the same
   way they forward a configured remote, but `search_models`' version-skew retry
@@ -60,6 +144,43 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   configured remote, for an operator-set `COMFY_LOCAL_URL` (which still stands
   the fallback down), or for an install with no target at all, where no `--host`
   is sent and a usage error naming it is still a real failure.
+- **Three capability claims named the release that does NOT have the feature.**
+  `search_templates(runnable_only=True)` told a caller its `--runnable` filter
+  "landed after comfy-cli 1.26.0", the `search_models` remote refusal said
+  `--host` "ships in a comfy-cli newer than v1.26.0", and the `search_models`
+  docstring dated token-AND search to "newer than v1.15.0". All three were true
+  when written — the first two had no release at all to point at — and all three
+  made the reader derive the number that matters. comfy-cli **1.27.0** shipped
+  both flags on 2026-11-18 ([#878](https://github.com/Comfy-Org/comfy-cli/pull/878),
+  [#876](https://github.com/Comfy-Org/comfy-cli/pull/876)) and token search has
+  been in **1.16.0** since 2026-08-10
+  ([#684](https://github.com/Comfy-Org/comfy-cli/pull/684)), so each site now
+  names its release, the two degrades name a `pip install --upgrade` bound you
+  can act on, and the floors are constants
+  (`_MIN_RUNNABLE_COMFY_CLI_STR`, `_MIN_MODELS_HOST_COMFY_CLI_STR`) beside
+  `_MIN_WATCH_COMFY_CLI_STR` and `_MIN_BILLING_COMFY_CLI_STR`. The existing
+  hedge guard only failed a claim at or below the **server-wide** floor, so it
+  passed all three; it now fails *any* hedged comfy-cli version, across
+  `server.py`, `target.py` and the README, and sees the shape that hid two of
+  them (a clause between "landed" and "after"), on whole words only so a verb
+  inside a longer word cannot fail CI on prose that hedges nothing. Two contract
+  tests ask the real binary whether the flags are there, because a mocked
+  `NoSuchOption` proves the message's wording and never its version. The
+  token-search floor has no degrade to live in -- that path fails soft, with a
+  narrower match and no error -- so its constant is pinned to the `search_models`
+  docstring by a test instead, which is what keeps the number in one place.
+- **`billing_status` described a comfy-cli that stopped existing in August.**
+  0.11.0 said in five places — these release notes, the tool docstring, the
+  README tool table, a code comment and a test — that no tagged comfy-cli
+  release had `comfy cloud status` yet, and that its `unsupported: true`
+  degrade was therefore "the common result today". The verb shipped in
+  comfy-cli **1.17.0 on 2026-08-22**, nine releases before 0.11.0 went out,
+  so on any install at or above **1.17.0** the degrade is unreachable
+  and the message asking the user to upgrade could reach only installs
+  still below comfy-cli **1.17.0**. The degrade now names the floor it is about — comfy-cli
+  1.17.0 — the way `job(action="watch")` names 1.16.0, and a scheduled
+  contract test asserts the real binary still has the verb, so the claim
+  cannot go stale again without something failing.
 
 ### Changed
 
@@ -98,63 +219,6 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   [comfy-cli#1158](https://github.com/Comfy-Org/comfy-cli/pull/1158), whose
   absence leaves `comfy download`'s own default shadowing its project-aware
   resolver.
-
-### Added
-
-- **`list_workflow_slots` can answer for one node.** The new `node` parameter
-  forwards `comfy workflow slots --node`, which has existed engine-side since
-  comfy-cli 1.23.0 and was not reachable through this server. On a large graph
-  the unfiltered answer is most of what an agent spends its context on, which is
-  the first thing the reporter of
-  [#303](https://github.com/Comfy-Org/comfy-mcp/issues/303) asked for: "on
-  complex graph too much parameters occured as choice, waste of context". Takes
-  a node id or a subgraph instance id, and a subgraph instance brings every
-  `<id>/<inner>` slot inside it. On comfy-cli below 1.23.0 the call is refused
-  with the version named rather than answered unfiltered, because an agent that
-  believes the filter applied reads a whole graph's slots as one node's. An
-  unknown id is comfy-cli's own `workflow_slot_invalid`, which lists the ids
-  that do exist.
-
-### Fixed
-
-- **Three capability claims named the release that does NOT have the feature.**
-  `search_templates(runnable_only=True)` told a caller its `--runnable` filter
-  "landed after comfy-cli 1.26.0", the `search_models` remote refusal said
-  `--host` "ships in a comfy-cli newer than v1.26.0", and the `search_models`
-  docstring dated token-AND search to "newer than v1.15.0". All three were true
-  when written — the first two had no release at all to point at — and all three
-  made the reader derive the number that matters. comfy-cli **1.27.0** shipped
-  both flags on 2026-11-18 ([#878](https://github.com/Comfy-Org/comfy-cli/pull/878),
-  [#876](https://github.com/Comfy-Org/comfy-cli/pull/876)) and token search has
-  been in **1.16.0** since 2026-08-10
-  ([#684](https://github.com/Comfy-Org/comfy-cli/pull/684)), so each site now
-  names its release, the two degrades name a `pip install --upgrade` bound you
-  can act on, and the floors are constants
-  (`_MIN_RUNNABLE_COMFY_CLI_STR`, `_MIN_MODELS_HOST_COMFY_CLI_STR`) beside
-  `_MIN_WATCH_COMFY_CLI_STR` and `_MIN_BILLING_COMFY_CLI_STR`. The existing
-  hedge guard only failed a claim at or below the **server-wide** floor, so it
-  passed all three; it now fails *any* hedged comfy-cli version, across
-  `server.py`, `target.py` and the README, and sees the shape that hid two of
-  them (a clause between "landed" and "after"), on whole words only so a verb
-  inside a longer word cannot fail CI on prose that hedges nothing. Two contract
-  tests ask the real binary whether the flags are there, because a mocked
-  `NoSuchOption` proves the message's wording and never its version. The
-  token-search floor has no degrade to live in -- that path fails soft, with a
-  narrower match and no error -- so its constant is pinned to the `search_models`
-  docstring by a test instead, which is what keeps the number in one place.
-
-- **`billing_status` described a comfy-cli that stopped existing in August.**
-  0.11.0 said in five places — these release notes, the tool docstring, the
-  README tool table, a code comment and a test — that no tagged comfy-cli
-  release had `comfy cloud status` yet, and that its `unsupported: true`
-  degrade was therefore "the common result today". The verb shipped in
-  comfy-cli **1.17.0 on 2026-08-22**, nine releases before 0.11.0 went out,
-  so on any install at or above **1.17.0** the degrade is unreachable
-  and the message asking the user to upgrade reached only users who were
-  already current. The degrade now names the floor it is about — comfy-cli
-  1.17.0 — the way `job(action="watch")` names 1.16.0, and a scheduled
-  contract test asserts the real binary still has the verb, so the claim
-  cannot go stale again without something failing.
 
 ## 0.11.0
 

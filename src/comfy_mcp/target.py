@@ -546,12 +546,22 @@ def _forward_target() -> tuple[str, int, str] | None:
     explicit = _comfy_target()
     if explicit is not None:
         return explicit
-    if os.environ.get("COMFY_LOCAL_URL", "").strip():
+    if _comfy_local_url_is_set():
         return None
     desktop_port = _discover_comfy_desktop_port()
     if desktop_port is None:
         return None
     return "127.0.0.1", desktop_port, _COMFY_DESKTOP_PORT_LOCK_SOURCE
+
+
+def _comfy_local_url_is_set() -> bool:
+    """Whether comfy-cli's own ``COMFY_LOCAL_URL`` is set — presence only, never parsed.
+
+    The one sanctioned read of comfy-cli's variable (``test_address_env_docs``):
+    the Desktop fallback stands down for it, and ``workflow_models`` names it as
+    the install its check read.
+    """
+    return bool(os.environ.get("COMFY_LOCAL_URL", "").strip())
 
 
 def _with_target(args: tuple[str, ...]) -> tuple[str, ...]:
