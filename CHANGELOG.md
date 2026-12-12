@@ -17,10 +17,20 @@ nothing to act on. Minor rather than patch: the data tools gain an
 `ToolAnnotations`, and consent prompts move to `InputRequiredResult` on the
 2026-07-28 protocol revision.
 
-The comfy-cli floor stays **>= 1.14.0**.
+The comfy-cli floor stays **>= 1.14.0**; `workflow_models` needs comfy-cli
+**>= 1.31.0** and says so on an older one.
 
 ### Added
 
+- **`workflow_models`: a workflow's missing models, with how to get each.**
+  Wraps comfy-cli 1.31.0's `comfy workflow models`. Each missing file comes back
+  with its models folder and, when the workflow's own notes give an https link,
+  the exact `download_model` arguments, so an agent can fetch the files without
+  the user naming a path, then check again live: `ready: true` confirms ComfyUI
+  sees them. A check that read Comfy Desktop or `COMFY_LOCAL_URL` carries a
+  `download_note`: a file still missing after a completed download landed where
+  that ComfyUI does not read, so do not download it again.
+  Read-only; an older comfy-cli gets an upgrade message.
 - **Tool failures carry their reason to the client (#284, fixes #267).**
   `ComfyCliError` is now a `ToolError`, so the message and hint comfy-cli
   returned reach the agent instead of a bare `Error executing tool <name>`.
@@ -50,7 +60,7 @@ The comfy-cli floor stays **>= 1.14.0**.
   a `media` manifest to `structuredContent` that the text block does not
   carry; the manifest is absent when `url_only=True` or when no output
   directory resolves.
-- **Explicit `ToolAnnotations` on all 42 tools (#313).** Reads such as
+- **Explicit `ToolAnnotations` on every tool (#313).** Reads such as
   `server_info` and `nodes` are marked read-only and non-destructive, so hosts
   that confirm on the spec defaults stop prompting for them.
 - **Consent prompts work on MCP 2026-07-28 (#317).** That revision has no
