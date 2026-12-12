@@ -1192,6 +1192,25 @@ def test_comfy_bin_from_a_relative_path_entry_is_absolute(tmp_path, monkeypatch)
     assert got == str(want) and os.path.isabs(got)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+def test_comfy_bin_keeps_symlink_dotdot_as_the_kernel_resolves_it(
+    tmp_path, monkeypatch
+):
+    # `link/..` is the parent of the link's TARGET to the kernel, so the spawn
+    # runs other/bin/comfy; a lexical abspath would report tmp/bin/comfy, a
+    # different install.
+    _exe(tmp_path / "bin" / "comfy")
+    want = _exe(tmp_path / "other" / "bin" / "comfy")
+    (tmp_path / "other" / "nested").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "other" / "nested")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("COMFY_PROJECT", raising=False)
+    monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
+    monkeypatch.setattr(server, "COMFY_BIN", "link/../bin/comfy")
+    got = server._spawned_comfy_bin()
+    assert os.path.isabs(got) and os.path.samefile(got, want)
+
+
 def test_comfy_bin_is_none_when_not_found(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(server, "COMFY_BIN", "comfy-missing")

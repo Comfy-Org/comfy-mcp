@@ -874,7 +874,22 @@ def _spawned_comfy_bin() -> str | None:
     if os.path.dirname(COMFY_BIN) and not os.path.isabs(COMFY_BIN):
         candidate = os.path.join(root or os.getcwd(), COMFY_BIN)
     resolved = shutil.which(candidate)
-    return os.path.abspath(resolved) if resolved else None
+    return _absolute_keeping_links(resolved) if resolved else None
+
+
+def _absolute_keeping_links(path: str) -> str:
+    """``path`` made absolute WITHOUT lexically collapsing ``..``.
+
+    ``os.path.abspath`` turns ``link/../bin`` into ``bin``, but the kernel takes
+    ``..`` from the link's target, so the two can name different files. Only
+    ``.`` and repeated separators are dropped, which never changes the file.
+    Windows resolves ``..`` lexically itself, so ``abspath`` is right there.
+    """
+    if os.name == "nt":
+        return os.path.abspath(path)
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    return os.sep + os.sep.join(p for p in path.split(os.sep) if p not in ("", "."))
 
 
 def _comfy_bin_candidates() -> list[str]:
