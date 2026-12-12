@@ -160,7 +160,11 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # `workspace.exists` (comfy-cli 1.14.0 omits it) proves nothing. Asking first
 # whether the user has an install brought the offer back (1 of 2); the shipped
 # wording, 0 of 2. It measures 16,966.
-_BUDGET_TOKENS = 16_975
+# 16,975 -> 17,030 for third review: COMFY_LOCAL_URL yields no `comfy_target`, so
+# a stopped server it names read as "not installed" and drew `comfy install` of a
+# second ComfyUI. `server_info` now reports `comfy_local_url` and the rule checks
+# it; "always LOCAL" dropped for `server.url`. It measures 17,004; same step.
+_BUDGET_TOKENS = 17_030
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
