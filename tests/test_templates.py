@@ -652,7 +652,27 @@ def test_fetch_template_expands_home(monkeypatch, patched_run, tmp_path):
 
     result = server.fetch_template("flux_dev", "~/flux.json", check_local=False)
 
-    assert result["path"] == os.path.join(str(tmp_path), "flux.json")
+    # _expand_home keeps the caller's separator, so expect "/" on every OS.
+    assert result["path"] == str(tmp_path) + "/flux.json"
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX HOME semantics")
+def test_fetch_template_empty_home_keeps_project_anchor(
+    monkeypatch, patched_run, tmp_path
+):
+    """An empty POSIX HOME makes expanduser("~") return "/", which would turn
+    `~/flux.json` into `//flux.json` and drop the project root. The `~/` prefix
+    stays a literal relative name under the project root instead."""
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "~/flux.json", check_local=False)
+
+    assert os.path.realpath(result["path"]) == os.path.join(
+        os.path.realpath(str(tmp_path)), "~", "flux.json"
+    )
     assert calls[0]["cmd"][-1] == result["path"]
 
 
