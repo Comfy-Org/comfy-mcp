@@ -17,6 +17,9 @@ gate later would be a regression, not a tightening.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import subprocess
+import time
 
 import pytest
 
@@ -148,3 +151,137 @@ def test_widget_free_workflow_tools_stay_usable_below_the_floor(
     call("/tmp/f.json")
 
     assert calls, "the call still reached comfy-cli"
+
+
+# --- Cold probe: the gate must run `comfy --version` OFF the event loop -------
+
+# Long enough that a stalled loop misses a dozen turns, short enough not to
+# dominate the suite.
+_COLD_PROBE_DELAY_S = 0.40
+_TICK_S = 0.02
+# A loop that kept running through a 0.4 s probe completes ~20 turns; one that
+# the probe blocked completes 0. Five sits far from both, so a loaded CI box
+# cannot flake this into a failure.
+_MIN_TICKS = 5
+
+
+def _make_version_cold(monkeypatch, stdout: str) -> None:
+    """Undo the autouse warm memo and make the ``comfy --version`` probe slow.
+
+    ``_skip_version_guard`` latches ``_version_checked`` for every test, which
+    is exactly the state in which the gate CANNOT block — it never spawns. The
+    defect only exists on the cold path, so the memo is reset here and the spawn
+    is made to sleep: a lost ``asyncio.to_thread`` then shows up as a stalled
+    loop rather than as a scheduling accident.
+    """
+    monkeypatch.setattr(server, "_version_checked", False)
+    monkeypatch.setattr(server, "_comfy_cli_version", None)
+    monkeypatch.setattr(server, "_version_probe_starts", 0)
+    monkeypatch.setattr(server, "_version_probe_refusal", None)
+
+    def slow_version() -> subprocess.CompletedProcess[str]:
+        time.sleep(_COLD_PROBE_DELAY_S)
+        return subprocess.CompletedProcess(
+            args=[server.COMFY_BIN, "--version"],
+            returncode=0,
+            stdout=stdout,
+            stderr="",
+        )
+
+    monkeypatch.setattr(server, "_spawn_comfy_version", slow_version)
+
+
+def _stub_the_run(monkeypatch) -> None:
+    """Let the call past the gate without spawning the actual run.
+
+    Both wait branches are stubbed because which one runs is the parameter the
+    caller varies: ``wait=False`` goes through ``asyncio.to_thread(_run_comfy)``
+    and ``wait=True`` through ``_run_comfy_streaming``.
+    """
+
+    def fake_run_comfy(*args: object, **kwargs: object) -> dict[str, bool]:
+        return {"ok": True}
+
+    async def fake_streaming(*args: object, **kwargs: object) -> dict[str, bool]:
+        return {"ok": True}
+
+    monkeypatch.setattr(server, "_run_comfy", fake_run_comfy)
+    monkeypatch.setattr(server, "_run_comfy_streaming", fake_streaming)
+
+
+class _LoopWatch:
+    """Count event-loop turns, and let the wrapped call's exception through.
+
+    An inline ticker would be cancelled only on a clean exit, and the stale
+    case is exactly the one that raises — so the count has to survive the
+    refusal, which is what putting it on a context manager buys.
+    """
+
+    def __init__(self) -> None:
+        self.ticks = 0
+        self._task: asyncio.Task[None] | None = None
+
+    async def _tick(self) -> None:
+        while True:
+            await asyncio.sleep(_TICK_S)
+            self.ticks += 1
+
+    async def __aenter__(self) -> _LoopWatch:
+        self._task = asyncio.create_task(self._tick())
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        assert self._task is not None
+        self._task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._task
+
+
+async def _run_under_watch(watch: _LoopWatch, path: str, *, wait: bool) -> None:
+    async with watch:
+        await server.run_workflow(path, wait=wait)
+
+
+@pytest.mark.parametrize("wait", [True, False], ids=["wait", "submit"])
+def test_a_cold_probe_does_not_stall_the_event_loop(wait, monkeypatch, tmp_path):
+    """``run_workflow`` is async; its gate must not spawn on the loop.
+
+    The gate is synchronous and runs ``comfy --version`` whenever the version
+    memo is cold, so an un-off-loaded call froze every other request for up to
+    ``_VERSION_PROBE_TIMEOUT_S``. Both wait modes are pinned because the gate
+    sits ABOVE the branch that chooses them.
+    """
+    workflow = tmp_path / "f.json"
+    workflow.write_text("{}", encoding="utf-8")
+    _make_version_cold(monkeypatch, "comfy-cli 1.30.0")
+    _stub_the_run(monkeypatch)
+
+    watch = _LoopWatch()
+    asyncio.run(_run_under_watch(watch, str(workflow), wait=wait))
+
+    assert watch.ticks >= _MIN_TICKS, (
+        f"the event loop advanced only {watch.ticks} times while a "
+        f"{_COLD_PROBE_DELAY_S}s cold version probe ran"
+    )
+
+
+@pytest.mark.parametrize("wait", [True, False], ids=["wait", "submit"])
+def test_a_cold_probe_still_refuses_and_stays_off_the_loop(wait, monkeypatch, tmp_path):
+    """A stale verdict must arrive promptly, from a thread, and still refuse.
+
+    Off-loading a refusal is not enough on its own: a gate that stopped
+    deciding (swallowed across the thread hop, say) would keep the loop
+    responsive and ship the misread prompt anyway.
+    """
+    workflow = tmp_path / "f.json"
+    workflow.write_text("{}", encoding="utf-8")
+    _make_version_cold(monkeypatch, "comfy-cli 1.29.0")
+    _stub_the_run(monkeypatch)
+
+    watch = _LoopWatch()
+    with pytest.raises(server.ComfyCliError, match="1.30.0"):
+        asyncio.run(_run_under_watch(watch, str(workflow), wait=wait))
+
+    assert watch.ticks >= _MIN_TICKS, (
+        f"the event loop advanced only {watch.ticks} times before a cold probe refused"
+    )

@@ -4411,7 +4411,13 @@ async def run_workflow(
     # that verbatim), so this is input hygiene, not injection defense — see
     # `argv._reject_option_like`.
     argv._guard_workflow_path(workflow_path)
-    _reject_stale_workflow_reader()
+    # Off the event loop, like the gate `job(action="watch")` runs: a COLD
+    # version memo makes the gate spawn `comfy --version`, and running that on
+    # the loop would stall every other request for the probe's whole timeout.
+    # Placed before the branch below, so it covers BOTH — `wait=False`'s submit
+    # and `wait=True`'s stream — rather than only the one that happens to
+    # await first.
+    await asyncio.to_thread(_reject_stale_workflow_reader)
     if not workflow_path.strip():
         # Before the consent gate below, deliberately: an empty path cannot
         # possibly spend, and comfy-cli will reject it anyway, so raising a
@@ -14356,8 +14362,8 @@ _SLOT_FILTER_VERSION_ERROR = (
     f"{_MIN_SLOT_FILTER_COMFY_CLI_STR} or newer: `comfy workflow slots` has no "
     f"`--node` option before {_MIN_SLOT_FILTER_COMFY_CLI_STR}, and passing one "
     "makes Click print usage instead of a payload. Upgrade with `pip install "
-    "-U comfy-cli`, or call list_workflow_slots without `node` and filter the "
-    "rows by their `address` prefix."
+    f"-U comfy-cli`; workflow reads need {_MIN_WORKFLOW_COMFY_CLI_STR} or newer "
+    "anyway, so calling without `node` does not work on this version either."
 )
 
 
