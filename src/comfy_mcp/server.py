@@ -13826,6 +13826,15 @@ async def download_model(
             relative_path = f"models/{model_type}"
             args = _model_download_args(url, relative_path, filename, None)
             legacy_type = True
+            if deadline is not None:
+                # One end-to-end budget: the rejected submit's time is spent.
+                submit_timeout = min(submit_timeout, deadline - time.monotonic())
+                if submit_timeout <= 0:
+                    raise ComfyCliError(
+                        "download_model: timeout_seconds ran out before the "
+                        "models/<type> retry for an older comfy-cli; nothing was "
+                        "downloaded, call again"
+                    ) from exc
             submitted = await asyncio.to_thread(
                 _run_comfy, *args, "--background", timeout=submit_timeout
             )
@@ -13861,13 +13870,14 @@ async def download_model(
         # `_legacy_foreground_download` so it can be deleted as one function once
         # this repo's comfy-cli floor rises past that release, rather than being
         # excavated out of the middle of this tool.
-        return await _legacy_foreground_download(
+        legacy = await _legacy_foreground_download(
             args,
             deadline=deadline,
             relative_path=relative_path,
             filename=filename,
             submit_exc=exc,
         )
+        return _with_model_type_note(legacy) if legacy_type else legacy
     # Validate the handle on BOTH paths. `wait=False` hands the envelope straight
     # to the caller, so a malformed or version-skewed one would otherwise leave a
     # transfer running detached behind a payload with nothing to poll or cancel

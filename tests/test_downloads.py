@@ -3014,3 +3014,49 @@ def test_any_other_failure_is_not_retried(patched_run, monkeypatch):
     with pytest.raises(server.ComfyCliError):
         _download_model("https://e.x/a.pth", model_type="loras", wait=False)
     assert len(calls) == 1
+
+
+def test_the_legacy_type_retry_spends_the_same_budget(patched_run, monkeypatch):
+    """The rejected `--type` submit's time comes out of `timeout_seconds`."""
+    monkeypatch.setattr(server.target, "_forward_target", lambda: None)
+    refused = envelope(
+        ok=False,
+        data=None,
+        error={"code": "model_download_option_conflict", "message": "x"},
+    )
+    calls = patched_run(
+        replies=[CliReply(refused, returncode=1), envelope(data=_submit())]
+    )
+    # 50s pass during the rejected submit (the clock reads 0 until it spawned).
+    monkeypatch.setattr(server.time, "monotonic", lambda: 50.0 if calls else 0.0)
+
+    with pytest.raises(server.ComfyCliError, match="ran out"):
+        _download_model("https://e.x/a.pth", model_type="loras", timeout_seconds=10)
+    assert len(calls) == 1
+
+
+def test_the_foreground_fallback_keeps_the_model_type_note(patched_run, monkeypatch):
+    """`--type` refused, then `--background` refused: the foreground result still says where it went."""
+    monkeypatch.setattr(server.target, "_forward_target", lambda: None)
+    refused = envelope(
+        ok=False,
+        data=None,
+        error={"code": "model_download_option_conflict", "message": "x"},
+    )
+
+    async def fake_legacy(args, **_kw):
+        return {"background_unsupported": True, "args": args}
+
+    monkeypatch.setattr(server, "_legacy_foreground_download", fake_legacy)
+    patched_run(
+        replies=[
+            CliReply(refused, returncode=1),
+            CliReply("", returncode=2, stderr=NO_SUCH_OPTION_STDERR),
+        ]
+    )
+
+    result = _download_model("https://e.x/a.pth", model_type="loras", wait=False)
+
+    assert result["background_unsupported"] is True
+    assert "--relative-path" in result["args"]
+    assert "1.32.0" in result["model_type_note"]
