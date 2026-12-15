@@ -146,7 +146,26 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # caveats, so it measures 16,793: the budget keeps the same ~25-token step above
 # that measurement as the previous bump, so the next growth is still a decision.
 #
-# 16,825 -> 16,925 when `run_workflow`'s `confirm_spend` regained the
+# 16,825 -> 16,890 for one `server_info` paragraph: no tool here installs ComfyUI,
+# so on `workspace_not_found` the agent hands `comfy install` to the user. Without
+# it, a shell-less agent offered "I'll install it" in 4 of 4 runs; with this exact
+# wording, 0 of 3. It measures 16,866; same ~25-token step above that.
+#
+# 16,890 -> 16,975 for review of that paragraph: only conclude "not installed"
+# when nothing is running and no remote target is set, name COMFY_BIN and
+# `comfy set-default`, ask before an agent with a shell runs the install, and
+# document `warnings`. "Run it ... only if the user agrees" brought the false
+# offer back (1 of 2); this wording, 0 of 2. It measures 16,951; same step.
+# Second review, no bump: `server.running` (the real nesting), and an absent
+# `workspace.exists` (comfy-cli 1.14.0 omits it) proves nothing. Asking first
+# whether the user has an install brought the offer back (1 of 2); the shipped
+# wording, 0 of 2. It measures 16,966.
+# 16,975 -> 17,030 for third review: COMFY_LOCAL_URL yields no `comfy_target`, so
+# a stopped server it names read as "not installed" and drew `comfy install` of a
+# second ComfyUI. `server_info` now reports `comfy_local_url` and the rule checks
+# it; "always LOCAL" dropped for `server.url`. It measures 17,004; same step.
+#
+# 17,030 -> 17,130 when `run_workflow`'s `confirm_spend` regained the
 # spend-agreement requirement (comfy-mcp#322). On a client that cannot elicit,
 # `_resolve_optin_spend_consent` returns True with no prompt, so the caller's flag
 # is the only consent that exists. "Set True ONLY when the user has actually
@@ -154,11 +173,11 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # exactly the path where nobody is asked; `run_template` and `partner_generate`
 # already carry the same line, and comfy-mcp#300 is the record of an agent passing
 # the flag prophylactically because the description had invited it. Merged onto
-# `main` after 0.12.0 this tree measures 16,830. The step is 100 rather than 25
+# `main` after the server_info paragraphs this tree measures 17,035. The step is 100 rather than 25
 # because a 25-token step was consumed inside two days twice in a row on `main`;
 # 100 leaves ~95 tokens, about one parameter description. The next growth is
 # still a decision.
-_BUDGET_TOKENS = 16_925
+_BUDGET_TOKENS = 17_130
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

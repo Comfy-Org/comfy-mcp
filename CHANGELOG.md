@@ -9,6 +9,12 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ## Unreleased
 
+### Added
+
+- `server_info` now reports `comfy_bin`, the absolute path of the `comfy`
+  binary this server runs, so an assistant debugging its setup can see which
+  comfy-cli install is in use instead of searching for it.
+
 ### Changed
 
 - **`run_workflow` asks about credits when the ENGINE says there is something
@@ -152,6 +158,25 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   and `runnable_only` are applied inside comfy-cli's `templates ls`, so the
   same widening is still reachable through them; closing that needs a second
   `templates ls` call per search and is not done. Found by @skishore23 in #221.
+
+- **A Streamable HTTP transport, off by default.** `comfy-mcp` has only ever
+  served stdio, which requires each client to spawn its own copy — so a server
+  already running next to ComfyUI, in the same container or on another machine,
+  had nothing to connect to. Set `COMFY_MCP_TRANSPORT=http` (or
+  `streamable-http`) to serve Streamable HTTP instead, with `COMFY_MCP_HOST` and
+  `COMFY_MCP_PORT` for the listener (default `127.0.0.1:8765`, clear of
+  ComfyUI Desktop's 8000 and ComfyUI's 8188). It serves one session at a
+  time; a second client gets 503 until the first ends or idles out (10 min). Unset, everything behaves exactly as
+  before. **The bind is loopback by default and a non-loopback address is
+  refused** unless `COMFY_MCP_ALLOW_REMOTE_BIND=1` is also set: this server has
+  no authentication and neither does the ComfyUI it drives, so binding it wide
+  publishes arbitrary workflow execution and file access under ComfyUI's
+  directories to anything that can reach the host. An unrecognized transport, a
+  bad port, or a non-loopback bind without the opt-in each fail at startup with
+  a message naming the variable, rather than falling back to stdio and leaving
+  nothing listening on the port you expected.
+  Every loopback bind also validates the `Host` and `Origin` headers, so a
+  web page cannot reach the listener through DNS rebinding.
 
 - **The "upgrade comfy-cli" messages work again on comfy-cli 1.25.0 and newer.**
   From 1.25.0 comfy-cli reports an unknown verb or option as a `usage_error`
