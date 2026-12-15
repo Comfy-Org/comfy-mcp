@@ -2265,7 +2265,11 @@ def _unwrap_envelope(
         # validate`) put that report in `data` and set `ok` to the verdict. See
         # `ComfyCliError.data`.
         raise ComfyCliError(
-            text, code=code, returncode=returncode, data=envelope.get("data")
+            text,
+            code=code,
+            returncode=returncode,
+            data=envelope.get("data"),
+            envelope_message=message,
         )
     return envelope.get("data")
 

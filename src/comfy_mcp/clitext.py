@@ -541,6 +541,47 @@ def _plain_message(result: Any) -> str:
 # dispatching to any command body. Typer inherits it.
 _CLICK_USAGE_ERROR_EXIT = 2
 
+# The `error.code` comfy-cli 1.25.0 and later put on the envelope it emits for a
+# Click usage error (`cmdline._emit_usage_error_envelope`). From that release an
+# unknown verb or option no longer arrives as a bare Click dump: it arrives as
+# `{"ok": false, "error": {"code": "usage_error", "message": "No such command
+# 'models'."}}` with exit 2. comfy-cli emits this code from its top-level
+# Click `UsageError` handler, so it is the same provenance signal `no_envelope`
+# gives for older releases. It is not proof on its own: a `UsageError` raised
+# inside a command body also exits 2 and may carry the same code. That is why
+# the detectors still require the exact phrase naming the verb or option, and
+# read it from the envelope's own `error.message` only (see
+# `_parser_rejection_text`), never from the rendered `comfy <argv> failed`
+# sentence, whose argv echoes caller values.
+_USAGE_ERROR_ENVELOPE_CODE = "usage_error"
+
+
+def _is_parser_rejection(exc: ComfyCliError) -> bool:
+    """Did comfy-cli's argument parser reject the command line (exit 2)?
+
+    Either no envelope at all (comfy-cli before 1.25.0: Click's bare usage dump)
+    or comfy-cli's own ``usage_error`` envelope (1.25.0 onward).
+    """
+    if exc.returncode != _CLICK_USAGE_ERROR_EXIT:
+        return False
+    return exc.no_envelope or exc.code == _USAGE_ERROR_ENVELOPE_CODE
+
+
+def _parser_rejection_text(exc: ComfyCliError) -> str:
+    """The text a missing verb/option phrase may be matched in.
+
+    For comfy-cli's ``usage_error`` envelope, only the envelope's own
+    ``error.message``. ``str(exc)`` is ``comfy <argv> failed [usage_error]: ...``
+    and the argv carries every caller value, so a value ending in "No such
+    option" placed just before a flag this server appends (``--background``)
+    would otherwise forge the phrase across the join. The bare Click dump of an
+    older comfy-cli has no such prefix and is matched whole, as before.
+    """
+    if not exc.no_envelope:
+        return exc.envelope_message or ""
+    return str(exc)
+
+
 # Click/Typer's "No such command '<verb>'." usage error, made robust to the ways
 # that text arrives mangled. `\s+` between the words (not a literal space)
 # because rich renders Typer errors inside a bordered panel and wraps them at the
@@ -589,7 +630,10 @@ def _is_missing_verb_error(exc: ComfyCliError, verb: str) -> bool:
     NOTHING is broken: a false positive here silently buries a real failure.
     Two independent conditions must both hold.
 
-    ``exc.no_envelope`` — comfy-cli emitted no envelope at all. An envelope, even
+    ``exc.no_envelope`` — comfy-cli emitted no envelope at all, or (comfy-cli
+    1.25.0 onward) the only envelope is its own ``usage_error`` one, whose
+    ``error.message`` alone is then matched (see :func:`_is_parser_rejection`
+    and :func:`_parser_rejection_text`). Any other envelope, even
     a codeless one, means comfy-cli *recognized* the verb, ran it, and reported
     why it failed. A missing verb never gets that far: Click aborts with a usage
     error before any envelope is emitted, so the failure can only reach us via
@@ -635,10 +679,10 @@ def _is_missing_verb_error(exc: ComfyCliError, verb: str) -> bool:
     anywhere in the message would fold in the same relayed stderr the first
     condition exists to exclude.
     """
-    if not exc.no_envelope or exc.returncode != _CLICK_USAGE_ERROR_EXIT:
+    if not _is_parser_rejection(exc):
         return False
     pattern = _MISSING_VERB_RE_TEMPLATE.format(verb=re.escape(verb))
-    normalized = _normalize_cli_text(str(exc))
+    normalized = _normalize_cli_text(_parser_rejection_text(exc))
     return re.search(pattern, normalized, re.IGNORECASE) is not None
 
 
@@ -671,10 +715,10 @@ def _is_missing_option_error(exc: ComfyCliError, option: str) -> bool:
     then appear itself, ending at a real delimiter, so ``--background`` does not
     match a longer ``--background-worker``.
     """
-    if not exc.no_envelope or exc.returncode != _CLICK_USAGE_ERROR_EXIT:
+    if not _is_parser_rejection(exc):
         return False
     pattern = _MISSING_OPTION_RE_TEMPLATE.format(option=re.escape(option))
-    normalized = _normalize_cli_text(str(exc))
+    normalized = _normalize_cli_text(_parser_rejection_text(exc))
     return re.search(pattern, normalized, re.IGNORECASE) is not None
 
 
