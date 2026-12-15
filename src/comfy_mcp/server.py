@@ -14129,8 +14129,7 @@ async def download_model(
         relative_path: workspace-relative; first segment must be ``models``
             (e.g. ``models/loras``); a bare folder name like ``loras`` is
             rejected.
-        model_type: folder name (``loras``): saves where the running ComfyUI
-            scans it. Not with ``relative_path``.
+        model_type: folder (``loras``), saved where ComfyUI scans it.
         wait: if True (default), poll until done or ``timeout_seconds`` elapses.
         timeout_seconds: end-to-end budget for the waited call, submit
             included; default 110s sits under a typical client's ~120s budget.
