@@ -1,6 +1,6 @@
 [project]
 name = "comfy-mcp"
-version = "0.11.0"
+version = "0.12.0"
 description = "MCP server for ComfyUI — a thin wrapper over comfy-cli."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -50,6 +50,10 @@ dependencies = [
     # same way, rather than wedging the loop for up to an hour (`action="wait"`).
     # Floor matches what `mcp` itself requires.
     "anyio>=4.9",
+    # Already an mcp dependency (off emscripten); declared explicitly because
+    # `_serve_http` imports it directly to run the Streamable HTTP app with the
+    # Host/Origin middleware. Floor matches what `mcp` itself requires.
+    "uvicorn>=0.31.1",
 ]
 # comfy-cli is intentionally NOT a declared dependency: this server shells out
 # to whatever `comfy` binary PATH/COMFY_BIN resolves to (which may differ from a
