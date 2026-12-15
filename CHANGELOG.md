@@ -7,6 +7,92 @@ behaviour changes, even though that would be a major bump after 1.0 — while th
 project is pre-1.0, minor is the strongest signal available, so read it as
 "check the notes before upgrading".
 
+## Unreleased
+
+### Added
+
+- `server_info` now reports `comfy_bin`, the absolute path of the `comfy`
+  binary this server runs, so an assistant debugging its setup can see which
+  comfy-cli install is in use instead of searching for it.
+
+### Fixed
+
+- **`install_node` no longer installs onto the wrong machine when a remote
+  ComfyUI is configured.** It wraps `comfy node install`, which takes no
+  `--host`/`--port`, so with `COMFYUI_URL` / `COMFYUI_HOST` set it installed the
+  pack (and ran its install code) on the machine running this server and
+  reported success, while the remote the run tools submit to never got it. It
+  now refuses up front, before the consent prompt and before anything spawns,
+  naming the remote and how to install there, the same way `restart_comfyui`
+  and `download_model` already do. A set `COMFY_LOCAL_URL` (comfy-cli's
+  variable, checked for presence only) is refused the same way, since it can
+  point the run tools at another machine. **Behaviour change:** a loopback
+  `COMFYUI_URL`/`COMFYUI_HOST` (e.g. `http://127.0.0.1:8189`) is now refused
+  too, because it is as often a tunnel to another machine; unset it to install
+  into this machine's comfy-cli workspace. A lone `COMFYUI_PORT` or no target
+  config behaves as before.
+
+- **`fetch_template` returns the path comfy-cli actually wrote.** comfy-cli
+  runs in the `COMFY_PROJECT` directory when one is set, so a relative
+  `out_path` was written there while the tool returned a path under the
+  server's own working directory, and `run_workflow` then read a missing or
+  stale file. `out_path` is now anchored once (a leading `~` or `~/`
+  expanded, relative paths joined to comfy-cli's working directory, `..` and
+  symlinks left for the filesystem to resolve), passed to `--out` as that
+  absolute path, and returned unchanged.
+
+- **`search_templates(exclude_api=True)` could return MORE rows than the same
+  search without it, and every extra row was wrong.** A filter is a narrowing
+  instruction, so it must not turn a filtering miss into loose matches. `image to image` with
+  `exclude_api=True` dropped the only two phrase matches (both paid `API` rows),
+  the phrase pass came back empty, and the all-words fallback then matched every
+  `X to Image` row on the word `to` — a page of unrelated templates presented as
+  the answer to a narrowed search. When the filter removed every phrase match,
+  the fallback now keeps only free rows carrying the query words IN ORDER (gaps
+  allowed), and an empty reply says why: `excluded_api_matches` counts the API
+  rows the filter removed, and no word is called "matched nothing in the
+  gallery" because it only appears on an API row. A PHRASING miss is still
+  rescued (`MiniMax Text to Video` still finds `MiniMax H3: Text to Video`),
+  including beside a paid `MiniMax: Text to Video` that matches the phrase,
+  and the in-order test reads `tags` and `models` items as well as titles.
+  That rescue can still return more rows than the unfiltered phrase pass (one
+  paid phrase match, two free in-order matches); what it no longer returns is
+  any-order matches.
+  The promise covers `exclude_api` only: `tag` / `type` / `model` / `provider`
+  and `runnable_only` are applied inside comfy-cli's `templates ls`, so the
+  same widening is still reachable through them; closing that needs a second
+  `templates ls` call per search and is not done. Found by @skishore23 in #221.
+
+- **A Streamable HTTP transport, off by default.** `comfy-mcp` has only ever
+  served stdio, which requires each client to spawn its own copy — so a server
+  already running next to ComfyUI, in the same container or on another machine,
+  had nothing to connect to. Set `COMFY_MCP_TRANSPORT=http` (or
+  `streamable-http`) to serve Streamable HTTP instead, with `COMFY_MCP_HOST` and
+  `COMFY_MCP_PORT` for the listener (default `127.0.0.1:8765`, clear of
+  ComfyUI Desktop's 8000 and ComfyUI's 8188). It serves one session at a
+  time; a second client gets 503 until the first ends or idles out (10 min). Unset, everything behaves exactly as
+  before. **The bind is loopback by default and a non-loopback address is
+  refused** unless `COMFY_MCP_ALLOW_REMOTE_BIND=1` is also set: this server has
+  no authentication and neither does the ComfyUI it drives, so binding it wide
+  publishes arbitrary workflow execution and file access under ComfyUI's
+  directories to anything that can reach the host. An unrecognized transport, a
+  bad port, or a non-loopback bind without the opt-in each fail at startup with
+  a message naming the variable, rather than falling back to stdio and leaving
+  nothing listening on the port you expected.
+  Every loopback bind also validates the `Host` and `Origin` headers, so a
+  web page cannot reach the listener through DNS rebinding.
+
+- **The "upgrade comfy-cli" messages work again on comfy-cli 1.25.0 and newer.**
+  From 1.25.0 comfy-cli reports an unknown verb or option as a `usage_error`
+  envelope (exit 2) instead of a bare Click usage dump, and every missing-verb
+  and missing-option degrade here required the bare dump. So on comfy-cli
+  1.25.0 to 1.30.0, `workflow_models` (needs 1.31.0) returned
+  `No such command 'models'.` with a `comfy workflow --help` hint instead of
+  naming the release to upgrade to, and the same held for every other tool
+  that gates on a newer verb or option. Both detectors now also accept
+  comfy-cli's own `usage_error` envelope; an exit-2 envelope with any other
+  code is still relayed as is.
+
 ## 0.12.0
 
 A failing tool now tells the agent why. In 0.11.0 every tool failure reached

@@ -23,6 +23,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -166,6 +167,9 @@ def _strip_brackets(host: str) -> str:
     return host
 
 
+_SCHEME_PREFIX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
 def _redact_config_url(url: str) -> str:
     """:func:`textutil._redact_url`, plus the query/fragment/params a secret hides in.
 
@@ -192,11 +196,36 @@ def _redact_config_url(url: str) -> str:
     which "silently dropped" would not.
     """
     masked = textutil._redact_url(url)
-    scheme_sep = masked.find("://")
-    semi_from = scheme_sep + 3 if scheme_sep != -1 else 0
+    # `_redact_url` masks only an `@` before the first `/`, `?` or `#`, because
+    # a URL's path may hold a stray `@`. A COMFYUI_URL may hold no path at all
+    # (every path is rejected), so here ANY `@` after the scheme separator is
+    # userinfo, and two realistic spellings would otherwise slip past it and be
+    # echoed raw by the earlier malformed-port or path checks: a password with
+    # a `/`, `?` or `#` in it (a `<user>:ab/cd` userinfo; base64 tokens carry
+    # `/`), and a protocol-relative value (no scheme, leading `//`). Masking up to the
+    # LAST `@` can only hide more, never less -- unless a delimiter sits before
+    # that `@`. Then the boundary is ambiguous: in `http://h:8188/?token=a@b`
+    # the `@` is inside the query, and keeping the text after it would delete
+    # the `?` the query cut below needs and echo `b`. With `/`, `?`, `#` or `;`
+    # before the last `@`, nothing after the scheme is kept.
+    # Only a leading RFC 3986 scheme counts as the separator: a `://` later on
+    # sits inside a query, fragment or `;params` value, and scanning for
+    # userinfo from there would keep (and echo) everything before it.
+    scheme = _SCHEME_PREFIX.match(masked)
+    if scheme:
+        user_from = scheme.end()
+    elif masked.startswith("//"):
+        user_from = 2
+    else:
+        user_from = 0
+    if "@" in masked[user_from:]:
+        userinfo, after_at = masked[user_from:].rsplit("@", 1)
+        if any(c in userinfo for c in "/?#;"):
+            return f"{masked[:user_from]}<redacted>"
+        masked = f"{masked[:user_from]}***@{after_at}"
     cuts = [
         i
-        for i in (masked.find("?"), masked.find("#"), masked.find(";", semi_from))
+        for i in (masked.find("?"), masked.find("#"), masked.find(";", user_from))
         if i != -1
     ]
     if not cuts:
@@ -391,8 +420,12 @@ def _comfy_target() -> tuple[str, int, str] | None:
             parsed = urlparse(url if "://" in url else f"//{url}")
             host, port = parsed.hostname, parsed.port
         except ValueError as exc:  # bad port, or malformed URL (IPv6 brackets)
+            # urlparse's own text quotes the bad port ("...as 'ab'"), and with a
+            # password containing `/`, `?` or `#` that "port" IS the start of
+            # the password; drop the detail whenever userinfo may be present.
+            detail = "" if "@" in url else f" ({exc})"
             raise ComfyCliError(
-                f"COMFYUI_URL is malformed: {_redact_config_url(url)!r} ({exc})."
+                f"COMFYUI_URL is malformed: {_redact_config_url(url)!r}{detail}."
             ) from exc
         if parsed.scheme and parsed.scheme != "http":
             raise ComfyCliError(
@@ -419,6 +452,27 @@ def _comfy_target() -> tuple[str, int, str] | None:
                 "spelling goes the same way — it is a path parameter, so it is "
                 "neither the path this checks above nor a query. Point "
                 "COMFYUI_URL at the bare host:port and carry the credential "
+                "another way."
+            )
+        # Userinfo (a `user:pass` before an `@` in the netloc) is the plain-http spelling of
+        # Basic auth. urlparse files it under .username/.password, so every
+        # check above passes and the host/port below would go out without it:
+        # the same silent drop of auth intent, so the same rejection.
+        # An `@` in the netloc is all it takes (`parsed.username` is never None
+        # once one is there); a bare `@` before the host is refused too, since an
+        # empty userinfo is a typo of the same intent, not a credential-free URL.
+        #
+        # COMFYUI_HOST is deliberately NOT refused the same way: it is forwarded
+        # verbatim as `--host`, so a `user:pass@host` there reaches comfy-cli
+        # intact rather than being dropped, and its echo is masked by
+        # `_redact_target_host`. This check covers only the URL path, where
+        # urlparse provably discards the userinfo.
+        if "@" in parsed.netloc:
+            raise ComfyCliError(
+                f"COMFYUI_URL must not include credentials ({_redact_config_url(url)!r}): "
+                "comfy-cli forwards only host/port, so a userinfo@ prefix "
+                "would be silently dropped and the request sent unauthenticated. "
+                "Point COMFYUI_URL at the bare host:port and carry the credential "
                 "another way."
             )
         if not host:
@@ -481,9 +535,24 @@ def _redact_target_host(host: str) -> str:
     delimiters (base64 routinely contains ``/``) would otherwise fall outside
     the inspected slice and be returned in full.
     """
-    if "@" not in host:
-        return host
-    return f"***@{host.rsplit('@', 1)[1]}"
+    if "@" in host:
+        userinfo, rest = host.rsplit("@", 1)
+        # A ``?``/``#`` before the last ``@``, or query punctuation after it,
+        # means the ``@`` sat inside a query (``gpu.example/?user=a@b&token=…``):
+        # cutting there would drop the delimiter and echo the query's tail, so
+        # mask it all. A ``/`` alone is not a signal: base64 userinfo holds one.
+        if any(c in userinfo for c in "?#") or any(c in rest for c in "&=;"):
+            return "***"
+    masked = host if "@" not in host else f"***@{host.rsplit('@', 1)[1]}"
+    # A bare host has no path, query or fragment either, so anything after the
+    # first ``/``, ``;``, ``?`` or ``#`` (left once userinfo is gone) is
+    # misconfiguration that can carry a token (``gpu.example/?token=…``,
+    # ``gpu.example;token=…``): replaced wholesale, the way
+    # :func:`_redact_config_url` treats the same parts of ``COMFYUI_URL``.
+    cut = min((i for i in (masked.find(c) for c in "/;?#") if i != -1), default=-1)
+    if cut != -1:
+        masked = masked[:cut] + "/***"
+    return masked
 
 
 def _format_target_endpoint(host: str, port: int) -> str:
@@ -746,6 +815,57 @@ def _reject_remote_restart() -> None:
         "itself (its own comfy-cli / MCP server, or however that ComfyUI is "
         "managed). To manage a local server from here, unset "
         "COMFYUI_URL/COMFYUI_HOST."
+    )
+
+
+def _reject_remote_node_install() -> None:
+    """Refuse a LOCAL custom-node install while a REMOTE ComfyUI target is configured.
+
+    ``install_node`` wraps ``comfy node install``, which accepts no ``--host`` /
+    ``--port``: comfy-cli installs into the workspace on the machine running
+    THIS server. With ``COMFYUI_URL`` / ``COMFYUI_HOST`` pointing elsewhere, the
+    call would download and run third-party code here and report it installed,
+    while the remote the run tools submit to never gets the pack, so the next
+    run there still fails on the missing node. Same family as
+    :func:`_reject_remote_restart`, with the same rules: fail loudly on a
+    malformed value, ignore a lone ``COMFYUI_PORT``, and no loopback carve-out
+    (``127.0.0.1:<p>`` is as often a tunnel to a remote box as a second local
+    server). No shared-storage escape hatch either: unlike a model file, a node
+    pack's Python dependencies install into the local environment, so a shared
+    ``custom_nodes`` volume does not make the install correct on the remote.
+
+    ``COMFY_LOCAL_URL`` is guarded too when neither variable above is set: it
+    repoints the run tools with no target configured here and can name another
+    machine. It is comfy-cli's variable, so only its PRESENCE is read
+    (:func:`_comfy_local_url_is_set`); like a loopback ``COMFYUI_URL``, a value this
+    server cannot place is refused rather than guessed at.
+    """
+    if (
+        os.environ.get("COMFYUI_URL", "").strip()
+        or os.environ.get("COMFYUI_HOST", "").strip()
+    ):
+        target = _comfy_target()
+        if target is None:
+            return
+        host, port, source = target
+        endpoint = _format_target_endpoint(_redact_target_host(host), port)
+    elif _comfy_local_url_is_set():
+        # comfy-cli's own variable: presence only, so the value is never echoed.
+        source, endpoint = "COMFY_LOCAL_URL", "the address it names"
+    else:
+        return
+    raise ComfyCliError(
+        "install_node is LOCAL-ONLY, but the run tools are configured to submit "
+        f"to a ComfyUI this server cannot place on this machine ({source} -> "
+        f"{endpoint}). It wraps `comfy node install`, which takes no "
+        "--host/--port and installs into the ComfyUI workspace on the machine "
+        "running this MCP server, so the pack would land here and, if that "
+        f"address is another machine (a loopback port can be a tunnel to one), "
+        f"the ComfyUI at {endpoint} would NOT get it. Nothing was installed. To "
+        "add nodes to a remote, install them on that host itself (its own "
+        "comfy-cli / ComfyUI-Manager / MCP server). To install into this "
+        "machine's comfy-cli workspace from here, unset COMFYUI_URL, "
+        "COMFYUI_HOST and COMFY_LOCAL_URL (a lone COMFYUI_PORT may stay)."
     )
 
 
