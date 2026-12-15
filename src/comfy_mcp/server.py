@@ -91,8 +91,8 @@ from mcp import types
 from mcp.server.elicitation import render_elicitation_schema
 from mcp.server.mcpserver import Context, Image, MCPServer, RequestStateSecurity
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types.version import is_version_at_least
 from mcp.types.version import HANDSHAKE_PROTOCOL_VERSIONS as _HANDSHAKE_VERSIONS
+from mcp.types.version import is_version_at_least
 from pydantic import BaseModel, Field
 
 from . import (
