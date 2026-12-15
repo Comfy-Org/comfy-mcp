@@ -28,6 +28,15 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   into this machine's comfy-cli workspace. A lone `COMFYUI_PORT` or no target
   config behaves as before.
 
+- **`fetch_template` returns the path comfy-cli actually wrote.** comfy-cli
+  runs in the `COMFY_PROJECT` directory when one is set, so a relative
+  `out_path` was written there while the tool returned a path under the
+  server's own working directory, and `run_workflow` then read a missing or
+  stale file. `out_path` is now anchored once (a leading `~` or `~/`
+  expanded, relative paths joined to comfy-cli's working directory, `..` and
+  symlinks left for the filesystem to resolve), passed to `--out` as that
+  absolute path, and returned unchanged.
+
 - **`search_templates(exclude_api=True)` could return MORE rows than the same
   search without it, and every extra row was wrong.** A filter is a narrowing
   instruction, so it must not turn a filtering miss into loose matches. `image to image` with
