@@ -9,6 +9,13 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ## Unreleased
 
+### Fixed
+
+- `install_comfyui` now refuses when `COMFY_LOCAL_URL` is set, as `install_node`
+  already does: that variable can point the run tools at another machine, so
+  a local install might not be the ComfyUI runs go to. Nothing is installed
+  and the user is not asked.
+
 ## 0.13.0
 
 An agent can now install ComfyUI where there is none, and a workflow's missing

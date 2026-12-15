@@ -10016,6 +10016,18 @@ async def install_comfyui(
             "ComfyUI (COMFYUI_URL/COMFYUI_HOST is set), which needs no local "
             "install. Unset those to install locally. Nothing was installed."
         )
+    if target._comfy_local_url_is_set():
+        # Same rule as install_node (target._reject_remote_node_install):
+        # COMFY_LOCAL_URL repoints the run tools without configuring a target
+        # here and can name another machine, so a local install could land on
+        # this box while runs go elsewhere. Presence only; the value is never
+        # parsed or echoed.
+        raise ComfyCliError(
+            "install_comfyui is local-only and this session's run tools follow "
+            "COMFY_LOCAL_URL, which can name another machine, so a ComfyUI "
+            "installed here might not be the one runs go to. Unset "
+            "COMFY_LOCAL_URL to install on this machine. Nothing was installed."
+        )
     resolved = _detect_install_gpu() if normalized == "auto" else normalized
     existing = await asyncio.to_thread(_existing_comfyui_workspace, workspace)
     if existing:
