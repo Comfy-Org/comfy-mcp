@@ -3030,9 +3030,11 @@ def test_the_legacy_type_retry_spends_the_same_budget(patched_run, monkeypatch):
     # 50s pass during the rejected submit (the clock reads 0 until it spawned).
     monkeypatch.setattr(server.time, "monotonic", lambda: 50.0 if calls else 0.0)
 
-    with pytest.raises(server.ComfyCliError, match="ran out"):
+    with pytest.raises(server.ComfyCliError, match="ran out") as excinfo:
         _download_model("https://e.x/a.pth", model_type="loras", timeout_seconds=10)
     assert len(calls) == 1
+    # The caller's own budget expired, so it reads as a timeout, not a failure.
+    assert excinfo.value.timed_out is True
 
 
 def test_the_foreground_fallback_keeps_the_model_type_note(patched_run, monkeypatch):
