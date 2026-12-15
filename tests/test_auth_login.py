@@ -215,6 +215,129 @@ def test_second_call_while_pending_reuses_the_same_flow(tmp_path, monkeypatch):
     assert len(_spawn_argvs(argv_log)) == 1
 
 
+class _FakeCtx:
+    """Stands in for a tool `Context` of one HTTP session.
+
+    Ownership is the ``Mcp-Session-Id`` header; ``request_context`` carries the
+    connection whose exit stack the SDK unwinds when the session ends.
+    """
+
+    _count = 0
+
+    def __init__(self):
+        from contextlib import AsyncExitStack
+        from types import SimpleNamespace
+
+        _FakeCtx._count += 1
+        self.headers = {"mcp-session-id": f"session-{_FakeCtx._count}"}
+        connection = SimpleNamespace(exit_stack=AsyncExitStack())
+        self.request_context = SimpleNamespace(
+            session=SimpleNamespace(_connection=connection)
+        )
+
+    async def end_session(self):
+        await self.request_context.session._connection.exit_stack.aclose()
+
+
+def test_another_session_never_receives_the_pending_flow(tmp_path, monkeypatch):
+    """Over HTTP, client B can connect after client A's session ended while A's
+    login child is still parked. B must not be handed A's OAuth URL (or finish
+    A's sign-in with its own account): A's child is abandoned and B gets its own.
+    """
+    exe, argv_log = _fake_comfy(tmp_path, _EMIT_URL + "time.sleep(120)\n")
+    monkeypatch.setattr(server, "COMFY_BIN", str(exe))
+    a, b = _FakeCtx(), _FakeCtx()
+
+    async def scenario():
+        try:
+            await server.auth_login(ctx=a)
+            a_child = server._login_child
+            again = await server.auth_login(ctx=a)
+            spawns_after_a = len(_spawn_argvs(argv_log))
+            await server.auth_login(ctx=b)
+            return a_child, again, spawns_after_a
+        finally:
+            await _shutdown_login()
+
+    a_child, again, spawns_after_a = asyncio.run(scenario())
+
+    assert again["status"] == "awaiting_browser"
+    # Same session polling again keeps the one flow.
+    assert spawns_after_a == 1
+    # A different session gets a fresh child, and A's was reaped first.
+    assert len(_spawn_argvs(argv_log)) == 2
+    assert a_child.proc.returncode is not None
+
+
+def test_one_real_client_polling_keeps_its_flow(tmp_path, monkeypatch):
+    """Two calls from ONE client must share the flow. The SDK builds a fresh
+    ``ServerSession`` per request, so an owner keyed on ``ctx.session`` reaped
+    the pending login on the very next poll (and lost its completion report).
+    """
+    from mcp.client import Client
+
+    exe, argv_log = _fake_comfy(tmp_path, _EMIT_URL + "time.sleep(120)\n")
+    monkeypatch.setattr(server, "COMFY_BIN", str(exe))
+
+    async def scenario():
+        try:
+            async with Client(server.mcp, mode="legacy") as client:
+                await client.call_tool("auth_login", {})
+                await client.call_tool("auth_login", {})
+        finally:
+            await _shutdown_login()
+
+    asyncio.run(scenario())
+    assert len(_spawn_argvs(argv_log)) == 1
+
+
+def test_session_end_cancels_its_pending_login(tmp_path, monkeypatch):
+    """Session A starts a login and ends; B connects. A's child must already be
+    dead before B does anything, so A's browser cannot finish that sign-in.
+    """
+    exe, argv_log = _fake_comfy(tmp_path, _EMIT_URL + "time.sleep(120)\n")
+    monkeypatch.setattr(server, "COMFY_BIN", str(exe))
+    a, b = _FakeCtx(), _FakeCtx()
+
+    async def scenario():
+        try:
+            await server.auth_login(ctx=a)
+            a_child = server._login_child
+            await a.end_session()
+            parked_after_end = server._login_child
+            fresh = await server.auth_login(ctx=b)
+            return a_child, parked_after_end, fresh
+        finally:
+            await _shutdown_login()
+
+    a_child, parked_after_end, fresh = asyncio.run(scenario())
+    assert a_child.proc.returncode is not None
+    assert parked_after_end is None
+    assert fresh["status"] == "awaiting_browser"
+    assert len(_spawn_argvs(argv_log)) == 2
+
+
+def test_session_end_leaves_a_newer_flow_alone(tmp_path, monkeypatch):
+    """A's teardown callback must not reap a child some later session owns."""
+    exe, _ = _fake_comfy(tmp_path, _EMIT_URL + "time.sleep(120)\n")
+    monkeypatch.setattr(server, "COMFY_BIN", str(exe))
+    a, b = _FakeCtx(), _FakeCtx()
+
+    async def scenario():
+        try:
+            await server.auth_login(ctx=a)
+            await server.auth_login(ctx=b)  # reaps A's, starts B's
+            b_child = server._login_child
+            await a.end_session()
+            return b_child, server._login_child, b_child.proc.returncode
+        finally:
+            await _shutdown_login()
+
+    b_child, after, returncode = asyncio.run(scenario())
+    assert after is b_child
+    assert returncode is None
+
+
 def test_concurrent_calls_spawn_exactly_one_child(tmp_path, monkeypatch):
     """The same guard under a genuine race — both calls awaited together.
 
