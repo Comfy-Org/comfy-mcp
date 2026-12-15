@@ -11,6 +11,8 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+
+
 - **`install_node` no longer installs onto the wrong machine when a remote
   ComfyUI is configured.** It wraps `comfy node install`, which takes no
   `--host`/`--port`, so with `COMFYUI_URL` / `COMFYUI_HOST` set it installed the
