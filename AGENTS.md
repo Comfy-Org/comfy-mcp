@@ -183,3 +183,25 @@ it were already public:
 - **No internal-tracker references** in commits or PR titles/bodies — describe the change on
   its own terms.
 - Prefer environment variables and documented config over anything hardcoded.
+
+## Pull requests and Greenlight
+
+This repo is enrolled in Greenlight (Swarmhost's agentic PR review). It is
+label-gated here, and nothing runs until you opt the PR in:
+
+- **Apply the `greenlight` label to every PR you open** (or assign
+  `comfy-greenlight-bot`). That is the trigger: without it there is no
+  evaluation and no Greenlight approval, however green CI is. Use
+  `greenlight-evaluate` instead if you want the evaluation without
+  approval eligibility.
+- Evaluation runs after CI on the exact head. A new head dismisses any
+  earlier approval and is evaluated fresh.
+- Approval is published only when every one of the five axes is green.
+  A yellow verdict posts the review comment but no approval — read the
+  comment, address it, and push.
+- Only trusted authors are evaluated: members of the comfy-cloud-team and
+  the trusted bot apps (`cloud-code-bot`, `claude`, `swarmhost-app`).
+  Anyone else's PR fails with `author_not_trusted` and follows the fork
+  path in CONTRIBUTING.md instead — that is expected, not a broken check.
+- To re-run an evaluation on the current head, comment
+  `/swarmhost evaluate` on the PR.
