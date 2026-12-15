@@ -164,7 +164,13 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # a stopped server it names read as "not installed" and drew `comfy install` of a
 # second ComfyUI. `server_info` now reports `comfy_local_url` and the rule checks
 # it; "always LOCAL" dropped for `server.url`. It measures 17,004; same step.
-_BUDGET_TOKENS = 17_030
+#
+# 17,030 -> 17,210 for `install_comfyui`, a NEW tool: on a machine with no ComfyUI
+# no tool could install it, so an assistant could not get a new user to a first image.
+# Docstring trimmed to the agent contract and one instructions line added so an agent
+# finds it; the `server_info` paragraph now routes to it instead of saying no tool
+# installs ComfyUI. It measures 17,184; same ~25-token step above that.
+_BUDGET_TOKENS = 17_210
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
