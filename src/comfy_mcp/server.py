@@ -14250,7 +14250,8 @@ async def download_model(
                     raise ComfyCliError(
                         "download_model: timeout_seconds ran out before the "
                         "models/<type> retry for an older comfy-cli; nothing was "
-                        "downloaded, call again"
+                        "downloaded, call again",
+                        timed_out=True,
                     ) from exc
             submitted = await asyncio.to_thread(
                 _run_comfy, *args, "--background", timeout=submit_timeout
