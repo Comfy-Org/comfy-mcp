@@ -105,9 +105,14 @@ this is a protocol surface comfy-cli can't express, not a derived verdict.
 The three *spend* gates — `partner_generate`, `run_template`, `run_workflow` — differ where
 the engine's own shape differs, and those differences are load-bearing: `comfy generate`
 always spends, so it always prompts and honors `spend.auto_confirm`, while `comfy
-run-template` and `comfy run` are usually free and never read that setting — so those two
-prompt only when `confirm_spend=True` unlocks spending, treating the generate-scoped
-always-proceed as granting nothing. That shared opt-in policy is one body,
+run-template` and `comfy run` are usually free and never read that setting, so neither
+honors the generate-scoped always-proceed. They differ in what raises the prompt:
+`run_template` prompts when `confirm_spend=True` unlocks spending, while `run_workflow`
+sends the run unflagged first and prompts only when the ENGINE refuses it with
+`spend_consent_required` (a free graph is never prompted, whatever the caller passed).
+Its consent is pinned to the graph file's SHA-256 (a file that changes while the prompt is
+open is refused, not run), and its `--allow-spend` probe latch is bound to the executable
+it was taken against, so swapping `COMFY_BIN` mid-process re-probes. That shared opt-in policy is one body,
 `_resolve_optin_spend_consent`, whose per-verb wording is an argument the way
 `_ApprovalWording` is `_elicit_approval`'s. What still differs is the capability SIGNAL:
 `run_template` can trust the verb, `run_workflow` must PROBE `comfy run --help` for the flag
@@ -183,3 +188,17 @@ it were already public:
 - **No internal-tracker references** in commits or PR titles/bodies — describe the change on
   its own terms.
 - Prefer environment variables and documented config over anything hardcoded.
+
+## Pull requests and Greenlight
+
+This repo is enrolled in Greenlight (Swarmhost's agentic PR review), label-gated:
+
+- **Apply the `greenlight` label to every PR you open** — that makes it evaluated and
+  approval-eligible; without a trigger there is no evaluation, however green CI is.
+  The `greenlight-evaluate` label or assigning `comfy-greenlight-bot` triggers
+  evaluation only, without approval eligibility.
+- Evaluation runs after CI on the exact head; a new head dismisses any earlier approval.
+- Approval publishes only when all five axes are green — yellow posts a comment, no approval.
+- Only trusted authors are evaluated (comfy-cloud-team; `cloud-code-bot`, `claude`,
+  `swarmhost-app`). Others fail `author_not_trusted` and follow the fork path in
+  CONTRIBUTING.md — expected, not a broken check. Re-run with `/swarmhost evaluate`.
