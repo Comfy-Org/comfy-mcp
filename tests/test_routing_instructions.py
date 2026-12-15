@@ -440,6 +440,10 @@ def test_server_info_docstring_says_no_tool_installs_comfyui():
     No tool here installs ComfyUI from nothing. Without this paragraph, an agent
     in a client with no shell offered "I'll install it" in 4 of 4 runs after
     ``server_info`` reported ``workspace_not_found``; with it, 0 of 3 did.
+
+    Interim: true while no tool installs ComfyUI. #341 adds ``install_comfyui``
+    (BE-28401); when it lands it must rewrite this paragraph to point at that
+    tool and replace this test, or the docstring tells agents something false.
     """
     doc = " ".join((server.server_info.__doc__ or "").split())
     assert "No tool on this server installs ComfyUI" in doc
