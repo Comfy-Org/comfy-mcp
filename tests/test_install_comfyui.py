@@ -254,6 +254,37 @@ def test_remote_target_is_refused(patched_plain_run, no_workspace, monkeypatch):
     assert ctx.elicitations == [] and calls == []
 
 
+def test_comfy_local_url_is_refused(patched_plain_run, no_workspace, monkeypatch):
+    # COMFY_LOCAL_URL alone can point the run tools at another machine; the
+    # install_node guard already refuses it, and so must this one, before asking.
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://10.0.0.7:8188")
+    calls = patched_plain_run(0)
+    ctx = _FakeCtx(action="accept", approve=True)
+    with pytest.raises(server.ComfyCliError, match="COMFY_LOCAL_URL"):
+        _install("cpu", ctx=ctx)
+    assert ctx.elicitations == [] and calls == []
+
+
+def test_comfy_local_url_with_existing_install_says_already_installed(
+    patched_plain_run, monkeypatch, tmp_path
+):
+    # COMFY_LOCAL_URL often names this machine's own ComfyUI on another port.
+    # Then the accurate answer is "already installed", not "unset the variable".
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://127.0.0.1:8189")
+    (tmp_path / "main.py").write_text("")
+    monkeypatch.setattr(server, "_workspace_report", lambda: {"path": str(tmp_path)})
+    calls = patched_plain_run(0)
+    ctx = _FakeCtx(action="accept", approve=True)
+    with pytest.raises(server.ComfyCliError, match="already installed") as err:
+        _install("cpu", ctx=ctx)
+    assert "COMFY_LOCAL_URL" not in str(err.value)
+    assert ctx.elicitations == [] and calls == []
+
+
 def test_a_file_at_the_workspace_path_counts_as_taken(tmp_path):
     f = tmp_path / "afile"
     f.write_text("x")
