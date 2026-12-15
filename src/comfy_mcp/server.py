@@ -766,7 +766,7 @@ def _comfy_env() -> dict[str, str]:
     # second failure mode.
     resolved = shutil.which(COMFY_BIN)
     if resolved:
-        bin_dir = os.path.dirname(os.path.abspath(resolved))
+        bin_dir = os.path.dirname(_absolute_keeping_links(resolved))
         # A directory whose own name contains `os.pathsep` cannot be expressed as
         # a PATH entry — the separator has no escape in either POSIX or Windows
         # PATH syntax, so writing it would split into fragments: the intended
@@ -855,6 +855,63 @@ def _project_root() -> str | None:
             "tool's `init` action is for."
         )
     return root
+
+
+def _spawned_comfy_bin() -> str | None:
+    """Absolute path of the binary a comfy-cli spawn would actually exec, or None.
+
+    Mirrors the spawn, not the server's own cwd. A RELATIVE ``COMFY_BIN`` with a
+    directory part is exec'd by the child after it ``chdir``s to
+    ``cwd=_project_root()``, so it resolves under ``COMFY_PROJECT`` when that is
+    set. A bare name is found through the child's ``PATH``, whose first entry
+    ``_comfy_env`` sets to the absolutized directory of ``shutil.which`` here,
+    so the absolutized ``which`` result is what runs. Absolute either way, so
+    a shell in another directory can still use it.
+
+    Two exceptions follow the spawn too. On Windows ``CreateProcess`` resolves
+    a relative path against the SERVER's cwd, not ``cwd=``, so the project root
+    is not used there. And when ``_comfy_env`` skips the prepend (the found
+    directory contains ``os.pathsep``), the child searches the inherited
+    ``PATH`` after its ``chdir``, so relative entries resolve under the root.
+    """
+    try:
+        root = _project_root()
+    except ComfyCliError:
+        return None
+    candidate = COMFY_BIN
+    if os.path.dirname(COMFY_BIN) and not os.path.isabs(COMFY_BIN):
+        base = os.getcwd() if os.name == "nt" else (root or os.getcwd())
+        candidate = os.path.join(base, COMFY_BIN)
+    resolved = shutil.which(candidate)
+    if (
+        resolved
+        and root
+        and os.name != "nt"
+        and not os.path.dirname(COMFY_BIN)
+        and os.pathsep in os.path.dirname(_absolute_keeping_links(resolved))
+    ):
+        inherited = os.environ.get("PATH")
+        entries = (os.defpath if inherited is None else inherited).split(os.pathsep)
+        child_path = os.pathsep.join(
+            e if os.path.isabs(e) else os.path.join(root, e) for e in entries
+        )
+        resolved = shutil.which(COMFY_BIN, path=child_path)
+    return _absolute_keeping_links(resolved) if resolved else None
+
+
+def _absolute_keeping_links(path: str) -> str:
+    """``path`` made absolute WITHOUT lexically collapsing ``..``.
+
+    ``os.path.abspath`` turns ``link/../bin`` into ``bin``, but the kernel takes
+    ``..`` from the link's target, so the two can name different files. Only
+    ``.`` and repeated separators are dropped, which never changes the file.
+    Windows resolves ``..`` lexically itself, so ``abspath`` is right there.
+    """
+    if os.name == "nt":
+        return os.path.abspath(path)
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    return os.sep + os.sep.join(p for p in path.split(os.sep) if p not in ("", "."))
 
 
 def _comfy_bin_candidates() -> list[str]:
@@ -3618,6 +3675,7 @@ def server_info() -> dict[str, Any]:
           ``comfy node update <pack>``) before concluding a node is missing.
           ``{"unsupported": true}`` or ``{"timed_out": true}`` (killed at our
           deadline; a hang can be the fault): UNKNOWN, read ``error``.
+        - ``comfy_bin``: absolute path of the ``comfy`` binary used.
         - ``comfy_target`` (host/port), only when a remote ComfyUI is
           configured (``COMFYUI_URL``/``COMFYUI_HOST``) — the submit/poll
           tools follow it; this call never probes it.
@@ -3646,6 +3704,9 @@ def server_info() -> dict[str, Any]:
     report = _with_reconciled_background(report)
     report["compatibility"] = compat
     report["freshness"] = freshness
+    # The binary this server actually runs. A client with a shell otherwise
+    # spends several calls finding `comfy`, and may find a different one.
+    report["comfy_bin"] = _spawned_comfy_bin()
     # COMFY_LOCAL_URL repoints comfy-cli without producing a `comfy_target`, so
     # a stopped server there must not read as "nothing installed" (presence
     # only; the value can carry credentials and is never echoed).

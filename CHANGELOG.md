@@ -9,9 +9,13 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ## Unreleased
 
+### Added
+
+- `server_info` now reports `comfy_bin`, the absolute path of the `comfy`
+  binary this server runs, so an assistant debugging its setup can see which
+  comfy-cli install is in use instead of searching for it.
+
 ### Fixed
-
-
 
 - **`install_node` no longer installs onto the wrong machine when a remote
   ComfyUI is configured.** It wraps `comfy node install`, which takes no
