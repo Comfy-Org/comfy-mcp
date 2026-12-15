@@ -9,6 +9,18 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ## Unreleased
 
+### Changed
+
+- **A workflow's missing model now downloads into the folder Comfy Desktop
+  reads.** `workflow_models` hands each row's folder to `download_model` as the
+  new `model_type`, and `download_model` forwards it as `comfy model download
+  --type` with Desktop's discovered port, so comfy-cli asks that ComfyUI where
+  the type goes (its model library, `extra_model_paths`) instead of writing into
+  its own workspace. **Response shape change:** `missing[].download` carries
+  `model_type` instead of `relative_path` for a `models/<folder>` row. Needs
+  comfy-cli 1.32.0; an older one saves into `models/<type>` as before, with a
+  `model_type_note`.
+
 ### Fixed
 
 

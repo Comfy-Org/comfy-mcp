@@ -13347,6 +13347,75 @@ def _legacy_download_way_out(at_cap: bool) -> str:
     )
 
 
+_MODEL_TYPE_COMFY_CLI_STR = "1.32.0"
+_MODEL_TYPE_NOTE = (
+    f"the installed comfy-cli predates model_type (needs {_MODEL_TYPE_COMFY_CLI_STR}), "
+    "so this saved into its workspace's models/<type> folder, which may not be one "
+    "the running ComfyUI reads (Comfy Desktop). Upgrade comfy-cli "
+    '(`update_comfyui(target="cli")`) rather than downloading again.'
+)
+
+
+def _model_download_args(
+    url: str, relative_path: str | None, filename: str | None, model_type: str | None
+) -> list[str]:
+    """``comfy model download``'s argv for ``download_model`` (without ``--background``).
+
+    ``model_type`` becomes ``--type`` plus the forwarded ``--host``/``--port``:
+    comfy-cli asks THAT server which folder it scans for the type. Comfy Desktop
+    serves on its own port, which only this server discovers (its port-lock), so
+    without forwarding it comfy-cli would ask the default port, find nothing and
+    keep the workspace folder Desktop never reads. A configured remote never gets
+    here: `download_model` refused it first.
+    """
+    args = ["model", "download", "--url", url]
+    if relative_path:
+        args += ["--relative-path", relative_path]
+    if model_type:
+        args += ["--type", model_type]
+        forward = target._forward_target()
+        if forward is not None:
+            host, port, _source = forward
+            args += ["--host", host, "--port", str(port)]
+    if filename:
+        args += ["--filename", filename]
+    return args
+
+
+def _predates_local_model_type(
+    exc: ComfyCliError, url: str, filename: str, model_type: str
+) -> bool:
+    """Is *exc* a comfy-cli before 1.32.0 refusing a local ``--type``?
+
+    Three parse-time shapes, none of which started a transfer: 1.2x-1.31 answer a
+    local ``--type`` with ``model_download_option_conflict`` (``--type`` was
+    cloud-only); a CLI without ``--host`` on this verb rejects that option; an
+    older one rejects ``--type`` itself. The option phrases are discounted when
+    only echoed back from the caller's own values (``clitext``'s usual guard).
+    """
+    if exc.code == "model_download_option_conflict":
+        return True
+    for option in ("--host", "--type"):
+        if clitext._is_missing_option_error(
+            exc, option
+        ) and not clitext._phrase_is_only_the_caller_s(
+            exc,
+            clitext._MISSING_OPTION_RE_TEMPLATE.format(option=re.escape(option)),
+            url,
+            filename,
+            model_type,
+        ):
+            return True
+    return False
+
+
+def _with_model_type_note(payload: Any) -> Any:
+    """``payload`` plus ``model_type_note`` when a dict; anything else unchanged."""
+    if not isinstance(payload, dict):
+        return payload
+    return {**payload, "model_type_note": _MODEL_TYPE_NOTE}
+
+
 async def _legacy_foreground_download(
     args: list[str],
     *,
@@ -13627,6 +13696,7 @@ async def download_model(
     filename: str | None = None,
     wait: bool = True,
     timeout_seconds: float = 110.0,
+    model_type: str | None = None,
 ) -> dict[str, Any]:
     """Download a model file into the LOCAL ComfyUI models dir, by URL.
 
@@ -13641,6 +13711,8 @@ async def download_model(
         relative_path: workspace-relative; first segment must be ``models``
             (e.g. ``models/loras``); a bare folder name like ``loras`` is
             rejected.
+        model_type: folder name (``loras``): saves where the running ComfyUI
+            scans it. Not with ``relative_path``.
         wait: if True (default), poll until done or ``timeout_seconds`` elapses.
         timeout_seconds: end-to-end budget for the waited call, submit
             included; default 110s sits under a typical client's ~120s budget.
@@ -13693,11 +13765,14 @@ async def download_model(
         relative_path = argv._guard_model_relative_path(relative_path)
     if filename:
         filename = argv._guard_model_filename(filename)
-    args = ["model", "download", "--url", url]
-    if relative_path:
-        args += ["--relative-path", relative_path]
-    if filename:
-        args += ["--filename", filename]
+    if model_type:
+        if relative_path:
+            raise ComfyCliError(
+                "pass model_type or relative_path, not both: both name where the file goes"
+            )
+        model_type = argv._guard_model_type(model_type)
+    args = _model_download_args(url, relative_path, filename, model_type)
+    legacy_type = False
     submit_timeout = _DOWNLOAD_SUBMIT_TIMEOUT
     deadline: float | None = None
     if wait:
@@ -13735,9 +13810,25 @@ async def download_model(
         # payload with no `download_id` in it. Off-loaded to a worker thread for
         # the reason the `run_workflow` submit is: a blocking subprocess on the
         # event loop stalls every other concurrent MCP request.
-        submitted = await asyncio.to_thread(
-            _run_comfy, *args, "--background", timeout=submit_timeout
-        )
+        try:
+            submitted = await asyncio.to_thread(
+                _run_comfy, *args, "--background", timeout=submit_timeout
+            )
+        except ComfyCliError as exc:
+            if not model_type or not _predates_local_model_type(
+                exc, url, filename or "", model_type
+            ):
+                raise
+            # A comfy-cli before 1.32.0 refuses a local `--type` (or the
+            # `--host`/`--port` naming Desktop's server) while parsing, before any
+            # transfer, so the old destination is safe to submit instead. It is
+            # the workspace folder, which the result says.
+            relative_path = f"models/{model_type}"
+            args = _model_download_args(url, relative_path, filename, None)
+            legacy_type = True
+            submitted = await asyncio.to_thread(
+                _run_comfy, *args, "--background", timeout=submit_timeout
+            )
     except ComfyCliError as exc:
         # An installed comfy-cli that predates the background download rejects
         # `--background` at parse time, before it ran anything — so falling back
@@ -13782,6 +13873,8 @@ async def download_model(
     # transfer running detached behind a payload with nothing to poll or cancel
     # it by — the same broken contract the waiting path already refuses.
     download_id = _submitted_download_id(submitted)
+    if legacy_type:
+        submitted = _with_model_type_note(submitted)
     if not wait:
         # Already keyed `download_id` by comfy-cli's own submit envelope, so
         # this is a no-op today. Routed through it anyway so every payload this
@@ -13828,6 +13921,8 @@ async def download_model(
             timed_out=exc.timed_out,
             data=exc.data,
         ) from exc
+    if legacy_type:
+        result = _with_model_type_note(result)
     if result.get("timed_out"):
         # A download still running at the bound is PROGRESS, not a failure —
         # returning it (with the id to resume from) instead of raising is the
@@ -14248,18 +14343,53 @@ _WORKFLOW_MODELS_TARGET_NOTE = (
 )
 
 # The same split without a configured remote: Comfy Desktop's discovered port or
-# comfy-cli's own COMFY_LOCAL_URL is checked, while `comfy model download` writes
-# into comfy-cli's WORKSPACE models folder, which need not be the one that
-# ComfyUI reads. The re-check then stays false forever; without this caveat an
-# agent following the loop re-downloads multi-GB files. Stated, not adjudicated:
-# this server cannot see which folders that ComfyUI reads.
+# comfy-cli's own COMFY_LOCAL_URL is checked. `download_model(model_type=...)` asks
+# that ComfyUI which folder it scans, but falls back to comfy-cli's WORKSPACE
+# models folder when the server cannot say (an older comfy-cli, a server in a
+# container whose paths are not on this disk). The re-check then stays false
+# forever; without this caveat an agent following the loop re-downloads multi-GB
+# files. Stated, not adjudicated: this server cannot see which folders it reads.
 _WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY = "download_note"
 _WORKFLOW_MODELS_DOWNLOAD_NOTE = (
-    "this check read {where}; download_model writes into comfy-cli's workspace "
-    "models folder, which may not be one that ComfyUI reads. If a file is still "
-    "missing here after its download completed, do not download it again: tell "
-    "the user where it landed and which folder their ComfyUI reads models from."
+    "this check read {where}; download_model saves into the folder that ComfyUI "
+    "scans for each model_type when it can tell, else comfy-cli's workspace models "
+    "folder, which it may not read. If a file is still missing here after its "
+    "download completed, do not download it again: tell the user where it landed "
+    "(the download's `dest`) and which folder their ComfyUI reads models from."
 )
+
+
+def _download_by_model_type(data: Any) -> Any:
+    """Rewrite each ``missing[].download`` to name the folder by ``model_type``.
+
+    comfy-cli's row offers ``relative_path: models/<folder>``, which comfy-cli
+    honours exactly: the WORKSPACE folder, one Comfy Desktop never reads. The row's
+    own ``folder`` as ``model_type`` makes comfy-cli ask the running ComfyUI where
+    that type goes. Only rows whose ``relative_path`` is exactly
+    ``models/<folder>`` are rewritten, so anything else comfy-cli offers passes
+    through untouched. The keys stay ``download_model``'s arguments.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("missing"), list):
+        return data
+    rows = []
+    for row in data["missing"]:
+        download = row.get("download") if isinstance(row, dict) else None
+        folder = row.get("folder") if isinstance(row, dict) else None
+        if (
+            isinstance(download, dict)
+            and isinstance(folder, str)
+            and folder
+            and download.get("relative_path") == f"models/{folder}"
+        ):
+            row = {
+                **row,
+                "download": {
+                    **{k: v for k, v in download.items() if k != "relative_path"},
+                    "model_type": folder,
+                },
+            }
+        rows.append(row)
+    return {**data, "missing": rows}
 
 
 @mcp.tool(
@@ -14283,9 +14413,9 @@ def workflow_models(workflow_path: str, object_info_path: str = "") -> Any:
     checked; see ``workflow_deps``); ``warnings``; ``stale``.
 
     Flow: name each file and host to the user (URLs come from third-party
-    notes), ``download_model(**row["download"])`` per row; once each is
-    ``completed``, call this again WITHOUT ``object_info_path``: ``ready:
-    true`` confirms. Still missing after ``completed``: it landed where this
+    notes), ``download_model(**row["download"])`` per row;
+    once each is ``completed``, call this again WITHOUT ``object_info_path``:
+    ``ready: true`` confirms. Still missing after ``completed``: it landed where this
     ComfyUI does not read (``download_note``); never re-download, tell the
     user. ``download`` null (``reason`` says why): ``search_models`` or ask
     the user, never guess.
@@ -14339,6 +14469,7 @@ def workflow_models(workflow_path: str, object_info_path: str = "") -> Any:
             no_envelope=exc.no_envelope,
             returncode=exc.returncode,
         ) from exc
+    data = _download_by_model_type(data)
     if object_info_path:
         return data
     try:
