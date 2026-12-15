@@ -155,7 +155,8 @@ def _clear_comfyui_target_env(monkeypatch):
     The run/queue tools forward ``--host`` / ``--port`` when ``COMFYUI_URL`` /
     ``COMFYUI_HOST`` is set (see ``target._comfy_target``). A stray value in the
     ambient environment would perturb the exact-argv assertions across the suite,
-    so clear all three here; the remote-targeting tests set them explicitly.
+    so clear them here (``COMFY_LOCAL_URL`` too: ``install_node`` refuses on its
+    presence); the remote-targeting tests set them explicitly.
 
     ``COMFY_MCP_REMOTE_SHARED_MODELS`` rides along because it only ever means
     something in company with those three: it is the operator's assertion that
@@ -167,6 +168,7 @@ def _clear_comfyui_target_env(monkeypatch):
         "COMFYUI_URL",
         "COMFYUI_HOST",
         "COMFYUI_PORT",
+        "COMFY_LOCAL_URL",
         target.REMOTE_SHARED_MODELS_ENV,
     ):
         monkeypatch.delenv(var, raising=False)

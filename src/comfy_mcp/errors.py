@@ -102,9 +102,15 @@ class ComfyCliError(ToolError, RuntimeError):
         returncode: int | None = None,
         timed_out: bool = False,
         data: Any = None,
+        envelope_message: str | None = None,
     ) -> None:
         super().__init__(*args)
         self.code = code
+        # The envelope's own (scrubbed) ``error.message``, without the
+        # ``comfy <argv> failed [<code>]:`` prefix, hint or details this
+        # exception's text adds. Text matchers that must not see caller values
+        # echoed through that argv read this instead of ``str(exc)``.
+        self.envelope_message = envelope_message
         self.no_envelope = no_envelope
         self.returncode = returncode
         self.timed_out = timed_out
