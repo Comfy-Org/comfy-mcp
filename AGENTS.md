@@ -105,14 +105,9 @@ this is a protocol surface comfy-cli can't express, not a derived verdict.
 The three *spend* gates — `partner_generate`, `run_template`, `run_workflow` — differ where
 the engine's own shape differs, and those differences are load-bearing: `comfy generate`
 always spends, so it always prompts and honors `spend.auto_confirm`, while `comfy
-run-template` and `comfy run` are usually free and never read that setting, so neither
-honors the generate-scoped always-proceed. They differ in what raises the prompt:
-`run_template` prompts when `confirm_spend=True` unlocks spending, while `run_workflow`
-sends the run unflagged first and prompts only when the ENGINE refuses it with
-`spend_consent_required` (a free graph is never prompted, whatever the caller passed).
-Its consent is pinned to the graph file's SHA-256 (a file that changes while the prompt is
-open is refused, not run), and its `--allow-spend` probe latch is bound to the executable
-it was taken against, so swapping `COMFY_BIN` mid-process re-probes. That shared opt-in policy is one body,
+run-template` and `comfy run` are usually free and ignore it: `run_template` prompts on `confirm_spend=True`;
+`run_workflow` only when the ENGINE refuses the unflagged run (`spend_consent_required`), consent
+pinned to the graph's SHA-256, probe latch bound to the executable. That shared opt-in policy is one body,
 `_resolve_optin_spend_consent`, whose per-verb wording is an argument the way
 `_ApprovalWording` is `_elicit_approval`'s. What still differs is the capability SIGNAL:
 `run_template` can trust the verb, `run_workflow` must PROBE `comfy run --help` for the flag
