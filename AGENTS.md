@@ -188,9 +188,10 @@ it were already public:
 
 This repo is enrolled in Greenlight (Swarmhost's agentic PR review), label-gated:
 
-- **Apply the `greenlight` label to every PR you open** (or assign `comfy-greenlight-bot`) —
-  that is the trigger; without it there is no evaluation or approval, however green CI is.
-  Use `greenlight-evaluate` for evaluation without approval eligibility.
+- **Apply the `greenlight` label to every PR you open** — that makes it evaluated and
+  approval-eligible; without a trigger there is no evaluation, however green CI is.
+  The `greenlight-evaluate` label or assigning `comfy-greenlight-bot` triggers
+  evaluation only, without approval eligibility.
 - Evaluation runs after CI on the exact head; a new head dismisses any earlier approval.
 - Approval publishes only when all five axes are green — yellow posts a comment, no approval.
 - Only trusted authors are evaluated (comfy-cloud-team; `cloud-code-bot`, `claude`,
