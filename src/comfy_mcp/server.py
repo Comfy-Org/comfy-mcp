@@ -3650,15 +3650,15 @@ def server_info() -> dict[str, Any]:
     Wraps ``comfy env``. Call this first to confirm a local ComfyUI is up before
     running a workflow.
 
-    No tool on this server installs ComfyUI. Suspect it is not installed only
-    when ``workspace.exists`` is false (``warnings`` holds
-    ``workspace_not_found``), ``server.running`` is false and there is no
-    ``comfy_target`` or ``comfy_local_url``; older comfy-cli omits ``exists``,
-    which proves nothing. A Desktop/portable install comfy-cli does not know
-    also shows ``exists: false``. Then tell the user to run ``comfy install`` in a terminal
-    (with the comfy-cli this server uses, ``COMFY_BIN`` if set), or
-    ``comfy set-default <path>`` for an install they already have. Without a
-    shell tool of your own, do not offer to run either; with one, ask first.
+    Suspect ComfyUI is not installed only when ``workspace.exists`` is false
+    (``warnings`` holds ``workspace_not_found``), ``server.running`` is false
+    and there is no ``comfy_target`` or ``comfy_local_url``; older comfy-cli
+    omits ``exists``, which proves nothing. A Desktop/portable install
+    comfy-cli does not know also shows ``exists: false``, so offer
+    ``comfy set-default <path>`` for an install they already have. Otherwise
+    call ``install_comfyui``, which asks the user first; on a client that
+    cannot prompt, tell the user to run ``comfy install`` in a terminal (with
+    the comfy-cli this server uses, ``COMFY_BIN`` if set).
 
     Returns:
         ``server.running``/``server.url``/``workspace``/``python`` — the
@@ -9925,7 +9925,8 @@ _UPDATE_LOCK = threading.Lock()
 # hunting for an in-flight call that does not exist. Same reasoning as
 # `_SWITCH_UPDATE_BUSY` / `_INSTALL_UPDATE_BUSY`; keep the three in step.
 _UPDATE_BUSY = (
-    "an update, version switch or node install is already running in this server; "
+    "a ComfyUI install, update, version switch or node install is already running "
+    "in this server; "
     "`comfy update` mutates the ComfyUI git checkout and Python environment, so "
     "two at once can corrupt the install. Wait for the in-flight call to finish "
     "(up to 30 minutes for a core update) and call again. Nothing was updated."
@@ -10147,6 +10148,276 @@ async def update_comfyui(
     # that then runs a second `git`/`pip` against the same workspace and venv.
     job.add_done_callback(lambda _job: _UPDATE_LOCK.release())
     return await asyncio.wrap_future(job)
+
+
+# ---------------------------------------------------------------------------
+# install_comfyui — first-run setup on a machine with no ComfyUI
+# ---------------------------------------------------------------------------
+
+# A fresh install downloads ComfyUI, torch and every requirement: the same
+# shape as a core update, and measured at ~170s for a CPU install on a clean
+# Linux container. Same ceiling as `_UPDATE_TIMEOUT` so slow torch wheels are
+# never killed halfway. Named apart from `_INSTALL_TIMEOUT`, which is the
+# custom-node install's.
+_COMFYUI_INSTALL_TIMEOUT = _UPDATE_TIMEOUT
+
+# The caller's `gpu` never reaches argv: it is looked up here. `"auto"` is
+# resolved by :func:`_detect_install_gpu` before lookup. comfy-cli also has a
+# hidden `--intel-arc`; it is left out on purpose rather than exposing a flag
+# the CLI itself hides.
+_INSTALL_GPU_FLAGS: dict[str, str] = {
+    "nvidia": "--nvidia",
+    "amd": "--amd",
+    "apple": "--m-series",
+    "cpu": "--cpu",
+}
+_INSTALL_GPU_CHOICES = ("auto", *_INSTALL_GPU_FLAGS)
+
+
+def _detect_install_gpu() -> str:
+    """Best local guess for ``gpu="auto"``.
+
+    Needed because ``comfy --skip-prompt install`` with no GPU flag does not pick
+    one: its GPU question is skipped, it prints "No GPU option selected" and
+    exits 1. Apple silicon -> ``apple``; an ``nvidia-smi`` on PATH -> ``nvidia``;
+    a ``rocm-smi`` -> ``amd``; anything else -> ``cpu``, which always installs.
+    The guess is shown to the user in the consent prompt before anything runs.
+    """
+    if sys.platform == "darwin":
+        import platform as _platform
+
+        return "apple" if _platform.machine() == "arm64" else "cpu"
+    if shutil.which("nvidia-smi"):
+        return "nvidia"
+    if shutil.which("rocm-smi"):
+        return "amd"
+    return "cpu"
+
+
+class InstallComfyUIApproval(BaseModel):
+    """What the client returns from the first-install prompt.
+
+    Same affirmative-answer design as :class:`UpdateAllApproval`: an accept that
+    never actually answered lands on the ``False`` default and is a refusal.
+    """
+
+    approve: bool = Field(
+        default=False,
+        title="Install ComfyUI on this machine?",
+        description=(
+            "Yes downloads ComfyUI and its Python dependencies (several GB, "
+            "including PyTorch) and sets it up as comfy-cli's workspace. No "
+            "cancels it and installs nothing."
+        ),
+    )
+
+
+_INSTALL_COMFYUI_APPROVAL_WORDING = _ApprovalWording(
+    subject="ComfyUI install",
+    what="installing ComfyUI",
+    nothing_done="Nothing was installed.",
+    escape_hatch=(
+        " If this client cannot show prompts, run `comfy install` in a terminal "
+        "instead."
+    ),
+    consent_token="install_comfyui",
+)
+
+
+def _install_comfyui_stakes(gpu: str, workspace: str | None) -> str:
+    where = (
+        f"into {_display_caller_text(workspace, _ELICIT_PATH_DISPLAY_MAX)}"
+        if workspace
+        else "into comfy-cli's default workspace"
+    )
+    return (
+        f"This downloads ComfyUI and its Python dependencies {where}, for "
+        f"{gpu!r} hardware: several GB including PyTorch, usually a few minutes "
+        "and up to 30. It runs `pip install` for ComfyUI's own requirements "
+        "and the ComfyUI-Manager node manager."
+    )
+
+
+def _existing_comfyui_workspace(workspace: str | None) -> str | None:
+    """The path of a ComfyUI already at the install target, or ``None``.
+
+    With an explicit ``workspace``, that directory counts as taken if it holds
+    anything. Without one, ``comfy env``'s resolved workspace counts if it is a
+    directory with ComfyUI's ``main.py``. Fails OPEN when ``comfy env`` cannot
+    be read: comfy-cli's own install then decides, and on a machine where
+    ComfyUI was never installed that read is exactly what tends to fail.
+    """
+    if workspace:
+        path = os.path.expanduser(workspace)
+        if not os.path.lexists(path):
+            return None
+        if not os.path.isdir(path):
+            return path  # a file or broken link is not an empty target
+        try:
+            return path if os.listdir(path) else None
+        except OSError:
+            return path  # unreadable counts as taken: fail closed
+    report = _workspace_report()
+    path = report.get("path") if report else None
+    if isinstance(path, str) and os.path.isfile(os.path.join(path, "main.py")):
+        return path
+    return None
+
+
+def _is_absolute_workspace(workspace: str) -> bool:
+    """Pure string check (``expanduser`` reads only ``$HOME``), kept sync."""
+    return os.path.isabs(os.path.expanduser(workspace))
+
+
+def _install_comfyui_argv(gpu: str, workspace: str | None) -> list[str]:
+    """``--skip-prompt`` and ``--workspace`` are comfy-cli GLOBAL options, so
+    they go before ``install``; ``gpu`` is already a key of the flag table."""
+    args = ["--skip-prompt"]
+    if workspace:
+        args += ["--workspace", os.path.expanduser(workspace)]
+    return [*args, "install", _INSTALL_GPU_FLAGS[gpu]]
+
+
+async def _resolve_install_comfyui_consent(
+    confirm_install: bool, gpu: str, workspace: str | None, ctx: Context | None
+) -> None:
+    """Return only if the USER approved this install; otherwise raise.
+
+    Same posture as :func:`_resolve_update_all_consent`: a client that can be
+    prompted is ALWAYS prompted (``confirm_install=True`` does not skip it), an
+    unknown capability counts as capable, and only a client that cannot be
+    prompted falls back to the explicit flag.
+    """
+    stakes = _install_comfyui_stakes(gpu, workspace)
+    if _client_elicitation_support(ctx) is not False:
+        approved = await _elicit_approval(
+            ctx,
+            f"Install ComfyUI on this machine? {stakes} Declining cancels it "
+            "and installs nothing.",
+            InstallComfyUIApproval,
+            _INSTALL_COMFYUI_APPROVAL_WORDING,
+        )
+        if approved:
+            return
+        raise ComfyCliError(
+            "ComfyUI install not confirmed: the prompt to install ComfyUI was "
+            f"declined. Nothing was installed.{_DECLINE_MAY_BE_AUTOMATIC}"
+        )
+    if not confirm_install:
+        raise ComfyCliError(
+            "ComfyUI install not confirmed: this client cannot show a "
+            f"confirmation prompt, so install_comfyui requires "
+            f"confirm_install=True. {stakes} Ask the USER first and pass it only "
+            "once they have actually agreed, never just to clear this error. "
+            "Nothing was installed."
+        )
+
+
+@mcp.tool(
+    annotations=types.ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=True,
+    )
+)
+@_resumable_consent
+async def install_comfyui(
+    gpu: str = "auto",
+    workspace: str | None = None,
+    confirm_install: bool = False,
+    ctx: Context | None = None,
+) -> Any:
+    """Install ComfyUI on a machine that has none. Asks the user first.
+
+    Wraps ``comfy install``. Use when no ComfyUI workspace exists, then call
+    ``launch_comfyui``.
+
+    Args:
+        gpu: ``"auto"`` (detects Apple silicon / ``nvidia-smi`` /
+            ``rocm-smi``, else CPU), ``"nvidia"``, ``"amd"``, ``"apple"``,
+            ``"cpu"``.
+        workspace: absolute target directory (empty or absent); default is
+            comfy-cli's.
+        confirm_install: True ONLY once the user agreed, for a client that
+            cannot be prompted; never to clear an error.
+
+    Gotchas:
+        - Refuses if ComfyUI is already there (use ``update_comfyui``).
+        - Takes minutes; refused while an update or node install runs.
+    """
+    normalized = gpu.strip().lower() if isinstance(gpu, str) else ""
+    if normalized not in _INSTALL_GPU_CHOICES:
+        raise ComfyCliError(
+            f"invalid gpu: {gpu!r} — expected one of "
+            f"{', '.join(repr(c) for c in _INSTALL_GPU_CHOICES)}. Nothing was "
+            "installed."
+        )
+    if workspace is not None and (
+        not isinstance(workspace, str) or not workspace.strip()
+    ):
+        raise ComfyCliError(
+            "workspace must be a non-empty path or omitted. Nothing was installed."
+        )
+    if workspace is not None and not _is_absolute_workspace(workspace):
+        # comfy-cli may run from a different cwd than this server, so a
+        # relative path could be checked here and installed somewhere else.
+        raise ComfyCliError(
+            f"workspace must be an absolute path (got {workspace!r}). Nothing "
+            "was installed."
+        )
+    if _remote_target_configured():
+        raise ComfyCliError(
+            "install_comfyui is local-only and this session targets a remote "
+            "ComfyUI (COMFYUI_URL/COMFYUI_HOST is set), which needs no local "
+            "install. Unset those to install locally. Nothing was installed."
+        )
+    resolved = _detect_install_gpu() if normalized == "auto" else normalized
+    existing = await asyncio.to_thread(_existing_comfyui_workspace, workspace)
+    if existing:
+        raise ComfyCliError(
+            f"ComfyUI is already installed at {_display_caller_text(existing, _ELICIT_PATH_DISPLAY_MAX)}; "
+            "install_comfyui never overwrites a workspace. Use update_comfyui "
+            "to update it, or launch_comfyui to start it. If an earlier install "
+            "failed part-way, ask the user to remove that directory or pass "
+            "another empty workspace. Nothing was installed."
+        )
+    if _UPDATE_LOCK.locked():
+        raise ComfyCliError(_UPDATE_BUSY)
+    # Before the lock, for the reason `update_comfyui` gives: a prompt can sit
+    # for `_ELICIT_TIMEOUT`.
+    await _resolve_install_comfyui_consent(confirm_install, resolved, workspace, ctx)
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        raise ComfyCliError(_UPDATE_BUSY)
+    # Again under the lock: the prompt above can sit for minutes, during which
+    # a concurrent call may have installed into the same target.
+    try:
+        existing = await asyncio.to_thread(_existing_comfyui_workspace, workspace)
+    except BaseException:
+        _UPDATE_LOCK.release()
+        raise
+    if existing:
+        _UPDATE_LOCK.release()
+        raise ComfyCliError(
+            f"ComfyUI was installed at {_display_caller_text(existing, _ELICIT_PATH_DISPLAY_MAX)} "
+            "while this request waited for approval; install_comfyui never "
+            "overwrites a workspace. Use launch_comfyui to start it. Nothing "
+            "was installed."
+        )
+    args = _install_comfyui_argv(resolved, workspace)
+    try:
+        job = _UPDATE_EXECUTOR.submit(
+            _run_comfy, *args, timeout=_COMFYUI_INSTALL_TIMEOUT, plain_ok=True
+        )
+    except BaseException:
+        _UPDATE_LOCK.release()
+        raise
+    # The lock belongs to the subprocess, not the request (see update_comfyui).
+    job.add_done_callback(lambda _job: _UPDATE_LOCK.release())
+    result = await asyncio.wrap_future(job)
+    out = dict(result) if isinstance(result, dict) else {"ok": True, "message": result}
+    out.update(gpu=resolved, workspace=workspace, next="launch_comfyui")
+    return out
 
 
 class VersionSwitchApproval(BaseModel):
@@ -13850,6 +14121,75 @@ def _legacy_download_way_out(at_cap: bool) -> str:
     )
 
 
+_MODEL_TYPE_COMFY_CLI_STR = "1.32.0"
+_MODEL_TYPE_NOTE = (
+    f"the installed comfy-cli predates model_type (needs {_MODEL_TYPE_COMFY_CLI_STR}), "
+    "so this saved into its workspace's models/<type> folder, which may not be one "
+    "the running ComfyUI reads (Comfy Desktop). Upgrade comfy-cli "
+    '(`update_comfyui(target="cli")`) rather than downloading again.'
+)
+
+
+def _model_download_args(
+    url: str, relative_path: str | None, filename: str | None, model_type: str | None
+) -> list[str]:
+    """``comfy model download``'s argv for ``download_model`` (without ``--background``).
+
+    ``model_type`` becomes ``--type`` plus the forwarded ``--host``/``--port``:
+    comfy-cli asks THAT server which folder it scans for the type. Comfy Desktop
+    serves on its own port, which only this server discovers (its port-lock), so
+    without forwarding it comfy-cli would ask the default port, find nothing and
+    keep the workspace folder Desktop never reads. A configured remote never gets
+    here: `download_model` refused it first.
+    """
+    args = ["model", "download", "--url", url]
+    if relative_path:
+        args += ["--relative-path", relative_path]
+    if model_type:
+        args += ["--type", model_type]
+        forward = target._forward_target()
+        if forward is not None:
+            host, port, _source = forward
+            args += ["--host", host, "--port", str(port)]
+    if filename:
+        args += ["--filename", filename]
+    return args
+
+
+def _predates_local_model_type(
+    exc: ComfyCliError, url: str, filename: str, model_type: str
+) -> bool:
+    """Is *exc* a comfy-cli before 1.32.0 refusing a local ``--type``?
+
+    Three parse-time shapes, none of which started a transfer: 1.2x-1.31 answer a
+    local ``--type`` with ``model_download_option_conflict`` (``--type`` was
+    cloud-only); a CLI without ``--host`` on this verb rejects that option; an
+    older one rejects ``--type`` itself. The option phrases are discounted when
+    only echoed back from the caller's own values (``clitext``'s usual guard).
+    """
+    if exc.code == "model_download_option_conflict":
+        return True
+    for option in ("--host", "--type"):
+        if clitext._is_missing_option_error(
+            exc, option
+        ) and not clitext._phrase_is_only_the_caller_s(
+            exc,
+            clitext._MISSING_OPTION_RE_TEMPLATE.format(option=re.escape(option)),
+            url,
+            filename,
+            model_type,
+        ):
+            return True
+    return False
+
+
+def _with_model_type_note(payload: Any) -> Any:
+    """``payload`` plus ``model_type_note`` when a dict; anything else unchanged."""
+    if not isinstance(payload, dict):
+        return payload
+    return {**payload, "model_type_note": _MODEL_TYPE_NOTE}
+
+
 async def _legacy_foreground_download(
     args: list[str],
     *,
@@ -14130,6 +14470,7 @@ async def download_model(
     filename: str | None = None,
     wait: bool = True,
     timeout_seconds: float = 110.0,
+    model_type: str | None = None,
 ) -> dict[str, Any]:
     """Download a model file into the LOCAL ComfyUI models dir, by URL.
 
@@ -14144,6 +14485,7 @@ async def download_model(
         relative_path: workspace-relative; first segment must be ``models``
             (e.g. ``models/loras``); a bare folder name like ``loras`` is
             rejected.
+        model_type: folder (``loras``), saved where ComfyUI scans it.
         wait: if True (default), poll until done or ``timeout_seconds`` elapses.
         timeout_seconds: end-to-end budget for the waited call, submit
             included; default 110s sits under a typical client's ~120s budget.
@@ -14196,11 +14538,14 @@ async def download_model(
         relative_path = argv._guard_model_relative_path(relative_path)
     if filename:
         filename = argv._guard_model_filename(filename)
-    args = ["model", "download", "--url", url]
-    if relative_path:
-        args += ["--relative-path", relative_path]
-    if filename:
-        args += ["--filename", filename]
+    if model_type:
+        if relative_path:
+            raise ComfyCliError(
+                "pass model_type or relative_path, not both: both name where the file goes"
+            )
+        model_type = argv._guard_model_type(model_type)
+    args = _model_download_args(url, relative_path, filename, model_type)
+    legacy_type = False
     submit_timeout = _DOWNLOAD_SUBMIT_TIMEOUT
     deadline: float | None = None
     if wait:
@@ -14238,9 +14583,34 @@ async def download_model(
         # payload with no `download_id` in it. Off-loaded to a worker thread for
         # the reason the `run_workflow` submit is: a blocking subprocess on the
         # event loop stalls every other concurrent MCP request.
-        submitted = await asyncio.to_thread(
-            _run_comfy, *args, "--background", timeout=submit_timeout
-        )
+        try:
+            submitted = await asyncio.to_thread(
+                _run_comfy, *args, "--background", timeout=submit_timeout
+            )
+        except ComfyCliError as exc:
+            if not model_type or not _predates_local_model_type(
+                exc, url, filename or "", model_type
+            ):
+                raise
+            # A comfy-cli before 1.32.0 refuses a local `--type` (or the
+            # `--host`/`--port` naming Desktop's server) while parsing, before any
+            # transfer, so the old destination is safe to submit instead. It is
+            # the workspace folder, which the result says.
+            relative_path = f"models/{model_type}"
+            args = _model_download_args(url, relative_path, filename, None)
+            legacy_type = True
+            if deadline is not None:
+                # One end-to-end budget: the rejected submit's time is spent.
+                submit_timeout = min(submit_timeout, deadline - time.monotonic())
+                if submit_timeout <= 0:
+                    raise ComfyCliError(
+                        "download_model: timeout_seconds ran out before the "
+                        "models/<type> retry for an older comfy-cli; nothing was "
+                        "downloaded, call again"
+                    ) from exc
+            submitted = await asyncio.to_thread(
+                _run_comfy, *args, "--background", timeout=submit_timeout
+            )
     except ComfyCliError as exc:
         # An installed comfy-cli that predates the background download rejects
         # `--background` at parse time, before it ran anything — so falling back
@@ -14273,18 +14643,21 @@ async def download_model(
         # `_legacy_foreground_download` so it can be deleted as one function once
         # this repo's comfy-cli floor rises past that release, rather than being
         # excavated out of the middle of this tool.
-        return await _legacy_foreground_download(
+        legacy = await _legacy_foreground_download(
             args,
             deadline=deadline,
             relative_path=relative_path,
             filename=filename,
             submit_exc=exc,
         )
+        return _with_model_type_note(legacy) if legacy_type else legacy
     # Validate the handle on BOTH paths. `wait=False` hands the envelope straight
     # to the caller, so a malformed or version-skewed one would otherwise leave a
     # transfer running detached behind a payload with nothing to poll or cancel
     # it by — the same broken contract the waiting path already refuses.
     download_id = _submitted_download_id(submitted)
+    if legacy_type:
+        submitted = _with_model_type_note(submitted)
     if not wait:
         # Already keyed `download_id` by comfy-cli's own submit envelope, so
         # this is a no-op today. Routed through it anyway so every payload this
@@ -14331,6 +14704,8 @@ async def download_model(
             timed_out=exc.timed_out,
             data=exc.data,
         ) from exc
+    if legacy_type:
+        result = _with_model_type_note(result)
     if result.get("timed_out"):
         # A download still running at the bound is PROGRESS, not a failure —
         # returning it (with the id to resume from) instead of raising is the
@@ -14751,18 +15126,53 @@ _WORKFLOW_MODELS_TARGET_NOTE = (
 )
 
 # The same split without a configured remote: Comfy Desktop's discovered port or
-# comfy-cli's own COMFY_LOCAL_URL is checked, while `comfy model download` writes
-# into comfy-cli's WORKSPACE models folder, which need not be the one that
-# ComfyUI reads. The re-check then stays false forever; without this caveat an
-# agent following the loop re-downloads multi-GB files. Stated, not adjudicated:
-# this server cannot see which folders that ComfyUI reads.
+# comfy-cli's own COMFY_LOCAL_URL is checked. `download_model(model_type=...)` asks
+# that ComfyUI which folder it scans, but falls back to comfy-cli's WORKSPACE
+# models folder when the server cannot say (an older comfy-cli, a server in a
+# container whose paths are not on this disk). The re-check then stays false
+# forever; without this caveat an agent following the loop re-downloads multi-GB
+# files. Stated, not adjudicated: this server cannot see which folders it reads.
 _WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY = "download_note"
 _WORKFLOW_MODELS_DOWNLOAD_NOTE = (
-    "this check read {where}; download_model writes into comfy-cli's workspace "
-    "models folder, which may not be one that ComfyUI reads. If a file is still "
-    "missing here after its download completed, do not download it again: tell "
-    "the user where it landed and which folder their ComfyUI reads models from."
+    "this check read {where}; download_model saves into the folder that ComfyUI "
+    "scans for each model_type when it can tell, else comfy-cli's workspace models "
+    "folder, which it may not read. If a file is still missing here after its "
+    "download completed, do not download it again: tell the user where it landed "
+    "(the download's `dest`) and which folder their ComfyUI reads models from."
 )
+
+
+def _download_by_model_type(data: Any) -> Any:
+    """Rewrite each ``missing[].download`` to name the folder by ``model_type``.
+
+    comfy-cli's row offers ``relative_path: models/<folder>``, which comfy-cli
+    honours exactly: the WORKSPACE folder, one Comfy Desktop never reads. The row's
+    own ``folder`` as ``model_type`` makes comfy-cli ask the running ComfyUI where
+    that type goes. Only rows whose ``relative_path`` is exactly
+    ``models/<folder>`` are rewritten, so anything else comfy-cli offers passes
+    through untouched. The keys stay ``download_model``'s arguments.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("missing"), list):
+        return data
+    rows = []
+    for row in data["missing"]:
+        download = row.get("download") if isinstance(row, dict) else None
+        folder = row.get("folder") if isinstance(row, dict) else None
+        if (
+            isinstance(download, dict)
+            and isinstance(folder, str)
+            and folder
+            and download.get("relative_path") == f"models/{folder}"
+        ):
+            row = {
+                **row,
+                "download": {
+                    **{k: v for k, v in download.items() if k != "relative_path"},
+                    "model_type": folder,
+                },
+            }
+        rows.append(row)
+    return {**data, "missing": rows}
 
 
 @mcp.tool(
@@ -14786,9 +15196,9 @@ def workflow_models(workflow_path: str, object_info_path: str = "") -> Any:
     checked; see ``workflow_deps``); ``warnings``; ``stale``.
 
     Flow: name each file and host to the user (URLs come from third-party
-    notes), ``download_model(**row["download"])`` per row; once each is
-    ``completed``, call this again WITHOUT ``object_info_path``: ``ready:
-    true`` confirms. Still missing after ``completed``: it landed where this
+    notes), ``download_model(**row["download"])`` per row;
+    once each is ``completed``, call this again WITHOUT ``object_info_path``:
+    ``ready: true`` confirms. Still missing after ``completed``: it landed where this
     ComfyUI does not read (``download_note``); never re-download, tell the
     user. ``download`` null (``reason`` says why): ``search_models`` or ask
     the user, never guess.
@@ -14842,6 +15252,7 @@ def workflow_models(workflow_path: str, object_info_path: str = "") -> Any:
             no_envelope=exc.no_envelope,
             returncode=exc.returncode,
         ) from exc
+    data = _download_by_model_type(data)
     if object_info_path:
         return data
     try:

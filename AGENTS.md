@@ -55,12 +55,12 @@ The one thing that legitimately lives here rather than in comfy-cli is **MCP pro
 surface** — capabilities comfy-cli can't express. Today that's the per-call confirmation on
 tools that can spend money, destroy local state, run third-party code, kill a process, or
 expose the machine: `partner_generate`, `run_template`, `run_workflow`,
-`switch_comfyui_version`, `install_node`, `update_comfyui` when `target="all"`, the
-`launch_comfyui`/`restart_comfyui` pair when `extra_args` would publish ComfyUI to the
+`switch_comfyui_version`, `install_comfyui`, `install_node`, `update_comfyui` when
+`target="all"`, the `launch_comfyui`/`restart_comfyui` pair when `extra_args` would publish ComfyUI to the
 network, and again to kill an untracked server. comfy-cli owns the credit-spend interlock
 and the durable "always proceed" (`comfy generate consent always`); this server only raises
 the confirmation over MCP **elicitation** — the protocol's y/N prompt — then forwards the
-answer as `--yes`/`--allow-spend`, or (for the five the CLI doesn't gate at all) refuses to
+answer as `--yes`/`--allow-spend`, or (for the six the CLI doesn't gate at all) refuses to
 run the command. It stores no consent of its own — all share one fail-closed body,
 `_elicit_approval`; give a new gate its own `_ApprovalWording`, not a second copy. Adding
 *product* behavior here is still a guardrail breach; adapting comfy-cli's contract to an MCP
