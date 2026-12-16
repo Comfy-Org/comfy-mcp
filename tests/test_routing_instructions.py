@@ -434,19 +434,18 @@ def test_server_info_adds_no_hardware_parsing(monkeypatch, patched_run):
     assert "env" in calls[0]["cmd"]
 
 
-def test_server_info_docstring_says_no_tool_installs_comfyui():
-    """With no workspace, the agent must hand ``comfy install`` to the user.
+def test_server_info_docstring_routes_missing_comfyui_to_install_comfyui():
+    """With no workspace, the agent reaches for ``install_comfyui``.
 
-    No tool here installs ComfyUI from nothing. Without this paragraph, an agent
-    in a client with no shell offered "I'll install it" in 4 of 4 runs after
-    ``server_info`` reported ``workspace_not_found``; with it, 0 of 3 did.
-
-    Interim: true while no tool installs ComfyUI. When ``install_comfyui``
-    lands it must rewrite this paragraph to point at that tool and replace
-    this test, or the docstring tells agents something false.
+    Before that tool existed this paragraph said no tool installs ComfyUI, and
+    handed ``comfy install`` to the user (a shell-less agent otherwise offered
+    to install in 4 of 4 runs). Now a tool does, so that sentence would be
+    false: the paragraph points at the tool and keeps ``comfy install`` only as
+    the fallback for a client that cannot prompt.
     """
     doc = " ".join((server.server_info.__doc__ or "").split())
-    assert "No tool on this server installs ComfyUI" in doc
+    assert "No tool on this server installs ComfyUI" not in doc
+    assert "install_comfyui" in doc
     assert "workspace_not_found" in doc
     assert "comfy install" in doc
 

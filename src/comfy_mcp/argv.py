@@ -1073,6 +1073,31 @@ def _guard_model_relative_path(relative_path: str) -> str:
     return relative_path
 
 
+# A models folder KEY as ComfyUI names them (`loras`, `upscale_models`): one plain
+# segment. The same rule comfy-cli applies to `model download --type` locally and to
+# a folder read from a workflow's download notes.
+_MODEL_TYPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _guard_model_type(model_type: str) -> str:
+    """Reject a ``model_type`` that is not one models folder name.
+
+    ``download_model``'s ``model_type`` becomes ``--type``: the folder KEY the
+    running ComfyUI is asked about, never a path, so a separator, a ``..`` run or
+    anything option-shaped is refused here as well as by comfy-cli. Returns the
+    value unchanged.
+    """
+    _guard_arg_len("model_type", model_type)
+    _reject_option_like("model_type", model_type)
+    _reject_nul("model_type", model_type)
+    if not _MODEL_TYPE_RE.fullmatch(model_type) or ".." in model_type:
+        raise ComfyCliError(
+            f"invalid model_type: {model_type!r} (one models folder name, like "
+            "'loras' or 'upscale_models'; use relative_path for an exact path)"
+        )
+    return model_type
+
+
 def _guard_model_filename(filename: str) -> str:
     """Reject a ``filename`` that is a path rather than a bare output name.
 

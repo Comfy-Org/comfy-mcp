@@ -39,7 +39,7 @@ import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
-from conftest import NO_SUCH_OPTION_STDERR, envelope
+from conftest import NO_SUCH_OPTION_STDERR, CliReply, envelope
 
 from comfy_mcp import argv, failure_log, server
 
@@ -2874,3 +2874,190 @@ def test_a_non_dict_payload_passes_through_untouched(payload):
     key, and rewrapping it would change the result shape — the same position
     the legacy fallback takes on its own non-object payload."""
     assert server._with_download_id(payload, _HANDLE) is payload
+
+
+# ── model_type: the folder the running ComfyUI scans (comfy-cli 1.32.0+) ──
+
+
+def test_download_model_threads_model_type_and_desktop_target(patched_run, monkeypatch):
+    """`--type` plus the discovered Desktop port: comfy-cli asks THAT server where the type goes."""
+    monkeypatch.setattr(
+        server.target,
+        "_forward_target",
+        lambda: ("127.0.0.1", 8000, server.target._COMFY_DESKTOP_PORT_LOCK_SOURCE),
+    )
+    calls = patched_run(envelope(data=_submit()))
+
+    result = _download_model(
+        "https://e.x/RealESRGAN_x2.pth",
+        filename="RealESRGAN_x2.pth",
+        model_type="upscale_models",
+        wait=False,
+    )
+
+    assert calls[0]["cmd"][4:] == [
+        "model",
+        "download",
+        "--url",
+        "https://e.x/RealESRGAN_x2.pth",
+        "--type",
+        "upscale_models",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--filename",
+        "RealESRGAN_x2.pth",
+        "--background",
+    ]
+    assert "model_type_note" not in result
+
+
+def test_download_model_type_without_a_discovered_target_forwards_none(
+    patched_run, monkeypatch
+):
+    monkeypatch.setattr(server.target, "_forward_target", lambda: None)
+    calls = patched_run(envelope(data=_submit()))
+
+    _download_model("https://e.x/a.pth", model_type="loras", wait=False)
+
+    assert calls[0]["cmd"][4:] == [
+        "model",
+        "download",
+        "--url",
+        "https://e.x/a.pth",
+        "--type",
+        "loras",
+        "--background",
+    ]
+
+
+def test_download_model_type_and_relative_path_are_refused_together(patched_run):
+    calls = patched_run(envelope(data=_submit()))
+
+    with pytest.raises(server.ComfyCliError, match="not both"):
+        _download_model(
+            "https://e.x/a.pth", relative_path="models/loras", model_type="loras"
+        )
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "bad", ["../custom_nodes", "models/loras", "/etc", "-rf", "a\\b", ".x"]
+)
+def test_download_model_rejects_a_model_type_that_is_not_one_folder(patched_run, bad):
+    calls = patched_run(envelope(data=_submit()))
+
+    with pytest.raises(server.ComfyCliError, match="model_type"):
+        _download_model("https://e.x/a.pth", model_type=bad)
+    assert calls == []
+
+
+def test_an_older_comfy_cli_falls_back_to_the_workspace_folder_and_says_so(
+    patched_run, monkeypatch
+):
+    """1.2x-1.31 refuse a local `--type` at parse time; the workspace folder is the old behavior."""
+    monkeypatch.setattr(server.target, "_forward_target", lambda: None)
+    refused = envelope(
+        ok=False,
+        data=None,
+        error={
+            "code": "model_download_option_conflict",
+            "message": "--type applies only to --where cloud; a local download picks its folder with --relative-path.",
+        },
+    )
+    calls = patched_run(
+        replies=[CliReply(refused, returncode=1), envelope(data=_submit())]
+    )
+
+    result = _download_model("https://e.x/a.pth", model_type="loras", wait=False)
+
+    assert calls[1]["cmd"][4:] == [
+        "model",
+        "download",
+        "--url",
+        "https://e.x/a.pth",
+        "--relative-path",
+        "models/loras",
+        "--background",
+    ]
+    assert "1.32.0" in result["model_type_note"]
+    assert result["download_id"] == "a1b2c3d4e5f6"
+
+
+def test_a_comfy_cli_without_host_on_download_falls_back_too(patched_run, monkeypatch):
+    monkeypatch.setattr(
+        server.target,
+        "_forward_target",
+        lambda: ("127.0.0.1", 8000, server.target._COMFY_DESKTOP_PORT_LOCK_SOURCE),
+    )
+    stderr = NO_SUCH_OPTION_STDERR.replace("'--background'.", "'--host'.    ")
+    calls = patched_run(
+        replies=[CliReply("", returncode=2, stderr=stderr), envelope(data=_submit())]
+    )
+
+    result = _download_model("https://e.x/a.pth", model_type="loras", wait=False)
+
+    assert "--relative-path" in calls[1]["cmd"] and "--host" not in calls[1]["cmd"]
+    assert "model_type_note" in result
+
+
+def test_any_other_failure_is_not_retried(patched_run, monkeypatch):
+    monkeypatch.setattr(server.target, "_forward_target", lambda: None)
+    refused = envelope(
+        ok=False,
+        data=None,
+        error={"code": "model_file_exists", "message": "File already exists"},
+    )
+    calls = patched_run(replies=[CliReply(refused, returncode=1)])
+
+    with pytest.raises(server.ComfyCliError):
+        _download_model("https://e.x/a.pth", model_type="loras", wait=False)
+    assert len(calls) == 1
+
+
+def test_the_legacy_type_retry_spends_the_same_budget(patched_run, monkeypatch):
+    """The rejected `--type` submit's time comes out of `timeout_seconds`."""
+    monkeypatch.setattr(server.target, "_forward_target", lambda: None)
+    refused = envelope(
+        ok=False,
+        data=None,
+        error={"code": "model_download_option_conflict", "message": "x"},
+    )
+    calls = patched_run(
+        replies=[CliReply(refused, returncode=1), envelope(data=_submit())]
+    )
+    # 50s pass during the rejected submit (the clock reads 0 until it spawned).
+    monkeypatch.setattr(server.time, "monotonic", lambda: 50.0 if calls else 0.0)
+
+    with pytest.raises(server.ComfyCliError, match="ran out") as raised:
+        _download_model("https://e.x/a.pth", model_type="loras", timeout_seconds=10)
+    assert len(calls) == 1
+    assert raised.value.timed_out is True
+
+
+def test_the_foreground_fallback_keeps_the_model_type_note(patched_run, monkeypatch):
+    """`--type` refused, then `--background` refused: the foreground result still says where it went."""
+    monkeypatch.setattr(server.target, "_forward_target", lambda: None)
+    refused = envelope(
+        ok=False,
+        data=None,
+        error={"code": "model_download_option_conflict", "message": "x"},
+    )
+
+    async def fake_legacy(args, **_kw):
+        return {"background_unsupported": True, "args": args}
+
+    monkeypatch.setattr(server, "_legacy_foreground_download", fake_legacy)
+    patched_run(
+        replies=[
+            CliReply(refused, returncode=1),
+            CliReply("", returncode=2, stderr=NO_SUCH_OPTION_STDERR),
+        ]
+    )
+
+    result = _download_model("https://e.x/a.pth", model_type="loras", wait=False)
+
+    assert result["background_unsupported"] is True
+    assert "--relative-path" in result["args"]
+    assert "1.32.0" in result["model_type_note"]

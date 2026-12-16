@@ -50,8 +50,11 @@ jobs:
       # by computing them from the PR's commits and excluding the PR author.
       - name: Build author-only allowlist
         id: allowlist
+        # Same `closed` narrowing as the CLA Assistant step below, so an
+        # unmerged close runs no step and makes no API call.
         if: >
-          github.event_name == 'pull_request_target' ||
+          (github.event_name == 'pull_request_target' &&
+            (github.event.action != 'closed' || github.event.pull_request.merged)) ||
           (github.event_name == 'issue_comment' && github.event.issue.pull_request && (
             github.event.comment.body == 'recheck' ||
             github.event.comment.body == 'I have read and agree to the Contributor License Agreement'
@@ -82,8 +85,14 @@ jobs:
       - name: CLA Assistant
         # Run on PR events, on "recheck" comment, or when someone posts the signing phrase.
         # IMPORTANT: this phrase must match `custom-pr-sign-comment` below.
+        # Skip a `closed` event that is not a merge. On any `closed` the action
+        # locks the PR (src/main.ts at the pinned SHA checks only the action,
+        # never `merged`), so a PR closed and reopened within seconds stayed
+        # open AND locked, and a locked PR refuses every new review with
+        # 422 "Issue is locked" -- #341's approval bot hit exactly that.
         if: >
-          github.event_name == 'pull_request_target' ||
+          (github.event_name == 'pull_request_target' &&
+            (github.event.action != 'closed' || github.event.pull_request.merged)) ||
           (github.event_name == 'issue_comment' && github.event.issue.pull_request && (
             github.event.comment.body == 'recheck' ||
             github.event.comment.body == 'I have read and agree to the Contributor License Agreement'
