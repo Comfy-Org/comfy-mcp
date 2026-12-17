@@ -8069,7 +8069,8 @@ def fetch_outputs(
         *blocks,
     ]
     return types.CallToolResult(
-        content=content, structured_content={**metadata, "media": records}
+        content=content,
+        structured_content={**metadata, output_viewer.MEDIA_MANIFEST_KEY: records},
     )
 
 

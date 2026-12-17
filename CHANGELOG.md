@@ -15,6 +15,11 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   already does: that variable can point the run tools at another machine, so
   a local install might not be the ComfyUI runs go to. Nothing is installed
   and the user is not asked.
+- The inline output viewer now plays audio. It read a `files` manifest the
+  server never sent (the server sends `media`), so only images showed and
+  inline audio from `fetch_outputs(inline_images=True)` was dropped. Files
+  that were not inlined (a video, or one past the inline budget) now show
+  their path and size.
 
 ## 0.13.0
 
