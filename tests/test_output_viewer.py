@@ -279,3 +279,183 @@ def test_viewer_renders_inline_audio_and_lists_path_only_files(patched_run, tmp_
     ]
     assert len(path_rows) == 1
     assert any("clip.mp4" in (c["text"] or "") for c in path_rows[0]["children"])
+
+
+def _media_tags(items: list[dict]) -> list[str]:
+    return sorted(
+        c["tag"] for item in items for c in item["children"] if c["tag"] != "div"
+    )
+
+
+def test_fetch_outputs_sends_the_shared_contract_items(patched_run, tmp_path):
+    """`fetch_outputs` opts into contract version 1: one item per file, no bytes.
+
+    The image and audio bytes stay on their content blocks; the items only flag
+    which one each pairs with, so no base64 reaches ``structuredContent``.
+    """
+    (tmp_path / "gen.png").write_bytes(_FAKE_PNG)
+    (tmp_path / "voice.wav").write_bytes(b"RIFF\x00\x00\x00\x00WAVEfake")
+    (tmp_path / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+    patched_run(envelope(data={"downloaded": ["gen.png", "voice.wav", "clip.mp4"]}))
+
+    result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
+
+    structured = result.structured_content
+    assert structured["contract_version"] == 1
+    assert output_viewer.CONTRACT_VERSION == 1
+    assert output_viewer.ITEMS_KEY == "items"
+    items = structured["items"]
+    assert [(i["filename"], i["kind"], i["mime_type"]) for i in items] == [
+        ("gen.png", "image", "image/png"),
+        ("voice.wav", "audio", "audio/wav"),
+        ("clip.mp4", "video", "video/mp4"),
+    ]
+    assert [i.get("image_block") for i in items] == [True, None, None]
+    assert [i.get("audio_block") for i in items] == [None, True, None]
+    assert all(i["prompt_id"] == "pid" for i in items)
+    assert [i["size_bytes"] for i in items] == [r["bytes"] for r in structured["media"]]
+    assert not any("url" in i for i in items)
+    # The agent-facing manifest stays beside the opt-in.
+    assert len(structured["media"]) == 3
+    html = output_viewer.OUTPUT_VIEWER_HTML
+    assert 'var CONTRACT_VERSION_KEY = "contract_version";' in html
+    assert 'var ITEMS_KEY = "items";' in html
+
+
+def test_viewer_draws_contract_items_and_ignores_the_legacy_manifest():
+    """With `contract_version: 1` + `items`, the viewer renders items only."""
+    wire = {
+        "content": [
+            {"type": "text", "text": "{}"},
+            {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+        ],
+        "structuredContent": {
+            "contract_version": 1,
+            "items": [
+                {
+                    "mime_type": "image/png",
+                    "kind": "image",
+                    "filename": "a.png",
+                    "image_block": True,
+                },
+                {
+                    "mime_type": "video/mp4",
+                    "kind": "video",
+                    "filename": "b.mp4",
+                    "size_bytes": 9,
+                },
+            ],
+            # A legacy manifest a v1 viewer must NOT also draw.
+            "media": [
+                {
+                    "path": "/x/c.mp4",
+                    "media_type": "video/mp4",
+                    "bytes": 1,
+                    "inline": False,
+                }
+            ],
+        },
+    }
+
+    items = _items(_render_in_stub_dom(wire))
+
+    assert _media_tags(items) == ["img"]
+    texts = [c["text"] or "" for item in items for c in item["children"]]
+    assert any("b.mp4" in t and "9 bytes" in t for t in texts)
+    assert not any("c.mp4" in t for t in texts)
+
+
+def test_viewer_pairs_nothing_when_flags_and_blocks_disagree():
+    """An `image_block` count that differs from the image blocks pairs nothing."""
+    wire = {
+        "content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"}],
+        "structuredContent": {
+            "contract_version": 1,
+            "items": [
+                {
+                    "mime_type": "image/png",
+                    "kind": "image",
+                    "filename": "a.png",
+                    "image_block": True,
+                },
+                {
+                    "mime_type": "image/png",
+                    "kind": "image",
+                    "filename": "b.png",
+                    "image_block": True,
+                },
+            ],
+        },
+    }
+
+    wire["content"].insert(0, {"type": "text", "text": "saved to /x/a.png"})
+
+    tree = _render_in_stub_dom(wire)
+
+    assert _media_tags(_items(tree)) == []
+    texts = [c["text"] for c in tree["children"]]
+    assert "No inline preview available." in texts
+    assert "saved to /x/a.png" in texts  # the contract's text fallback
+
+
+def test_viewer_shows_text_only_for_an_unknown_contract_version():
+    """A future `contract_version` draws no media, even with legacy arrays present."""
+    wire = {
+        "content": [
+            {"type": "text", "text": "see text"},
+            {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+        ],
+        "structuredContent": {
+            "contract_version": 2,
+            "items": [
+                {
+                    "mime_type": "image/png",
+                    "kind": "image",
+                    "filename": "a.png",
+                    "image_block": True,
+                }
+            ],
+            "media": [
+                {
+                    "path": "/x/a.png",
+                    "media_type": "image/png",
+                    "bytes": 3,
+                    "inline": True,
+                }
+            ],
+        },
+    }
+
+    tree = _render_in_stub_dom(wire)
+
+    assert _media_tags(_items(tree)) == []
+    assert "newer viewer" in (tree["children"][0]["text"] or "")
+    assert tree["children"][1]["text"] == "see text"
+
+
+def test_viewer_keeps_the_legacy_manifest_without_the_opt_in():
+    """No `contract_version`: the legacy `media` manifest still renders."""
+    wire = {
+        "content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"}],
+        "structuredContent": {
+            "media": [
+                {
+                    "path": "/x/a.png",
+                    "media_type": "image/png",
+                    "bytes": 3,
+                    "inline": True,
+                },
+                {
+                    "path": "/x/b.mp4",
+                    "media_type": "video/mp4",
+                    "bytes": 4,
+                    "inline": False,
+                },
+            ],
+        },
+    }
+
+    items = _items(_render_in_stub_dom(wire))
+
+    assert _media_tags(items) == ["img"]
+    assert any("b.mp4" in (c["text"] or "") for item in items for c in item["children"])
