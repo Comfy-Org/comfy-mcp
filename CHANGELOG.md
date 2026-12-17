@@ -23,6 +23,14 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   comfy-cli's working directory, `~` expanded, no normalization) and rejects an
   empty `out_path`.
 
+### Changed
+
+- `fetch_outputs(inline_images=True)` now also sends the shared output-viewer
+  contract (`contract_version: 1` and `items`, one per file) in its structured
+  result, and the inline viewer draws from `items`. The `media` manifest is
+  unchanged. Items carry no bytes: an inlined image or audio clip is flagged
+  `image_block` / `audio_block` and its bytes stay on the content block.
+
 ### Fixed
 
 - `install_comfyui` now refuses when `COMFY_LOCAL_URL` is set, as `install_node`
