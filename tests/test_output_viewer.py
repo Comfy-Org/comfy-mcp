@@ -220,7 +220,11 @@ def _render_in_stub_dom(tool_result: dict) -> dict:
         + _DOM_DUMP
     )
     with _REAL_POPEN(
-        [node, "-e", program], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        [node, "-e", program],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        # Node writes UTF-8; a non-UTF-8 locale decoder would garble the em dash.
+        encoding="utf-8",
     ) as proc:
         stdout, stderr = proc.communicate(timeout=30)
     assert proc.returncode == 0, stderr
