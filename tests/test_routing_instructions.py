@@ -432,3 +432,52 @@ def test_server_info_adds_no_hardware_parsing(monkeypatch, patched_run):
     assert result["hardware"] == hardware
     # `hardware` rides the FIRST call, `comfy env` — not a probe of our own.
     assert "env" in calls[0]["cmd"]
+
+
+def test_server_info_docstring_routes_missing_comfyui_to_install_comfyui():
+    """With no workspace, the agent reaches for ``install_comfyui``.
+
+    Before that tool existed this paragraph said no tool installs ComfyUI, and
+    handed ``comfy install`` to the user (a shell-less agent otherwise offered
+    to install in 4 of 4 runs). Now a tool does, so that sentence would be
+    false: the paragraph points at the tool and keeps ``comfy install`` only as
+    the fallback for a client that cannot prompt.
+    """
+    doc = " ".join((server.server_info.__doc__ or "").split())
+    assert "No tool on this server installs ComfyUI" not in doc
+    assert "install_comfyui" in doc
+    assert "workspace_not_found" in doc
+    assert "comfy install" in doc
+
+
+@pytest.mark.parametrize(
+    ("value", "flagged"), [("http://gpu.lan:8188", True), ("", False)]
+)
+def test_server_info_flags_comfy_local_url(patched_run, monkeypatch, value, flagged):
+    """``COMFY_LOCAL_URL`` repoints comfy-cli without producing a ``comfy_target``.
+
+    A stopped server it names must not read as "nothing installed", or the agent
+    tells the user to ``comfy install`` a second ComfyUI. Presence only: the value
+    can carry credentials, so it is never echoed.
+    """
+    monkeypatch.setattr(server, "MIN_COMFY_CLI_VERSION", None)
+    monkeypatch.setattr(server, "_detect_comfy_cli_version", lambda: "1.31.0")
+    for name in ("COMFYUI_URL", "COMFYUI_HOST", "COMFYUI_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", value)
+    patched_run(
+        stdout=envelope(
+            ok=True,
+            data={
+                "server": {"running": False, "url": None},
+                "workspace": {"exists": False},
+                "warnings": [{"code": "workspace_not_found", "message": "x"}],
+            },
+        )
+    )
+    result = server.server_info()
+    assert "comfy_target" not in result
+    assert result.get("comfy_local_url", False) is flagged
+    assert value not in str(result) or not value
+    doc = " ".join((server.server_info.__doc__ or "").split())
+    assert "``comfy_target`` or ``comfy_local_url``" in doc

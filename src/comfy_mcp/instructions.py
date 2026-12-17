@@ -91,7 +91,9 @@ flows:
   `restart_comfyui`. `nodes(action="search")` only searches its selected
   `object_info` catalog; live is default. A `workflow_deps` key that is a repo URL rather
   than a registry id is NOT installable by `install_node`; hand those to the
-  USER. A missing MODEL is `download_model`.
+  USER. A missing MODEL: `workflow_models` lists each missing file; tell the
+  user the files and hosts, `download_model(**row["download"])` each (null
+  `download`: `search_models` or ask), then re-check live once `completed`.
 - Manage in-flight work with `job(action="queue")` (list jobs) and
   `job(action="cancel")`.
 - VRAM is shared with everything else on the machine. Before a heavy run,
@@ -122,6 +124,8 @@ flows:
   (2) set `COMFY_API_KEY` in the MCP client's registration env, or (3)
   persist a key with `comfy auth set comfy-cloud-api-key --key <KEY>`.
   Never put a key in a workflow file.
+- No ComfyUI on this machine yet: `install_comfyui` (asks the user), then
+  `launch_comfyui`.
 - After a detached `launch_comfyui`, read the background server's own output
   with `get_logs` — it tails the captured ComfyUI log (invisible otherwise).
 - Rolling ComfyUI back (or forward) to a specific version — "does this break

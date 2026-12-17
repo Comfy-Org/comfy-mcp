@@ -17,10 +17,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import subprocess
 
 from conftest import envelope
 
 from comfy_mcp import output_viewer, server
+
+# The real process class, bound before any test patches it (the `patched_run`
+# fixture fakes comfy-cli by replacing `subprocess.Popen`).
+_REAL_POPEN = subprocess.Popen
+# Resolved at import for the same reason: the fixture also patches `shutil.which`.
+_NODE = shutil.which("node")
 
 # Any bytes exercise the inline round-trip; the tool does not validate pixels.
 _FAKE_PNG = b"\x89PNG\r\n\x1a\nfake-pixels"
@@ -159,3 +167,115 @@ def test_preview_media_still_returns_its_text_payload(patched_run):
     patched_run(envelope(data=metadata))
 
     assert server.preview_media("track.wav", inline_image=False) == metadata
+
+
+# A stub DOM just wide enough for the viewer script: it records the element tree
+# the script builds so a test can read what a host would show. No real browser.
+_DOM_HARNESS = r"""
+function El(tag) { this.tagName = tag; this.children = []; this.style = { removeProperty: function () {} }; }
+Object.defineProperty(El.prototype, "firstChild", { get: function () { return this.children[0] || null; } });
+El.prototype.appendChild = function (c) { this.children.push(c); return c; };
+El.prototype.removeChild = function (c) { this.children.splice(this.children.indexOf(c), 1); };
+El.prototype.addEventListener = function () {};
+El.prototype.getBoundingClientRect = function () { return { height: 10 }; };
+var root = new El("main");
+var listeners = [];
+var hostWindow = { postMessage: function () {} };
+globalThis.document = {
+  getElementById: function () { return root; },
+  createElement: function (tag) { return new El(tag); },
+  body: new El("body"),
+  documentElement: new El("html"),
+};
+globalThis.window = { parent: hostWindow, addEventListener: function (t, f) { listeners.push(f); } };
+"""
+
+_DOM_DUMP = r"""
+listeners.forEach(function (f) {
+  f({ source: hostWindow, data: { method: "ui/notifications/tool-result", params: { toolResult: RESULT } } });
+});
+function walk(el) {
+  return { tag: el.tagName, src: typeof el.src === "string" ? el.src.slice(0, 16) : null,
+           text: el.textContent || null, children: el.children.map(walk) };
+}
+process.stdout.write(JSON.stringify(walk(root)));
+"""
+
+
+def _render_in_stub_dom(tool_result: dict) -> dict:
+    """Run the viewer's own script against ``tool_result`` and return the DOM it built."""
+    import re
+
+    import pytest
+
+    node = _NODE
+    if node is None:
+        pytest.skip("node is not installed")
+    html = output_viewer.OUTPUT_VIEWER_HTML
+    script = re.search(r"<script>(.*)</script>", html, re.S).group(1)
+    program = (
+        _DOM_HARNESS
+        + script
+        + f"\nvar RESULT = {json.dumps(tool_result)};\n"
+        + _DOM_DUMP
+    )
+    with _REAL_POPEN(
+        [node, "-e", program],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        # Node writes UTF-8; a non-UTF-8 locale decoder would garble the em dash.
+        encoding="utf-8",
+    ) as proc:
+        stdout, stderr = proc.communicate(timeout=30)
+    assert proc.returncode == 0, stderr
+    return json.loads(stdout)
+
+
+def _items(tree: dict) -> list[dict]:
+    return [child for child in tree["children"] if child["tag"] == "div"]
+
+
+def test_viewer_reads_the_manifest_key_fetch_outputs_emits(patched_run, tmp_path):
+    """The manifest key the server emits is the one the viewer reads."""
+    (tmp_path / "gen.png").write_bytes(_FAKE_PNG)
+    patched_run(envelope(data={"downloaded": ["gen.png"]}))
+
+    result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
+
+    assert output_viewer.MEDIA_MANIFEST_KEY in result.structured_content
+    assert output_viewer.MEDIA_MANIFEST_KEY == "media"
+    html = output_viewer.OUTPUT_VIEWER_HTML
+    assert 'var MEDIA_MANIFEST_KEY = "media";' in html
+    assert "structured[MEDIA_MANIFEST_KEY]" in html
+    assert "structured.files" not in html
+
+
+def test_viewer_renders_inline_audio_and_lists_path_only_files(patched_run, tmp_path):
+    """Audio renders as <audio>, an image as <img>, a video as a path-only row."""
+    (tmp_path / "gen.png").write_bytes(_FAKE_PNG)
+    (tmp_path / "voice.wav").write_bytes(b"RIFF\x00\x00\x00\x00WAVEfake")
+    (tmp_path / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+    patched_run(envelope(data={"downloaded": ["gen.png", "voice.wav", "clip.mp4"]}))
+    result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
+    wire = result.model_dump(by_alias=True, mode="json", exclude_none=True)
+    assert any(block["type"] == "audio" for block in wire["content"])
+
+    items = _items(_render_in_stub_dom(wire))
+
+    media_tags = [
+        c["tag"] for item in items for c in item["children"] if c["tag"] != "div"
+    ]
+    assert sorted(media_tags) == ["audio", "img"]
+    assert all(
+        c["src"].startswith("data:")
+        for item in items
+        for c in item["children"]
+        if c["tag"] in ("audio", "img")
+    )
+    path_rows = [
+        item
+        for item in items
+        if any(c["text"] == "File on disk — not inlined." for c in item["children"])
+    ]
+    assert len(path_rows) == 1
+    assert any("clip.mp4" in (c["text"] or "") for c in path_rows[0]["children"])

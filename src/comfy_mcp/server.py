@@ -90,6 +90,8 @@ import anyio.to_thread
 from mcp import types
 from mcp.server.elicitation import render_elicitation_schema
 from mcp.server.mcpserver import Context, Image, MCPServer, RequestStateSecurity
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types.version import HANDSHAKE_PROTOCOL_VERSIONS as _HANDSHAKE_VERSIONS
 from mcp.types.version import is_version_at_least
 from pydantic import BaseModel, Field
 
@@ -764,7 +766,7 @@ def _comfy_env() -> dict[str, str]:
     # second failure mode.
     resolved = shutil.which(COMFY_BIN)
     if resolved:
-        bin_dir = os.path.dirname(os.path.abspath(resolved))
+        bin_dir = os.path.dirname(_absolute_keeping_links(resolved))
         # A directory whose own name contains `os.pathsep` cannot be expressed as
         # a PATH entry — the separator has no escape in either POSIX or Windows
         # PATH syntax, so writing it would split into fragments: the intended
@@ -853,6 +855,63 @@ def _project_root() -> str | None:
             "tool's `init` action is for."
         )
     return root
+
+
+def _spawned_comfy_bin() -> str | None:
+    """Absolute path of the binary a comfy-cli spawn would actually exec, or None.
+
+    Mirrors the spawn, not the server's own cwd. A RELATIVE ``COMFY_BIN`` with a
+    directory part is exec'd by the child after it ``chdir``s to
+    ``cwd=_project_root()``, so it resolves under ``COMFY_PROJECT`` when that is
+    set. A bare name is found through the child's ``PATH``, whose first entry
+    ``_comfy_env`` sets to the absolutized directory of ``shutil.which`` here,
+    so the absolutized ``which`` result is what runs. Absolute either way, so
+    a shell in another directory can still use it.
+
+    Two exceptions follow the spawn too. On Windows ``CreateProcess`` resolves
+    a relative path against the SERVER's cwd, not ``cwd=``, so the project root
+    is not used there. And when ``_comfy_env`` skips the prepend (the found
+    directory contains ``os.pathsep``), the child searches the inherited
+    ``PATH`` after its ``chdir``, so relative entries resolve under the root.
+    """
+    try:
+        root = _project_root()
+    except ComfyCliError:
+        return None
+    candidate = COMFY_BIN
+    if os.path.dirname(COMFY_BIN) and not os.path.isabs(COMFY_BIN):
+        base = os.getcwd() if os.name == "nt" else (root or os.getcwd())
+        candidate = os.path.join(base, COMFY_BIN)
+    resolved = shutil.which(candidate)
+    if (
+        resolved
+        and root
+        and os.name != "nt"
+        and not os.path.dirname(COMFY_BIN)
+        and os.pathsep in os.path.dirname(_absolute_keeping_links(resolved))
+    ):
+        inherited = os.environ.get("PATH")
+        entries = (os.defpath if inherited is None else inherited).split(os.pathsep)
+        child_path = os.pathsep.join(
+            e if os.path.isabs(e) else os.path.join(root, e) for e in entries
+        )
+        resolved = shutil.which(COMFY_BIN, path=child_path)
+    return _absolute_keeping_links(resolved) if resolved else None
+
+
+def _absolute_keeping_links(path: str) -> str:
+    """``path`` made absolute WITHOUT lexically collapsing ``..``.
+
+    ``os.path.abspath`` turns ``link/../bin`` into ``bin``, but the kernel takes
+    ``..`` from the link's target, so the two can name different files. Only
+    ``.`` and repeated separators are dropped, which never changes the file.
+    Windows resolves ``..`` lexically itself, so ``abspath`` is right there.
+    """
+    if os.name == "nt":
+        return os.path.abspath(path)
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    return os.sep + os.sep.join(p for p in path.split(os.sep) if p not in ("", "."))
 
 
 def _comfy_bin_candidates() -> list[str]:
@@ -2265,7 +2324,11 @@ def _unwrap_envelope(
         # validate`) put that report in `data` and set `ok` to the verdict. See
         # `ComfyCliError.data`.
         raise ComfyCliError(
-            text, code=code, returncode=returncode, data=envelope.get("data")
+            text,
+            code=code,
+            returncode=returncode,
+            data=envelope.get("data"),
+            envelope_message=message,
         )
     return envelope.get("data")
 
@@ -3515,7 +3578,12 @@ def _freshness_report() -> Any:
 
     EVERY OTHER failure keeps the raw ``{"error": "<reason>"}`` passthrough — for
     a network failure, a timeout, or a decode error the underlying reason IS the
-    diagnostic, so relaying it is the useful thing to do. ``OSError`` is caught
+    diagnostic, so relaying it is the useful thing to do. A TIMEOUT additionally
+    carries ``"timed_out": True`` alongside that raw message: it is the only
+    failure here that is not comfy-cli misbehaving but this server killing the
+    child at its own deadline, and leaving it unmarked meant a client could tell
+    it from a real comfy-cli failure only by matching the message text — the
+    thing ``unsupported`` above exists to avoid. ``OSError`` is caught
     because a spawn failure on this second subprocess (the env probe already
     succeeded) is still just the freshness probe failing, never grounds to fail
     ``server_info``. ``UnicodeDecodeError`` is caught too: ``_run_comfy_raw``
@@ -3549,6 +3617,19 @@ def _freshness_report() -> Any:
                 ),
                 "unsupported": True,
             }
+        # A TIMEOUT keeps the raw message AND gets its own machine-readable
+        # marker, for the same reason `unsupported` has one: a client should not
+        # have to string-match to tell the two benign cases apart. It is the one
+        # failure here that is not comfy-cli misbehaving but us killing the
+        # child at our own deadline (`ComfyCliError.timed_out`, errors.py), and
+        # the server already knows that at the raise site -- `str(exc)` was
+        # throwing the flag away. An agent told to stop on anything unexpected
+        # reads an unmarked timeout as a fault; `comfy-mcp#336` is that report,
+        # from an install where a cold `comfy outdated` exceeds this 15s budget
+        # on every call. The marker says nothing about WHY it was slow and does
+        # not excuse the slowness -- it only lets the client branch.
+        if isinstance(exc, ComfyCliError) and exc.timed_out:
+            return {"error": str(exc), "timed_out": True}
         return {"error": str(exc)}
 
 
@@ -3567,21 +3648,34 @@ def server_info() -> dict[str, Any]:
     Wraps ``comfy env``. Call this first to confirm a local ComfyUI is up before
     running a workflow.
 
+    Suspect ComfyUI is not installed only when ``workspace.exists`` is false
+    (``warnings`` holds ``workspace_not_found``), ``server.running`` is false
+    and there is no ``comfy_target`` or ``comfy_local_url``; older comfy-cli
+    omits ``exists``, which proves nothing. A Desktop/portable install
+    comfy-cli does not know also shows ``exists: false``, so offer
+    ``comfy set-default <path>`` for an install they already have. Otherwise
+    call ``install_comfyui``, which asks the user first; on a client that
+    cannot prompt, tell the user to run ``comfy install`` in a terminal (with
+    the comfy-cli this server uses, ``COMFY_BIN`` if set).
+
     Returns:
-        ``running``/``url``/``workspace``/``python`` — the LOCAL comfy-cli
-        install, always, even with a remote ComfyUI configured (see below).
-        Plus:
+        ``server.running``/``server.url``/``workspace``/``python`` — the
+        local comfy-cli install, never a ``comfy_target`` remote (see below);
+        ``server.url`` is the address comfy-cli resolves.
+        ``comfy_local_url``: true when ``COMFY_LOCAL_URL`` is set (it can
+        name another host).
+        ``warnings``: comfy-cli's ``{code, message}`` list. Plus:
         - ``hardware`` (GPU/VRAM/RAM), present only when the installed
           comfy-cli reports one — check for the key, then consult the routing
           guidance in the server instructions before starting local generation.
         - ``compatibility``: this server's own version/envelope compatibility
           check; raises before returning on a hard incompatibility.
-        - ``freshness`` (from ``comfy outdated``): ``core``/``packs``
-          staleness. If either is outdated, tell the user to update FIRST
-          (``comfy update comfy`` for core, ``comfy node update <pack>`` for a
-          pack) before concluding the catalog lacks something.
-          ``{"unsupported": true}`` means this comfy-cli cannot answer —
-          nothing is broken.
+        - ``freshness`` (``comfy outdated``): ``core``/``packs`` staleness.
+          If outdated, have the user update FIRST (``comfy update comfy`` /
+          ``comfy node update <pack>``) before concluding a node is missing.
+          ``{"unsupported": true}`` or ``{"timed_out": true}`` (killed at our
+          deadline; a hang can be the fault): UNKNOWN, read ``error``.
+        - ``comfy_bin``: absolute path of the ``comfy`` binary used.
         - ``comfy_target`` (host/port), only when a remote ComfyUI is
           configured (``COMFYUI_URL``/``COMFYUI_HOST``) — the submit/poll
           tools follow it; this call never probes it.
@@ -3610,6 +3704,14 @@ def server_info() -> dict[str, Any]:
     report = _with_reconciled_background(report)
     report["compatibility"] = compat
     report["freshness"] = freshness
+    # The binary this server actually runs. A client with a shell otherwise
+    # spends several calls finding `comfy`, and may find a different one.
+    report["comfy_bin"] = _spawned_comfy_bin()
+    # COMFY_LOCAL_URL repoints comfy-cli without producing a `comfy_target`, so
+    # a stopped server there must not read as "nothing installed" (presence
+    # only; the value can carry credentials and is never echoed).
+    if target._comfy_local_url_is_set():
+        report["comfy_local_url"] = True
     # server_info is the "call first" diagnostic, so surface a malformed remote
     # config as a data field rather than raising — an agent debugging its env
     # then sees WHAT is wrong instead of an opaque failure of the whole tool.
@@ -3998,6 +4100,7 @@ class _LoginChild:
         "stderr_task",
         "reader",
         "result",
+        "owner",
     )
 
     def __init__(
@@ -4017,6 +4120,8 @@ class _LoginChild:
         self.stderr_task = stderr_task
         self.reader: Any = None
         self.result: tuple[int | None, str, str] | None = None
+        # The MCP session that started this flow; see `auth_login`.
+        self.owner: Any = None
 
     def expires_in_s(self) -> int:
         """Seconds left on the child's own callback deadline (never negative).
@@ -4309,7 +4414,7 @@ async def _abandon_login_child(child: _LoginChild) -> None:
         openWorldHint=True,
     )
 )
-async def auth_login() -> Any:
+async def auth_login(ctx: Context | None = None) -> Any:
     """Start Comfy Cloud sign-in; returns an OAuth URL for the USER to open.
 
     Wraps ``comfy cloud login --no-browser``; sign-in continues in the
@@ -4330,8 +4435,18 @@ async def auth_login() -> Any:
     ``comfy cloud login`` in a terminal.
     """
     global _login_child
+    owner = _login_owner(ctx)
     async with _login_lock_for_loop():
         child = _login_child
+        if child is not None and child.owner != owner:
+            # Started by another MCP session (HTTP: a client that connected
+            # after the first one's session ended). Handing it this flow would
+            # give it someone else's OAuth URL, or let it finish that sign-in
+            # with its own account. Reap it and start a flow of its own. Under
+            # stdio there is one session, so this never fires.
+            _login_child = None
+            await _abandon_login_child(child)
+            child = None
         if child is not None and child.is_overdue():
             # Wedged past its own deadline: drop it and fall through to a fresh
             # spawn rather than report a URL nobody can still use.
@@ -4345,8 +4460,61 @@ async def auth_login() -> Any:
             _login_child = None
             return report
         child, payload = await _start_login()
+        child.owner = owner
         _login_child = child
+        _reap_login_at_session_end(ctx, child)
         return payload
+
+
+def _login_owner(ctx: Context | None) -> str | None:
+    """The calling HTTP session's ``Mcp-Session-Id``, or None (stdio, no request).
+
+    Not ``ctx.session``: the SDK builds a fresh ``ServerSession`` for every
+    request, so its identity differs between two calls from the same client and
+    a pending sign-in would be reaped on the very next poll. The transport's
+    session id is stable for the life of an HTTP session, and absent under
+    stdio, where there is only ever one client.
+    """
+    if ctx is None:
+        return None
+    try:
+        headers = ctx.headers
+    except (AttributeError, ValueError):
+        # `Context.request_context` raises ValueError outside a live request.
+        return None
+    if not headers:
+        return None
+    return headers.get("mcp-session-id") or None
+
+
+def _reap_login_at_session_end(ctx: Context | None, child: _LoginChild) -> None:
+    """Abandon ``child`` when the HTTP session that started it ends.
+
+    Without this, a login started by a session that then ends (client DELETE,
+    idle timeout, crash) keeps running until another session calls
+    ``auth_login``, so the first client's browser could still finish that
+    sign-in and change the shared credentials after a new client connected.
+    Registered only for an HTTP session (``child.owner`` set): a stdio
+    connection's teardown is process exit, and a sessionless single-exchange
+    connection closes after every request, which would kill the flow at once.
+    """
+    if child.owner is None or ctx is None:
+        return
+    try:
+        connection = ctx.request_context.session._connection  # SDK keeps it private
+        stack = connection.exit_stack
+    except (AttributeError, ValueError):
+        return
+
+    async def _reap() -> None:
+        global _login_child
+        async with _login_lock_for_loop():
+            if _login_child is not child:
+                return
+            _login_child = None
+        await _abandon_login_child(child)
+
+    stack.push_async_callback(_reap)
 
 
 @mcp.tool(
@@ -7901,7 +8069,8 @@ def fetch_outputs(
         *blocks,
     ]
     return types.CallToolResult(
-        content=content, structured_content={**metadata, "media": records}
+        content=content,
+        structured_content={**metadata, output_viewer.MEDIA_MANIFEST_KEY: records},
     )
 
 
@@ -9401,7 +9570,8 @@ _UPDATE_LOCK = threading.Lock()
 # hunting for an in-flight call that does not exist. Same reasoning as
 # `_SWITCH_UPDATE_BUSY` / `_INSTALL_UPDATE_BUSY`; keep the three in step.
 _UPDATE_BUSY = (
-    "an update, version switch or node install is already running in this server; "
+    "a ComfyUI install, update, version switch or node install is already running "
+    "in this server; "
     "`comfy update` mutates the ComfyUI git checkout and Python environment, so "
     "two at once can corrupt the install. Wait for the in-flight call to finish "
     "(up to 30 minutes for a core update) and call again. Nothing was updated."
@@ -9623,6 +9793,291 @@ async def update_comfyui(
     # that then runs a second `git`/`pip` against the same workspace and venv.
     job.add_done_callback(lambda _job: _UPDATE_LOCK.release())
     return await asyncio.wrap_future(job)
+
+
+# ---------------------------------------------------------------------------
+# install_comfyui — first-run setup on a machine with no ComfyUI
+# ---------------------------------------------------------------------------
+
+# A fresh install downloads ComfyUI, torch and every requirement: the same
+# shape as a core update, and measured at ~170s for a CPU install on a clean
+# Linux container. Same ceiling as `_UPDATE_TIMEOUT` so slow torch wheels are
+# never killed halfway. Named apart from `_INSTALL_TIMEOUT`, which is the
+# custom-node install's.
+_COMFYUI_INSTALL_TIMEOUT = _UPDATE_TIMEOUT
+
+# The caller's `gpu` never reaches argv: it is looked up here. `"auto"` is
+# resolved by :func:`_detect_install_gpu` before lookup. comfy-cli also has a
+# hidden `--intel-arc`; it is left out on purpose rather than exposing a flag
+# the CLI itself hides.
+_INSTALL_GPU_FLAGS: dict[str, str] = {
+    "nvidia": "--nvidia",
+    "amd": "--amd",
+    "apple": "--m-series",
+    "cpu": "--cpu",
+}
+_INSTALL_GPU_CHOICES = ("auto", *_INSTALL_GPU_FLAGS)
+
+
+def _detect_install_gpu() -> str:
+    """Best local guess for ``gpu="auto"``.
+
+    Needed because ``comfy --skip-prompt install`` with no GPU flag does not pick
+    one: its GPU question is skipped, it prints "No GPU option selected" and
+    exits 1. Apple silicon -> ``apple``; an ``nvidia-smi`` on PATH -> ``nvidia``;
+    a ``rocm-smi`` -> ``amd``; anything else -> ``cpu``, which always installs.
+    The guess is shown to the user in the consent prompt before anything runs.
+    """
+    if sys.platform == "darwin":
+        import platform as _platform
+
+        return "apple" if _platform.machine() == "arm64" else "cpu"
+    if shutil.which("nvidia-smi"):
+        return "nvidia"
+    if shutil.which("rocm-smi"):
+        return "amd"
+    return "cpu"
+
+
+class InstallComfyUIApproval(BaseModel):
+    """What the client returns from the first-install prompt.
+
+    Same affirmative-answer design as :class:`UpdateAllApproval`: an accept that
+    never actually answered lands on the ``False`` default and is a refusal.
+    """
+
+    approve: bool = Field(
+        default=False,
+        title="Install ComfyUI on this machine?",
+        description=(
+            "Yes downloads ComfyUI and its Python dependencies (several GB, "
+            "including PyTorch) and sets it up as comfy-cli's workspace. No "
+            "cancels it and installs nothing."
+        ),
+    )
+
+
+_INSTALL_COMFYUI_APPROVAL_WORDING = _ApprovalWording(
+    subject="ComfyUI install",
+    what="installing ComfyUI",
+    nothing_done="Nothing was installed.",
+    escape_hatch=(
+        " If this client cannot show prompts, run `comfy install` in a terminal "
+        "instead."
+    ),
+    consent_token="install_comfyui",
+)
+
+
+def _install_comfyui_stakes(gpu: str, workspace: str | None) -> str:
+    where = (
+        f"into {_display_caller_text(workspace, _ELICIT_PATH_DISPLAY_MAX)}"
+        if workspace
+        else "into comfy-cli's default workspace"
+    )
+    return (
+        f"This downloads ComfyUI and its Python dependencies {where}, for "
+        f"{gpu!r} hardware: several GB including PyTorch, usually a few minutes "
+        "and up to 30. It runs `pip install` for ComfyUI's own requirements "
+        "and the ComfyUI-Manager node manager."
+    )
+
+
+def _existing_comfyui_workspace(workspace: str | None) -> str | None:
+    """The path of a ComfyUI already at the install target, or ``None``.
+
+    With an explicit ``workspace``, that directory counts as taken if it holds
+    anything. Without one, ``comfy env``'s resolved workspace counts if it is a
+    directory with ComfyUI's ``main.py``. Fails OPEN when ``comfy env`` cannot
+    be read: comfy-cli's own install then decides, and on a machine where
+    ComfyUI was never installed that read is exactly what tends to fail.
+    """
+    if workspace:
+        path = os.path.expanduser(workspace)
+        if not os.path.lexists(path):
+            return None
+        if not os.path.isdir(path):
+            return path  # a file or broken link is not an empty target
+        try:
+            return path if os.listdir(path) else None
+        except OSError:
+            return path  # unreadable counts as taken: fail closed
+    report = _workspace_report()
+    path = report.get("path") if report else None
+    if isinstance(path, str) and os.path.isfile(os.path.join(path, "main.py")):
+        return path
+    return None
+
+
+def _is_absolute_workspace(workspace: str) -> bool:
+    """Pure string check (``expanduser`` reads only ``$HOME``), kept sync."""
+    return os.path.isabs(os.path.expanduser(workspace))
+
+
+def _install_comfyui_argv(gpu: str, workspace: str | None) -> list[str]:
+    """``--skip-prompt`` and ``--workspace`` are comfy-cli GLOBAL options, so
+    they go before ``install``; ``gpu`` is already a key of the flag table."""
+    args = ["--skip-prompt"]
+    if workspace:
+        args += ["--workspace", os.path.expanduser(workspace)]
+    return [*args, "install", _INSTALL_GPU_FLAGS[gpu]]
+
+
+async def _resolve_install_comfyui_consent(
+    confirm_install: bool, gpu: str, workspace: str | None, ctx: Context | None
+) -> None:
+    """Return only if the USER approved this install; otherwise raise.
+
+    Same posture as :func:`_resolve_update_all_consent`: a client that can be
+    prompted is ALWAYS prompted (``confirm_install=True`` does not skip it), an
+    unknown capability counts as capable, and only a client that cannot be
+    prompted falls back to the explicit flag.
+    """
+    stakes = _install_comfyui_stakes(gpu, workspace)
+    if _client_elicitation_support(ctx) is not False:
+        approved = await _elicit_approval(
+            ctx,
+            f"Install ComfyUI on this machine? {stakes} Declining cancels it "
+            "and installs nothing.",
+            InstallComfyUIApproval,
+            _INSTALL_COMFYUI_APPROVAL_WORDING,
+        )
+        if approved:
+            return
+        raise ComfyCliError(
+            "ComfyUI install not confirmed: the prompt to install ComfyUI was "
+            f"declined. Nothing was installed.{_DECLINE_MAY_BE_AUTOMATIC}"
+        )
+    if not confirm_install:
+        raise ComfyCliError(
+            "ComfyUI install not confirmed: this client cannot show a "
+            f"confirmation prompt, so install_comfyui requires "
+            f"confirm_install=True. {stakes} Ask the USER first and pass it only "
+            "once they have actually agreed, never just to clear this error. "
+            "Nothing was installed."
+        )
+
+
+@mcp.tool(
+    annotations=types.ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=True,
+    )
+)
+@_resumable_consent
+async def install_comfyui(
+    gpu: str = "auto",
+    workspace: str | None = None,
+    confirm_install: bool = False,
+    ctx: Context | None = None,
+) -> Any:
+    """Install ComfyUI on a machine that has none. Asks the user first.
+
+    Wraps ``comfy install``. Use when no ComfyUI workspace exists, then call
+    ``launch_comfyui``.
+
+    Args:
+        gpu: ``"auto"`` (detects Apple silicon / ``nvidia-smi`` /
+            ``rocm-smi``, else CPU), ``"nvidia"``, ``"amd"``, ``"apple"``,
+            ``"cpu"``.
+        workspace: absolute target directory (empty or absent); default is
+            comfy-cli's.
+        confirm_install: True ONLY once the user agreed, for a client that
+            cannot be prompted; never to clear an error.
+
+    Gotchas:
+        - Refuses if ComfyUI is already there (use ``update_comfyui``).
+        - Takes minutes; refused while an update or node install runs.
+    """
+    normalized = gpu.strip().lower() if isinstance(gpu, str) else ""
+    if normalized not in _INSTALL_GPU_CHOICES:
+        raise ComfyCliError(
+            f"invalid gpu: {gpu!r} — expected one of "
+            f"{', '.join(repr(c) for c in _INSTALL_GPU_CHOICES)}. Nothing was "
+            "installed."
+        )
+    if workspace is not None and (
+        not isinstance(workspace, str) or not workspace.strip()
+    ):
+        raise ComfyCliError(
+            "workspace must be a non-empty path or omitted. Nothing was installed."
+        )
+    if workspace is not None and not _is_absolute_workspace(workspace):
+        # comfy-cli may run from a different cwd than this server, so a
+        # relative path could be checked here and installed somewhere else.
+        raise ComfyCliError(
+            f"workspace must be an absolute path (got {workspace!r}). Nothing "
+            "was installed."
+        )
+    if _remote_target_configured():
+        raise ComfyCliError(
+            "install_comfyui is local-only and this session targets a remote "
+            "ComfyUI (COMFYUI_URL/COMFYUI_HOST is set), which needs no local "
+            "install. Unset those to install locally. Nothing was installed."
+        )
+    resolved = _detect_install_gpu() if normalized == "auto" else normalized
+    existing = await asyncio.to_thread(_existing_comfyui_workspace, workspace)
+    if existing:
+        raise ComfyCliError(
+            f"ComfyUI is already installed at {_display_caller_text(existing, _ELICIT_PATH_DISPLAY_MAX)}; "
+            "install_comfyui never overwrites a workspace. Use update_comfyui "
+            "to update it, or launch_comfyui to start it. If an earlier install "
+            "failed part-way, ask the user to remove that directory or pass "
+            "another empty workspace. Nothing was installed."
+        )
+    if target._comfy_local_url_is_set():
+        # After the existing-workspace check, so a user whose COMFY_LOCAL_URL
+        # names this machine's own install hears "already installed" rather
+        # than advice to unset a working config. Same rule as install_node
+        # (target._reject_remote_node_install):
+        # COMFY_LOCAL_URL repoints the run tools without configuring a target
+        # here and can name another machine, so a local install could land on
+        # this box while runs go elsewhere. Presence only; the value is never
+        # parsed or echoed.
+        raise ComfyCliError(
+            "install_comfyui is local-only and this session's run tools follow "
+            "COMFY_LOCAL_URL, which can name another machine, so a ComfyUI "
+            "installed here might not be the one runs go to. Unset "
+            "COMFY_LOCAL_URL to install on this machine. Nothing was installed."
+        )
+    if _UPDATE_LOCK.locked():
+        raise ComfyCliError(_UPDATE_BUSY)
+    # Before the lock, for the reason `update_comfyui` gives: a prompt can sit
+    # for `_ELICIT_TIMEOUT`.
+    await _resolve_install_comfyui_consent(confirm_install, resolved, workspace, ctx)
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        raise ComfyCliError(_UPDATE_BUSY)
+    # Again under the lock: the prompt above can sit for minutes, during which
+    # a concurrent call may have installed into the same target.
+    try:
+        existing = await asyncio.to_thread(_existing_comfyui_workspace, workspace)
+    except BaseException:
+        _UPDATE_LOCK.release()
+        raise
+    if existing:
+        _UPDATE_LOCK.release()
+        raise ComfyCliError(
+            f"ComfyUI was installed at {_display_caller_text(existing, _ELICIT_PATH_DISPLAY_MAX)} "
+            "while this request waited for approval; install_comfyui never "
+            "overwrites a workspace. Use launch_comfyui to start it. Nothing "
+            "was installed."
+        )
+    args = _install_comfyui_argv(resolved, workspace)
+    try:
+        job = _UPDATE_EXECUTOR.submit(
+            _run_comfy, *args, timeout=_COMFYUI_INSTALL_TIMEOUT, plain_ok=True
+        )
+    except BaseException:
+        _UPDATE_LOCK.release()
+        raise
+    # The lock belongs to the subprocess, not the request (see update_comfyui).
+    job.add_done_callback(lambda _job: _UPDATE_LOCK.release())
+    result = await asyncio.wrap_future(job)
+    out = dict(result) if isinstance(result, dict) else {"ok": True, "message": result}
+    out.update(gpu=resolved, workspace=workspace, next="launch_comfyui")
+    return out
 
 
 class VersionSwitchApproval(BaseModel):
@@ -10455,6 +10910,11 @@ async def install_node(
     """
     guarded = argv._guard_node_names(names)
     names_display = ", ".join(guarded)
+    # `comfy node install` takes no --host/--port: with a remote configured it
+    # would install third-party code into THIS machine's workspace while the
+    # remote never gets the pack. Refused before the prompt and before any spawn.
+    # See `target._reject_remote_node_install`.
+    target._reject_remote_node_install()
     # Everything before the prompt answers one question: could this install
     # proceed at all? A user should not be asked to approve something that is then
     # refused. This peek is advisory — the authoritative, race-free acquire is
@@ -10942,6 +11402,81 @@ def _unmatched_template_tokens(rows: list[dict], query_lower: str) -> list[str]:
 _MIN_RUNNABLE_COMFY_CLI_STR = "1.27.0"
 
 
+def _template_ordered_matches(row: dict, query_lower: str) -> bool:
+    """True if the query's words appear IN ORDER, gaps allowed, inside ONE field.
+
+    Fields are ``name``/``title``/``description`` and each string item of
+    ``tags``/``models`` taken separately, the same vocabulary as the phrase pass.
+
+    The middle tier between :func:`_template_phrase_matches` (consecutive) and
+    :func:`_template_matches` (anywhere, any order). It is the shape of a genuine
+    PHRASING miss: ``MiniMax Text to Video`` against ``MiniMax H3: Text to Video``
+    is the typed words in the typed order with one extra word between them. It
+    is NOT the shape of the widening ``exclude_api`` must never cause:
+    ``image to image`` against ``Text to Image`` has every word but not in order.
+    Same token rules as the phrase pass: whole words, last token may be a prefix.
+    """
+    tokens = _TEMPLATE_WORD_RE.findall(query_lower.lower())
+    if not tokens:
+        return True
+    last = len(tokens) - 1
+    # One field at a time, and each ``tags``/``models`` ITEM is its own field:
+    # flattening would assemble ``image to image`` across a ``Text to Image``
+    # row's title and description, the exact widening this tier exists to stop.
+    fields = [row.get(key) for key in ("name", "title", "description")]
+    for key in ("tags", "models"):
+        fields += _row_str_items(row, key)
+    for value in fields:
+        if not isinstance(value, str):
+            continue
+        i = 0
+        for word in _TEMPLATE_WORD_RE.findall(value.lower()):
+            tok = tokens[i]
+            if word.startswith(tok) if i == last else word == tok:
+                i += 1
+                if i == len(tokens):
+                    return True
+    return False
+
+
+def _exclude_api_emptied_the_phrase_pass(
+    rows_before_exclude_api: list[Any], exclude_api: bool, query: str
+) -> int:
+    """How many phrase matches ``exclude_api`` removed (0: there were none).
+
+    The discriminator for whether :func:`search_templates`' all-words fallback is
+    legitimate. That fallback rescues a PHRASING miss (``MiniMax Text to Video``
+    finding ``MiniMax H3: Text to Video``). It must not rescue a FILTERING miss,
+    because a filter that empties the phrase pass and then hands back a page of
+    loosely-related rows has WIDENED a narrowing instruction. When this is
+    non-zero the caller narrows the fallback to :func:`_template_ordered_matches`
+    rather than dropping it, so one API row matching the phrase cannot cost a
+    free row that is a genuine phrasing miss its rescue.
+
+    Asked as "would the phrase pass have matched WITHOUT the filter?" rather than
+    as "is a filter set at all?", which is the cheap version and costs the rescue
+    in a case the tool's own docstring advertises.
+
+    ``query`` is lowercased here, so a caller cannot get a wrong verdict by
+    passing it as typed.
+
+    KNOWN GAP, stated rather than hidden: the promise covers ``exclude_api``
+    only. ``tag`` / ``type`` / ``model`` / ``provider`` and ``runnable_only``
+    (``--runnable``) are applied INSIDE comfy-cli's ``templates ls``, so the
+    unfiltered row set does not exist on this side and the same widening is
+    still reachable through them. Closing that needs a second ``templates ls``
+    call per search, which is not done.
+    """
+    if not exclude_api or not query:
+        return 0
+    q = query.lower()
+    return sum(
+        1
+        for r in rows_before_exclude_api
+        if _template_is_api(r) and _template_phrase_matches(r, q)
+    )
+
+
 @mcp.tool(
     annotations=types.ToolAnnotations(
         readOnlyHint=True,
@@ -10979,20 +11514,18 @@ def search_templates(
 
     Args:
         query: free-text match over name/title/description/tags/models.
-            Two passes. A PHRASE pass first — the words must appear
-            consecutively — so ``image to image`` stays img2img rather than
-            matching every ``text to image`` row. Only if that finds nothing
-            does an all-words pass run, and the reply then carries
-            ``match: "all-words"`` so a widened result is never mistaken for an
-            exact one. In the all-words pass: EVERY word must prefix a word in
-            the row, so
-            ``MiniMax Text to Video`` finds ``MiniMax H3: Text to Video``, and
-            each extra word only narrows. Word-anchored, so ``flux`` finds
-            ``flux2`` but ``ext`` does not match ``text``. When nothing matches,
-            the reply carries ``unmatched_query_words`` naming the dead words.
+            A PHRASE pass first (words consecutive), so ``image to image``
+            stays img2img, not every ``text to image`` row. If that finds
+            nothing, an all-words pass runs, marked
+            ``match: "all-words"``: EVERY word must prefix a word in the row,
+            so ``MiniMax Text to Video`` finds ``MiniMax H3: Text to Video``.
+            Word-anchored: ``flux`` finds ``flux2``, ``ext`` misses ``text``.
+            No match adds ``unmatched_query_words`` naming the dead words.
         tag/type/model/provider: forwarded filters (``tag``/``type`` exact,
             ``model``/``provider`` substring).
-        exclude_api: drop ``API``-tagged rows.
+        exclude_api: drop ``API``-tagged rows. If that empties the phrase
+            pass, all-words needs the words IN ORDER in one field, whole
+            words but the last (``excluded_api_matches``: phrase hits removed).
         runnable_only: keep only templates every weight for which is already on
             THIS install (``comfy templates ls --runnable``) — comfy-cli's own
             runnable filter. Weights only — step-4 validation is still
@@ -11084,10 +11617,12 @@ def search_templates(
             f"unexpected `comfy templates ls` payload: {bad} of {len(rows)} rows "
             "are not objects. comfy-cli's output shape may have drifted."
         )
+    before_exclude_api = rows
     if exclude_api:
         rows = [r for r in rows if not _template_is_api(r)]
     unmatched: list[str] = []
     relaxed = False
+    excluded_api_matches = 0
     if query:
         q = query.lower()
         candidates = rows
@@ -11100,16 +11635,35 @@ def search_templates(
         # Falling back only when the precise pass finds NOTHING means recall is
         # gained without ever diluting a query that already worked.
         rows = [r for r in candidates if _template_phrase_matches(r, q)]
+        # ...but NOT when `exclude_api` is what emptied the phrase pass. A
+        # filter is a narrowing instruction and must not turn that miss into loose matches:
+        # `exclude_api=True` on `image to image` turned 2 correct rows into 11+
+        # wrong ones, because the filter removed the only phrase matches and the
+        # all-words pass then matched every `X to Image` row on the word `to`.
+        # See :func:`_exclude_api_emptied_the_phrase_pass` for why this is asked
+        # as "would it have matched unfiltered?" and not "is a filter set?".
         if not rows:
-            rows = [r for r in candidates if _template_matches(r, q)]
+            excluded_api_matches = _exclude_api_emptied_the_phrase_pass(
+                before_exclude_api, exclude_api, q
+            )
+            # When the filter emptied the phrase pass, only an IN-ORDER match is
+            # still a phrasing rescue; the any-order pass is what turned
+            # `image to image` into every `Text to Image` row.
+            rescue = (
+                _template_ordered_matches if excluded_api_matches else _template_matches
+            )
+            rows = [r for r in candidates if rescue(r, q)]
             relaxed = bool(rows)
-        if not rows and not runnable_only:
+        if not rows and not runnable_only and not excluded_api_matches:
             # Only computed on the empty path, where it is the whole value: a
             # populated result needs no explanation. Not under `runnable_only`:
             # `candidates` is then only the runnable subset, so a word matching
             # nothing in it may still match a template whose weights are
             # missing, and "matched nothing in the gallery" would be false.
-            unmatched = _unmatched_template_tokens(candidates, q)
+            # Vocabulary from the rows BEFORE `exclude_api`: the hint claims a
+            # word "matched nothing in the gallery", and an API row is still
+            # in the gallery.
+            unmatched = _unmatched_template_tokens(before_exclude_api, q)
 
     total = len(rows)
     offset = max(0, offset)
@@ -11129,6 +11683,16 @@ def search_templates(
         # word but not as the phrase that was typed, which is worth knowing
         # before picking one.
         result["match"] = "all-words"
+    if excluded_api_matches and not rows:
+        # Say WHY it is empty: the phrase exists, the filter removed it. A bare
+        # `total: 0` reads as "no such capability".
+        result["excluded_api_matches"] = excluded_api_matches
+        result["hint"] = (
+            f"{excluded_api_matches} template(s) match this phrase but are "
+            "API-tagged and were removed by exclude_api=True. No free template "
+            "within the active filters has these words in this order inside "
+            "one field (name, title, description, or a single tag or model)."
+        )
     if unmatched:
         result["unmatched_query_words"] = unmatched
         result["hint"] = (
@@ -11689,14 +12253,43 @@ def fetch_template(name: str, out_path: str, check_local: bool = True) -> dict:
     )
     argv._reject_nul("name", name)
     argv._reject_nul("out_path", out_path)
-    _run_comfy("templates", "fetch", name, "--out", out_path, timeout=60.0)
-    path = os.path.abspath(out_path)
+    # comfy-cli runs with `cwd=_project_root()`, so a relative `out_path` lands
+    # under COMFY_PROJECT, not this server's cwd. Anchor it once to the child's
+    # cwd and hand comfy-cli that same string, so the returned `path` is the file
+    # actually written. Joined, never normalized: `os.path.abspath` collapses
+    # `link/..` as text before the kernel follows `link`, which would redirect
+    # the write, and it drops a trailing separator. Only a bare `~` or a `~/`
+    # prefix is expanded; `~name` stays a literal relative name.
+    path = os.path.join(_project_root() or os.getcwd(), _expand_home(out_path))
+    argv._guard_arg_len("out_path", path)
+    _run_comfy("templates", "fetch", name, "--out", path, timeout=60.0)
     return {
         "path": path,
         "local_check": _local_template_check(path)
         if check_local
         else _check_not_requested(),
     }
+
+
+def _expand_home(path: str) -> str:
+    """Expand a bare ``~`` or a ``~/`` (or ``~\\``) prefix, and nothing else.
+
+    ``os.path.expanduser`` also maps ``~name`` to a user's home; on Windows it
+    does so without checking the user exists, so ``~draft.json`` would leave the
+    project root. An empty ``HOME`` leaves the path untouched rather than
+    rooting it at ``/``.
+    """
+    seps = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    if path != "~" and not any(path.startswith("~" + sep) for sep in seps):
+        return path
+    # POSIX expanduser maps an empty HOME to "/", which would root the path
+    # there; check the variable itself first. Windows reads USERPROFILE.
+    if os.name != "nt" and os.environ.get("HOME") == "":
+        return path
+    home = os.path.expanduser("~")
+    if not home or home == "~":
+        return path
+    return home + path[1:]
 
 
 def _node_row_is_api(row: Any) -> bool:
@@ -13185,6 +13778,75 @@ def _legacy_download_way_out(at_cap: bool) -> str:
     )
 
 
+_MODEL_TYPE_COMFY_CLI_STR = "1.32.0"
+_MODEL_TYPE_NOTE = (
+    f"the installed comfy-cli predates model_type (needs {_MODEL_TYPE_COMFY_CLI_STR}), "
+    "so this saved into its workspace's models/<type> folder, which may not be one "
+    "the running ComfyUI reads (Comfy Desktop). Upgrade comfy-cli "
+    '(`update_comfyui(target="cli")`) rather than downloading again.'
+)
+
+
+def _model_download_args(
+    url: str, relative_path: str | None, filename: str | None, model_type: str | None
+) -> list[str]:
+    """``comfy model download``'s argv for ``download_model`` (without ``--background``).
+
+    ``model_type`` becomes ``--type`` plus the forwarded ``--host``/``--port``:
+    comfy-cli asks THAT server which folder it scans for the type. Comfy Desktop
+    serves on its own port, which only this server discovers (its port-lock), so
+    without forwarding it comfy-cli would ask the default port, find nothing and
+    keep the workspace folder Desktop never reads. A configured remote never gets
+    here: `download_model` refused it first.
+    """
+    args = ["model", "download", "--url", url]
+    if relative_path:
+        args += ["--relative-path", relative_path]
+    if model_type:
+        args += ["--type", model_type]
+        forward = target._forward_target()
+        if forward is not None:
+            host, port, _source = forward
+            args += ["--host", host, "--port", str(port)]
+    if filename:
+        args += ["--filename", filename]
+    return args
+
+
+def _predates_local_model_type(
+    exc: ComfyCliError, url: str, filename: str, model_type: str
+) -> bool:
+    """Is *exc* a comfy-cli before 1.32.0 refusing a local ``--type``?
+
+    Three parse-time shapes, none of which started a transfer: 1.2x-1.31 answer a
+    local ``--type`` with ``model_download_option_conflict`` (``--type`` was
+    cloud-only); a CLI without ``--host`` on this verb rejects that option; an
+    older one rejects ``--type`` itself. The option phrases are discounted when
+    only echoed back from the caller's own values (``clitext``'s usual guard).
+    """
+    if exc.code == "model_download_option_conflict":
+        return True
+    for option in ("--host", "--type"):
+        if clitext._is_missing_option_error(
+            exc, option
+        ) and not clitext._phrase_is_only_the_caller_s(
+            exc,
+            clitext._MISSING_OPTION_RE_TEMPLATE.format(option=re.escape(option)),
+            url,
+            filename,
+            model_type,
+        ):
+            return True
+    return False
+
+
+def _with_model_type_note(payload: Any) -> Any:
+    """``payload`` plus ``model_type_note`` when a dict; anything else unchanged."""
+    if not isinstance(payload, dict):
+        return payload
+    return {**payload, "model_type_note": _MODEL_TYPE_NOTE}
+
+
 async def _legacy_foreground_download(
     args: list[str],
     *,
@@ -13465,6 +14127,7 @@ async def download_model(
     filename: str | None = None,
     wait: bool = True,
     timeout_seconds: float = 110.0,
+    model_type: str | None = None,
 ) -> dict[str, Any]:
     """Download a model file into the LOCAL ComfyUI models dir, by URL.
 
@@ -13479,6 +14142,7 @@ async def download_model(
         relative_path: workspace-relative; first segment must be ``models``
             (e.g. ``models/loras``); a bare folder name like ``loras`` is
             rejected.
+        model_type: folder (``loras``), saved where ComfyUI scans it.
         wait: if True (default), poll until done or ``timeout_seconds`` elapses.
         timeout_seconds: end-to-end budget for the waited call, submit
             included; default 110s sits under a typical client's ~120s budget.
@@ -13531,11 +14195,14 @@ async def download_model(
         relative_path = argv._guard_model_relative_path(relative_path)
     if filename:
         filename = argv._guard_model_filename(filename)
-    args = ["model", "download", "--url", url]
-    if relative_path:
-        args += ["--relative-path", relative_path]
-    if filename:
-        args += ["--filename", filename]
+    if model_type:
+        if relative_path:
+            raise ComfyCliError(
+                "pass model_type or relative_path, not both: both name where the file goes"
+            )
+        model_type = argv._guard_model_type(model_type)
+    args = _model_download_args(url, relative_path, filename, model_type)
+    legacy_type = False
     submit_timeout = _DOWNLOAD_SUBMIT_TIMEOUT
     deadline: float | None = None
     if wait:
@@ -13573,9 +14240,35 @@ async def download_model(
         # payload with no `download_id` in it. Off-loaded to a worker thread for
         # the reason the `run_workflow` submit is: a blocking subprocess on the
         # event loop stalls every other concurrent MCP request.
-        submitted = await asyncio.to_thread(
-            _run_comfy, *args, "--background", timeout=submit_timeout
-        )
+        try:
+            submitted = await asyncio.to_thread(
+                _run_comfy, *args, "--background", timeout=submit_timeout
+            )
+        except ComfyCliError as exc:
+            if not model_type or not _predates_local_model_type(
+                exc, url, filename or "", model_type
+            ):
+                raise
+            # A comfy-cli before 1.32.0 refuses a local `--type` (or the
+            # `--host`/`--port` naming Desktop's server) while parsing, before any
+            # transfer, so the old destination is safe to submit instead. It is
+            # the workspace folder, which the result says.
+            relative_path = f"models/{model_type}"
+            args = _model_download_args(url, relative_path, filename, None)
+            legacy_type = True
+            if deadline is not None:
+                # One end-to-end budget: the rejected submit's time is spent.
+                submit_timeout = min(submit_timeout, deadline - time.monotonic())
+                if submit_timeout <= 0:
+                    raise ComfyCliError(
+                        "download_model: timeout_seconds ran out before the "
+                        "models/<type> retry for an older comfy-cli; nothing was "
+                        "downloaded, call again",
+                        timed_out=True,
+                    ) from exc
+            submitted = await asyncio.to_thread(
+                _run_comfy, *args, "--background", timeout=submit_timeout
+            )
     except ComfyCliError as exc:
         # An installed comfy-cli that predates the background download rejects
         # `--background` at parse time, before it ran anything — so falling back
@@ -13608,18 +14301,21 @@ async def download_model(
         # `_legacy_foreground_download` so it can be deleted as one function once
         # this repo's comfy-cli floor rises past that release, rather than being
         # excavated out of the middle of this tool.
-        return await _legacy_foreground_download(
+        legacy = await _legacy_foreground_download(
             args,
             deadline=deadline,
             relative_path=relative_path,
             filename=filename,
             submit_exc=exc,
         )
+        return _with_model_type_note(legacy) if legacy_type else legacy
     # Validate the handle on BOTH paths. `wait=False` hands the envelope straight
     # to the caller, so a malformed or version-skewed one would otherwise leave a
     # transfer running detached behind a payload with nothing to poll or cancel
     # it by — the same broken contract the waiting path already refuses.
     download_id = _submitted_download_id(submitted)
+    if legacy_type:
+        submitted = _with_model_type_note(submitted)
     if not wait:
         # Already keyed `download_id` by comfy-cli's own submit envelope, so
         # this is a no-op today. Routed through it anyway so every payload this
@@ -13666,6 +14362,8 @@ async def download_model(
             timed_out=exc.timed_out,
             data=exc.data,
         ) from exc
+    if legacy_type:
+        result = _with_model_type_note(result)
     if result.get("timed_out"):
         # A download still running at the bound is PROGRESS, not a failure —
         # returning it (with the id to resume from) instead of raising is the
@@ -14066,6 +14764,178 @@ def validate_workflow(workflow_path: str, object_info_path: str = "") -> Any:
     if report is None:
         return _bounded_report_value(result)
     return _relayed_validation_report(report)
+
+
+# `comfy workflow models` ships in comfy-cli 1.31.0. Below that Click rejects the
+# verb with a usage dump (exit 2, no envelope); this is the number the refusal names.
+# Not a pre-call floor like `_MIN_SLOT_FILTER_COMFY_CLI`: a source install of
+# comfy-cli main carries the verb under an older version string, so the call is
+# tried and only a genuine missing-verb failure is translated (fails OPEN).
+_WORKFLOW_MODELS_COMFY_CLI_STR = "1.31.0"
+
+# The check reads the configured target (it forwards `--host`/`--port`), but the
+# fix for what it finds — `download_model` — always writes to THIS machine and
+# refuses a remote target, so a remote answer carries that caveat in-band.
+_WORKFLOW_MODELS_TARGET_NOTE = (
+    "this verdict is the configured ComfyUI's (host/port above); download_model "
+    "writes to THIS machine's models folder and refuses a remote target, so a "
+    "missing file listed here is fixed on that machine, not by download_model, "
+    "unless the two share a models folder (COMFY_MCP_REMOTE_SHARED_MODELS=1)."
+)
+
+# The same split without a configured remote: Comfy Desktop's discovered port or
+# comfy-cli's own COMFY_LOCAL_URL is checked. `download_model(model_type=...)` asks
+# that ComfyUI which folder it scans, but falls back to comfy-cli's WORKSPACE
+# models folder when the server cannot say (an older comfy-cli, a server in a
+# container whose paths are not on this disk). The re-check then stays false
+# forever; without this caveat an agent following the loop re-downloads multi-GB
+# files. Stated, not adjudicated: this server cannot see which folders it reads.
+_WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY = "download_note"
+_WORKFLOW_MODELS_DOWNLOAD_NOTE = (
+    "this check read {where}; download_model saves into the folder that ComfyUI "
+    "scans for each model_type when it can tell, else comfy-cli's workspace models "
+    "folder, which it may not read. If a file is still missing here after its "
+    "download completed, do not download it again: tell the user where it landed "
+    "(the download's `dest`) and which folder their ComfyUI reads models from."
+)
+
+
+def _download_by_model_type(data: Any) -> Any:
+    """Rewrite each ``missing[].download`` to name the folder by ``model_type``.
+
+    comfy-cli's row offers ``relative_path: models/<folder>``, which comfy-cli
+    honours exactly: the WORKSPACE folder, one Comfy Desktop never reads. The row's
+    own ``folder`` as ``model_type`` makes comfy-cli ask the running ComfyUI where
+    that type goes. Only rows whose ``relative_path`` is exactly
+    ``models/<folder>`` are rewritten, so anything else comfy-cli offers passes
+    through untouched. The keys stay ``download_model``'s arguments.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("missing"), list):
+        return data
+    rows = []
+    for row in data["missing"]:
+        download = row.get("download") if isinstance(row, dict) else None
+        folder = row.get("folder") if isinstance(row, dict) else None
+        if (
+            isinstance(download, dict)
+            and isinstance(folder, str)
+            and folder
+            and download.get("relative_path") == f"models/{folder}"
+        ):
+            row = {
+                **row,
+                "download": {
+                    **{k: v for k, v in download.items() if k != "relative_path"},
+                    "model_type": folder,
+                },
+            }
+        rows.append(row)
+    return {**data, "missing": rows}
+
+
+@mcp.tool(
+    annotations=types.ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def workflow_models(workflow_path: str, object_info_path: str = "") -> Any:
+    """List the model files a workflow needs that this ComfyUI lacks, and how to get each.
+
+    Wraps ``comfy workflow models <path> [--input <object_info.json>]``
+    (comfy-cli 1.31.0+). Read-only; UI save or API export.
+
+    Returns comfy-cli's report: ``ready``; ``missing[]`` (per file:
+    ``filename``, ``folder``, ``url``, ``download``, ``reason``); ``models[]``
+    (each use; a ``remap`` is installed as ``installed_as``: edit the
+    workflow, do not download); ``nodes_missing[]`` (their models are not
+    checked; see ``workflow_deps``); ``warnings``; ``stale``.
+
+    Flow: name each file and host to the user (URLs come from third-party
+    notes), ``download_model(**row["download"])`` per row;
+    once each is ``completed``, call this again WITHOUT ``object_info_path``:
+    ``ready: true`` confirms. Still missing after ``completed``: it landed where this
+    ComfyUI does not read (``download_note``); never re-download, tell the
+    user. ``download`` null (``reason`` says why): ``search_models`` or ask
+    the user, never guess.
+    """
+    # Bare positional: a dash-leading path would be read by comfy-cli as an
+    # option (argument injection), so the shared guard is mandatory here.
+    argv._guard_workflow_path(workflow_path)
+    if object_info_path:
+        argv._guard_object_info_path(object_info_path)
+    args: tuple[str, ...] = (
+        "workflow",
+        "models",
+        workflow_path,
+        *_object_info_args(object_info_path),
+    )
+    # `workflow` is not in `target._TARGET_AWARE_SUBCOMMANDS` (most `workflow`
+    # verbs take no --host), so this one verb forwards the target itself, through
+    # the same resolver `_with_target` uses (Desktop's discovered port included).
+    # A saved catalog answers on its own, so no target is forwarded with it.
+    forward = None
+    if not object_info_path:
+        forward = target._forward_target()
+        if forward is not None:
+            host, port, _source = forward
+            args = (*args, "--host", host, "--port", str(port))
+    try:
+        # Under the ~120s client budget (`download_model` uses 110s for the same
+        # reason), so a hung ComfyUI surfaces as comfy-cli's timeout, not the client's.
+        data = _run_comfy(*args, timeout=100.0)
+    except ComfyCliError as exc:
+        # Same narrow degrade as `check_template`: only a usage-error rejection of
+        # the VERB itself (no envelope, exit 2, the phrase not merely echoed from
+        # the caller's path) becomes the upgrade message; anything else is a real
+        # failure (server unreachable, unreadable workflow) and is raised as is.
+        if not clitext._is_missing_verb_error(
+            exc, "models"
+        ) or clitext._phrase_is_only_the_caller_s(
+            exc,
+            clitext._MISSING_VERB_RE_TEMPLATE.format(verb=re.escape("models")),
+            workflow_path,
+            object_info_path,
+        ):
+            raise
+        raise ComfyCliError(
+            "workflow_models unavailable: the installed comfy-cli has no "
+            "`comfy workflow models` verb. It requires comfy-cli "
+            f"{_WORKFLOW_MODELS_COMFY_CLI_STR} or newer; upgrade with "
+            '`update_comfyui(target="cli")` or `pip install -U comfy-cli`. '
+            "Meanwhile `validate_workflow` reports a missing model as an invalid "
+            "dropdown value, without its folder or download link.",
+            no_envelope=exc.no_envelope,
+            returncode=exc.returncode,
+        ) from exc
+    data = _download_by_model_type(data)
+    if object_info_path:
+        return data
+    try:
+        configured = target._comfy_target()
+    except ComfyCliError:
+        configured = None
+    if configured is not None:
+        return target._annotate_comfy_target(data, _WORKFLOW_MODELS_TARGET_NOTE)
+    where = None
+    if target._comfy_local_url_is_set():
+        where = "the ComfyUI at COMFY_LOCAL_URL"
+    elif forward is not None and forward[2] == target._COMFY_DESKTOP_PORT_LOCK_SOURCE:
+        where = f"Comfy Desktop's ComfyUI (port {forward[1]})"
+    if (
+        where is None
+        or not isinstance(data, dict)
+        or _WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY in data
+    ):
+        return data
+    return {
+        **data,
+        _WORKFLOW_MODELS_DOWNLOAD_NOTE_KEY: _WORKFLOW_MODELS_DOWNLOAD_NOTE.format(
+            where=where
+        ),
+    }
 
 
 def _slot_pairing_is_broken(slot: Any) -> bool:
@@ -14794,6 +15664,350 @@ def _warm_template_gallery() -> None:
             return
 
 
+# ---------------------------------------------------------------------------
+# Transport selection
+# ---------------------------------------------------------------------------
+# `comfy-mcp` has served stdio and only stdio since it existed, and stdio stays
+# the DEFAULT: every client config in the README launches this as a subprocess
+# and speaks JSON-RPC over the pipe. What the default does not cover is the
+# shape asked for in comfy-mcp#273 — a server already running next to ComfyUI
+# (commonly in the same container) that several clients, or a client on another
+# machine, connect to over HTTP. That cannot be done by a client spawning a
+# subprocess, so it needs a listener.
+#
+# Configured by ENVIRONMENT, not by new flags. Two reasons, in order of weight:
+# `cli._handle_argv` deliberately intercepts exactly two human-facing flags and
+# lets everything else fall through untouched, so adding option parsing there
+# would widen a surface that module exists to keep narrow; and an `env` block is
+# how every MCP client config already passes settings to a server, so this is
+# the knob users can actually reach.
+_TRANSPORT_ENV = "COMFY_MCP_TRANSPORT"
+_HTTP_HOST_ENV = "COMFY_MCP_HOST"
+_HTTP_PORT_ENV = "COMFY_MCP_PORT"
+_ALLOW_REMOTE_BIND_ENV = "COMFY_MCP_ALLOW_REMOTE_BIND"
+
+#: The SDK's transport names. `http` is accepted as an alias for
+#: `streamable-http` because that is what people type and what the issue asked
+#: for; `sse` is deliberately NOT offered — it is deprecated in the MCP spec,
+#: and offering a transport this server would then have to keep working is a
+#: cost with no asked-for benefit.
+_STDIO_TRANSPORT = "stdio"
+_HTTP_TRANSPORT = "streamable-http"
+_TRANSPORTS = {
+    "stdio": _STDIO_TRANSPORT,
+    "streamable-http": _HTTP_TRANSPORT,
+    "http": _HTTP_TRANSPORT,
+}
+
+#: Loopback, matching the SDK's own default for `run_streamable_http_async`.
+#: Stated here anyway rather than left implicit: the loopback default is the
+#: security property this whole block is organized around, and a default that
+#: lives only in a dependency is one an upgrade can change silently.
+_DEFAULT_HTTP_HOST = "127.0.0.1"
+#: NOT the SDK's default (8000): that is ComfyUI Desktop's preferred port, and
+#: Desktop walks upward from it when it is taken, so serving there either fails
+#: with EADDRINUSE or pushes Desktop elsewhere and makes `launch_comfyui` /
+#: `restart_comfyui` on 8000 treat this listener as a ComfyUI to kill. 8188 is
+#: ComfyUI's own default. 8765 sits clear of both.
+_DEFAULT_HTTP_PORT = 8765
+#: See `_resolve_transport`: process-global state assumes one session.
+_HTTP_MAX_SESSIONS = 1
+_HTTP_SESSION_IDLE_TIMEOUT_S = 600.0
+
+
+def _resolve_transport(env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
+    """The transport to serve and its keyword arguments, read from ``env``.
+
+    Returns ``("stdio", {})`` when ``COMFY_MCP_TRANSPORT`` is unset or empty, so
+    an install that sets none of this serves exactly what it served before.
+
+    Raises :class:`ComfyCliError` rather than falling back to stdio on a bad
+    value. A typo (``COMFY_MCP_TRANSPORT=htp``) that quietly served stdio would
+    present to the user as a server that starts, accepts no connection on the
+    port they expected, and says nothing — the same silent-hang failure
+    :mod:`comfy_mcp.cli` exists to prevent for a human running the bare command.
+    """
+    requested = env.get(_TRANSPORT_ENV, "").strip()
+    if not requested:
+        return _STDIO_TRANSPORT, {}
+    transport = _TRANSPORTS.get(requested.lower())
+    if transport is None:
+        accepted = ", ".join(sorted(_TRANSPORTS))
+        raise ComfyCliError(
+            f"{_TRANSPORT_ENV}={requested!r} is not a transport this server "
+            f"serves (accepted: {accepted})."
+        )
+    if transport == _STDIO_TRANSPORT:
+        # Host and port are read ONLY on the HTTP path, so `COMFY_MCP_HOST` set
+        # alongside stdio is ignored rather than rejected. Ignoring is the safe
+        # direction here and is the reason it is not an error: the combination a
+        # user reaches it by — host set, transport forgotten — binds nothing at
+        # all, and refusing to start would turn a harmless leftover variable
+        # into an outage.
+        return _STDIO_TRANSPORT, {}
+    host = _resolve_http_host(env)
+    kwargs: dict[str, Any] = {
+        "host": host,
+        "port": _resolve_http_port(env),
+        # One session at a time. Module-level state — the in-flight
+        # `auth_login` child in `_login_child`, among others — was designed for
+        # the single stdio session, so a second concurrent HTTP session could
+        # receive the first one's pending OAuth URL or finish that sign-in with
+        # its own account. The SDK answers a second `initialize` with 503 until
+        # the first session ends. Per-session scoping would lift this; until
+        # then the cap is the safe shape. The SDK routes sessionless
+        # modern-protocol requests around the cap; `_serve_http` refuses them.
+        # A login child is reaped when the session that started it ends.
+        "max_sessions": _HTTP_MAX_SESSIONS,
+        # Shorter than the SDK's 30 minutes so a client that crashed without
+        # closing its session frees the one slot reasonably soon.
+        "session_idle_timeout": _HTTP_SESSION_IDLE_TIMEOUT_S,
+    }
+    if _address_is_loopback(host):
+        kwargs["transport_security"] = _loopback_transport_security(host)
+    return _HTTP_TRANSPORT, kwargs
+
+
+#: Header the SDK routes on; handshake versions (read from the SDK, so an
+#: upgrade that adds one keeps working) take the stateful, session-counted path.
+_PROTOCOL_VERSION_HEADER = b"mcp-protocol-version"
+
+
+def _refuse_sessionless_http(app: Any) -> Any:
+    """Wrap the Streamable HTTP app so every request goes through the session cap.
+
+    ``max_sessions`` bounds STATEFUL sessions only. The SDK sends any request
+    whose ``MCP-Protocol-Version`` is not a handshake version to its sessionless
+    modern entry before it checks that limit, so a second client could call
+    ``auth_login`` while the admitted one holds the session, and read or finish
+    that client's pending sign-in. Process-global state here assumes one client,
+    so those requests are refused with a 400 that says to open a session.
+    Non-HTTP scopes (lifespan) pass through untouched; the session manager's
+    task group starts there.
+    """
+
+    async def guarded(scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            version = next(
+                (
+                    v.decode("latin-1")
+                    for k, v in scope.get("headers", [])
+                    if k.lower() == _PROTOCOL_VERSION_HEADER
+                ),
+                None,
+            )
+            if version is not None and version not in _HANDSHAKE_VERSIONS:
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": (
+                                f"comfy-mcp serves one stateful session over HTTP; "
+                                f"MCP-Protocol-Version {version!r} requests without "
+                                f"a session are not accepted. Send initialize with "
+                                f"one of {', '.join(_HANDSHAKE_VERSIONS)}."
+                            ),
+                        },
+                    }
+                ).encode()
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 400,
+                        "headers": [(b"content-type", b"application/json")],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+        await app(scope, receive, send)
+
+    return guarded
+
+
+def _serve_http(server_obj: Any, kwargs: Mapping[str, Any]) -> None:
+    """Serve Streamable HTTP with :func:`_refuse_sessionless_http` in front.
+
+    Mirrors the SDK's ``run_streamable_http_async`` (build the Starlette app,
+    hand it to uvicorn) because that method offers no hook for ASGI middleware.
+    """
+    import uvicorn
+
+    options = dict(kwargs)
+    host = options.pop("host")
+    port = options.pop("port")
+    starlette_app = server_obj.streamable_http_app(host=host, **options)
+    config = uvicorn.Config(
+        _refuse_sessionless_http(starlette_app),
+        host=host,
+        port=port,
+        log_level=server_obj.settings.log_level.lower(),
+    )
+    anyio.run(uvicorn.Server(config).serve)
+
+
+def _loopback_transport_security(host: str) -> TransportSecuritySettings:
+    """DNS-rebinding protection for a loopback bind, stated rather than inherited.
+
+    The SDK turns Host/Origin validation on by itself only when ``host`` is one
+    of the exact strings ``127.0.0.1``, ``localhost`` or ``::1``. Every other
+    spelling :func:`_address_is_loopback` accepts without an opt-in —
+    ``127.0.0.53``, ``LOCALHOST``, ``::ffff:127.0.0.1`` — would otherwise get an
+    unauthenticated listener with no Host check, which a web page can reach
+    through DNS rebinding. So the settings are built here for every loopback
+    bind: the SDK's own three names plus the address actually bound.
+
+    A non-loopback bind (``COMFY_MCP_ALLOW_REMOTE_BIND=1``) gets none, because
+    the Host header a client sends through a tunnel or proxy is not knowable
+    here; that bind is the operator's explicit choice and the refusal message
+    already tells them to put an authenticating proxy in front of it.
+    """
+    names = ["127.0.0.1", "localhost", "[::1]"]
+    bound = f"[{host}]" if ":" in host else host
+    if bound.lower() not in names:
+        names.append(bound.lower())
+    # Both forms per name: the SDK's ``name:*`` wildcard requires a colon, so a
+    # client on the scheme's default port (``COMFY_MCP_PORT=80``) that sends a
+    # bare ``Host: 127.0.0.53`` or ``Origin: http://127.0.0.53`` would get 421.
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[form for n in names for form in (n, f"{n}:*")],
+        allowed_origins=[
+            form for n in names for form in (f"http://{n}", f"http://{n}:*")
+        ],
+    )
+
+
+def _resolve_http_host(env: Mapping[str, str]) -> str:
+    """The bind address for the HTTP transport, loopback unless opted out of.
+
+    This is the decision comfy-mcp#273 settled: **loopback by default, with an
+    explicit opt-in for anything wider.** The reason is the one
+    :data:`_NETWORK_EXPOSURE_STAKES` already states for ComfyUI itself and which
+    applies with equal force to this server — it has no authentication, and
+    every tool it exposes drives a ComfyUI that has none either, so a bind to
+    ``0.0.0.0`` hands workflow execution and file access under ComfyUI's
+    directories to anything that can route to this host.
+
+    The opt-in is its own variable rather than a token in
+    ``COMFY_MCP_ASSUME_CONSENT``. That mechanism pre-answers an elicitation
+    PROMPT on behalf of an operator who will not be present when a tool call
+    asks; there is no prompt to pre-answer here, because the bind happens in
+    :func:`main` before any session exists and therefore before there is anyone
+    to ask. Keeping them separate also keeps the property that block's own
+    comment claims: authorizing one gate must not silently authorize a bind.
+
+    Classification is :func:`_address_is_loopback`, unchanged and fail-closed —
+    anything it cannot positively place as loopback (a DNS name, an obfuscated
+    literal, a typo) needs the opt-in. The cost of being wrong in that direction
+    is one environment variable; the cost the other way is an unauthenticated
+    listener.
+    """
+    host = env.get(_HTTP_HOST_ENV, "").strip() or _DEFAULT_HTTP_HOST
+    if host.startswith("[") and host.endswith("]"):
+        # `[::1]` is how a v6 literal is copied out of a URL, but the bracketed
+        # form is not an address: uvicorn hands it to `getaddrinfo`, which fails
+        # with a resolver error that never names this variable. Bind the bare
+        # literal instead.
+        host = host[1:-1]
+    if _address_is_loopback(host):
+        return host
+    if _env_opted_in(env, _ALLOW_REMOTE_BIND_ENV):
+        if not _is_bindable_host_syntax(host):
+            # The opt-in widens WHERE to bind, not what counts as an address.
+            # Unchecked, a URL or `host:port` reached uvicorn after the startup
+            # probes as a resolver error that never named this variable.
+            raise ComfyCliError(
+                f"{_HTTP_HOST_ENV}={host!r} is not a bind address. Give a bare "
+                f"IP address or hostname (for example 0.0.0.0 or comfy.internal) "
+                f"with no scheme, port or path; the port is {_HTTP_PORT_ENV}."
+            )
+        return host
+    raise ComfyCliError(
+        f"{_HTTP_HOST_ENV}={host!r} is not a loopback address, and this server "
+        f"has NO authentication: binding it there would publish every tool it "
+        f"exposes — running arbitrary workflows, and reading and writing files "
+        f"under whichever directories ComfyUI was started with — to every "
+        f"machine that can reach this one. Serving on loopback and reaching it "
+        f"through a tunnel or a reverse proxy that authenticates is the safer "
+        f"shape. To bind it anyway, set {_ALLOW_REMOTE_BIND_ENV}=1."
+    )
+
+
+_HOSTNAME_LABEL = re.compile(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)")
+
+
+def _is_bindable_host_syntax(host: str) -> bool:
+    """True for a bare IP literal or an RFC 1123 hostname, nothing else."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    name = host[:-1] if host.endswith(".") else host
+    if not name or len(name) > 253:
+        return False
+    return all(_HOSTNAME_LABEL.fullmatch(label) for label in name.split("."))
+
+
+def _resolve_http_port(env: Mapping[str, str]) -> int:
+    """The listen port for the HTTP transport.
+
+    Defaults to :data:`_DEFAULT_HTTP_PORT`. A value that is not an integer in
+    range is named here rather than reaching the SDK, where it surfaces as a
+    ``uvicorn``/``socket`` error with no mention of the variable that caused it.
+    """
+    raw = env.get(_HTTP_PORT_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_HTTP_PORT
+    try:
+        port = int(raw, 10)
+    except ValueError:
+        raise ComfyCliError(f"{_HTTP_PORT_ENV}={raw!r} is not an integer.") from None
+    try:
+        return argv._guard_log_port(port)
+    except ComfyCliError as exc:
+        # The shared guard's text says "invalid port" and nothing else; the
+        # person reading it typed a value into an `env` block, so name it.
+        raise ComfyCliError(f"{_HTTP_PORT_ENV}={raw!r}: {exc}") from None
+
+
+def _env_opted_in(env: Mapping[str, str], name: str) -> bool:
+    """Whether ``name`` carries an affirmative opt-in.
+
+    Deliberately narrow — ``1``, ``true``, ``yes``, ``on``, case-insensitive.
+    Anything else, INCLUDING a non-empty value like ``0`` or ``false``, is not
+    an opt-in: "the variable is set to something" is the wrong test for a
+    security decision, because the shape a user reaches it by is
+    ``COMFY_MCP_ALLOW_REMOTE_BIND=0`` meaning "no".
+    """
+    return env.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _warn_http_preauthorized_consent(env: Mapping[str, str]) -> None:
+    """Warn on stderr when HTTP serving meets a pre-authorized consent gate.
+
+    ``COMFY_MCP_ASSUME_CONSENT`` pre-answers consent prompts for whoever is
+    connected. Under stdio that is only the parent client; over HTTP it is any
+    client that reaches the listener, and loopback is not a user boundary on a
+    shared host. Neither bind mode authenticates clients. Refusing outright
+    would break the headless-container case (comfy-mcp#273) whose client cannot
+    answer prompts, so this names the exposure instead; a bearer token is the
+    real fix and is out of scope here.
+    """
+    if not env.get(_ASSUME_CONSENT_ENV, "").strip():
+        return
+    print(
+        f"comfy-mcp: warning: {_ASSUME_CONSENT_ENV} is set and the HTTP transport "
+        f"does not authenticate clients, so every client that can reach this "
+        f"listener gets those consent gates pre-answered. On a shared host, "
+        f"loopback is not a user boundary.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def main(args: list[str] | None = None) -> None:
     """Entry point: answer ``--help`` / ``--version``, else serve over stdio.
 
@@ -14828,6 +16042,24 @@ def main(args: list[str] | None = None) -> None:
         # the same translated guidance as the rest.
         if cli._handle_argv(sys.argv[1:] if args is None else args, _MIN_COMFY_CLI_STR):
             return
+        # Resolve the transport BEFORE the startup probe and the gallery-warm
+        # child below: a typo'd transport, host or port is a value a human typed
+        # into an `env` block, so it should fail at once rather than wait on a
+        # `comfy` probe, and it must not leave the warm thread's `comfy` child
+        # orphaned when the process exits. The `except` is scoped to this one
+        # call so a `ComfyCliError` raised while serving keeps its traceback
+        # instead of being reported as a configuration error.
+        try:
+            transport, transport_kwargs = _resolve_transport(os.environ)
+        except ComfyCliError as exc:
+            # Reported on stderr — where MCP clients collect server logs, and
+            # the only channel that is safe before the transport is chosen —
+            # then a non-zero exit, the same posture the TCC branch below takes.
+            # Not a traceback: the useful output names the variable.
+            print(f"comfy-mcp: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(2) from exc
+        if transport == _HTTP_TRANSPORT:
+            _warn_http_preauthorized_consent(os.environ)
         # Before serving: enrich the handshake instructions with the one-shot
         # machine snapshot. Runs inside this try on purpose — the
         # probe swallows its own failures (including a PermissionError, an
@@ -14871,7 +16103,17 @@ def main(args: list[str] | None = None) -> None:
         # JSON-RPC channel and must never be written to is only true under
         # stdio. 2.x defaults to "stdio" today, but a default is a thing a
         # future SDK is free to change, and this one is load-bearing.
-        mcp.run(transport="stdio")
+        #
+        # Resolved from the environment, defaulting to stdio (see
+        # `_resolve_transport`). The stdout rule is NOT relaxed under HTTP even
+        # though it could be: `failure_log` keeping one discipline for both
+        # transports is a smaller thing to reason about than a rule that holds
+        # conditionally, and nothing here needs stdout. Resolved at the top of
+        # this function, before any probe or child process.
+        if transport == _HTTP_TRANSPORT:
+            _serve_http(mcp, transport_kwargs)
+        else:
+            mcp.run(transport=transport, **transport_kwargs)
     except PermissionError as exc:
         # Prefer the exception's structured `filename` over re-parsing its text:
         # it is the authoritative path, and it is present for errnos the text

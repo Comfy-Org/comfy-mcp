@@ -21,7 +21,7 @@ Hard guardrails — a PR breaking any of these should be rejected:
 - **No HTTP client.** This server never talks to ComfyUI (or anything else) over HTTP
   directly — no `httpx`/`requests`/`aiohttp`/`urllib` calls to a server. comfy-cli owns all
   I/O with ComfyUI (reaching a *local* process means shelling out to `comfy`, never opening
-  a socket).
+  a socket). The opt-in Streamable HTTP transport is a listener for MCP clients, not a client.
 - **No code from the cloud MCP.** Do not copy code, patterns, or dependencies from
   `Comfy-Org/comfy-cloud-mcp-server` — a multi-tenant HTTP service with per-session state,
   signed URLs, analytics, and a cloud API client, none of which apply here. This repo is
@@ -55,12 +55,12 @@ The one thing that legitimately lives here rather than in comfy-cli is **MCP pro
 surface** — capabilities comfy-cli can't express. Today that's the per-call confirmation on
 tools that can spend money, destroy local state, run third-party code, kill a process, or
 expose the machine: `partner_generate`, `run_template`, `run_workflow`,
-`switch_comfyui_version`, `install_node`, `update_comfyui` when `target="all"`, the
-`launch_comfyui`/`restart_comfyui` pair when `extra_args` would publish ComfyUI to the
+`switch_comfyui_version`, `install_comfyui`, `install_node`, `update_comfyui` when
+`target="all"`, the `launch_comfyui`/`restart_comfyui` pair when `extra_args` would publish ComfyUI to the
 network, and again to kill an untracked server. comfy-cli owns the credit-spend interlock
 and the durable "always proceed" (`comfy generate consent always`); this server only raises
 the confirmation over MCP **elicitation** — the protocol's y/N prompt — then forwards the
-answer as `--yes`/`--allow-spend`, or (for the five the CLI doesn't gate at all) refuses to
+answer as `--yes`/`--allow-spend`, or (for the six the CLI doesn't gate at all) refuses to
 run the command. It stores no consent of its own — all share one fail-closed body,
 `_elicit_approval`; give a new gate its own `_ApprovalWording`, not a second copy. Adding
 *product* behavior here is still a guardrail breach; adapting comfy-cli's contract to an MCP
@@ -183,3 +183,17 @@ it were already public:
 - **No internal-tracker references** in commits or PR titles/bodies — describe the change on
   its own terms.
 - Prefer environment variables and documented config over anything hardcoded.
+
+## Pull requests and Greenlight
+
+This repo is enrolled in Greenlight (Swarmhost's agentic PR review), label-gated:
+
+- **Apply the `greenlight` label to every PR you open** — that makes it evaluated and
+  approval-eligible; without a trigger there is no evaluation, however green CI is.
+  The `greenlight-evaluate` label or assigning `comfy-greenlight-bot` triggers
+  evaluation only, without approval eligibility.
+- Evaluation runs after CI on the exact head; a new head dismisses any earlier approval.
+- Approval publishes only when all five axes are green — yellow posts a comment, no approval.
+- Only trusted authors are evaluated (comfy-cloud-team; `cloud-code-bot`, `claude`,
+  `swarmhost-app`). Others fail `author_not_trusted` and follow the fork path in
+  CONTRIBUTING.md — expected, not a broken check. Re-run with `/swarmhost evaluate`.

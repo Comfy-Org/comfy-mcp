@@ -619,12 +619,99 @@ def test_fetch_template_argv_and_returns_abspath(patched_run, tmp_path):
     assert len(calls) == 1  # no validate call when the check is skipped
 
 
-def test_fetch_template_resolves_relative_path(monkeypatch):
+def test_fetch_template_resolves_relative_path(patched_run):
     """A relative out_path is returned as an absolute path (ready for run_workflow)."""
-    monkeypatch.setattr(server, "_run_comfy", lambda *a, **k: None)
+    calls = patched_run(envelope(data=None))
     result = server.fetch_template("flux_dev", "flux.json", check_local=False)
     assert result["path"] == os.path.abspath("flux.json")
     assert os.path.isabs(result["path"])
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_relative_path_follows_comfy_project(
+    monkeypatch, patched_run, tmp_path
+):
+    """With COMFY_PROJECT set, comfy-cli runs there, so a relative out_path lands
+    there too. The tool hands comfy-cli that absolute path and returns the same
+    one, never one under this server's cwd."""
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "flux.json", check_local=False)
+
+    expected = os.path.join(os.path.realpath(str(tmp_path)), "flux.json")
+    assert os.path.realpath(result["path"]) == expected
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_expands_home(monkeypatch, patched_run, tmp_path):
+    """`~` is expanded before the spawn, so path and --out agree."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "~/flux.json", check_local=False)
+
+    # _expand_home keeps the caller's separator, so expect "/" on every OS.
+    assert result["path"] == str(tmp_path) + "/flux.json"
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX HOME semantics")
+def test_fetch_template_empty_home_keeps_project_anchor(
+    monkeypatch, patched_run, tmp_path
+):
+    """An empty POSIX HOME makes expanduser("~") return "/", which would turn
+    `~/flux.json` into `//flux.json` and drop the project root. The `~/` prefix
+    stays a literal relative name under the project root instead."""
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "~/flux.json", check_local=False)
+
+    assert os.path.realpath(result["path"]) == os.path.join(
+        os.path.realpath(str(tmp_path)), "~", "flux.json"
+    )
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_does_not_expand_tilde_name(monkeypatch, patched_run, tmp_path):
+    """`~name` is a literal relative name under the project root, not a user's home."""
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    calls = patched_run(envelope(data=None))
+
+    result = server.fetch_template("flux_dev", "~draft.json", check_local=False)
+
+    assert os.path.basename(result["path"]) == "~draft.json"
+    assert os.path.realpath(os.path.dirname(result["path"])) == os.path.realpath(
+        str(tmp_path)
+    )
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_fetch_template_keeps_dotdot_through_symlink(
+    monkeypatch, patched_run, tmp_path
+):
+    """`link/../x` must reach comfy-cli unnormalized: the kernel resolves `..`
+    after following `link`, so collapsing it as text would redirect the write."""
+    project = tmp_path / "project"
+    other = tmp_path / "other" / "child"
+    project.mkdir()
+    other.mkdir(parents=True)
+    (project / "link").symlink_to(other)
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    calls = patched_run(envelope(data=None))
+
+    out = os.path.join("link", os.pardir, "flux.json")
+    result = server.fetch_template("flux_dev", out, check_local=False)
+
+    assert result["path"].endswith(out)
+    assert calls[0]["cmd"][-1] == result["path"]
+    # The path comfy-cli receives names the symlink target's sibling.
+    assert os.path.realpath(os.path.dirname(result["path"])) == os.path.realpath(
+        str(tmp_path / "other")
+    )
 
 
 def test_get_template_rejects_option_like_name(monkeypatch):
@@ -1200,3 +1287,197 @@ def test_instructions_tell_agents_to_title_hand_written_nodes():
     doc = " ".join((server.run_workflow.__doc__ or "").split())
     assert "_meta.title" in doc
     assert "canvas label only, never execution" in doc
+
+
+# --- a filter must never WIDEN the result (comfy-mcp #221, unlanded since 08-08) -
+# `exclude_api=True` on `image to image` returned MORE rows than the same query
+# without it, and every extra row was wrong: the filter removed the only phrase
+# matches, the phrase pass came back empty, and the all-words fallback then
+# matched every `X to Image` row on the word `to`. Reproduced live on `main` at
+# 6c43880 before the fix -- 2 correct rows became 11 -- so these are regression
+# tests for a defect that shipped, not a hypothetical.
+
+_FILTER_ROWS = [
+    {
+        "name": "api_i2i_flux",
+        "title": "Flux: Image to Image",
+        "description": "Paid hosted image to image.",
+        "tags": ["API"],
+        "models": [],
+        "output_type": "image",
+        "category_title": "Image",
+    },
+    {
+        "name": "api_i2i_seedream",
+        "title": "Seedream: Image to Image",
+        "description": "Paid hosted image to image.",
+        "tags": ["API"],
+        "models": [],
+        "output_type": "image",
+        "category_title": "Image",
+    },
+] + [
+    {
+        "name": f"free_t2i_{i}",
+        "title": f"Free Text to Image {i}",
+        "description": "Local text to image.",
+        "tags": [],
+        "models": [],
+        "output_type": "image",
+        "category_title": "Image",
+    }
+    for i in range(1, 12)
+]
+
+
+def test_search_templates_exclude_api_cannot_widen_the_result(monkeypatch):
+    """The reproduction: `exclude_api` emptied the phrase pass, so no fallback.
+
+    Both phrase matches for `image to image` are API rows, so `exclude_api=True`
+    leaves nothing. The honest answer is "nothing matches your filters" -- the
+    all-words pass would have returned all eleven `Free Text to Image` rows on
+    the word `to`, which is a filter making a result BIGGER.
+    """
+    _patch_ls(monkeypatch, _FILTER_ROWS)
+
+    result = server.search_templates("image to image", exclude_api=True)
+
+    assert result["total"] == 0
+    assert _names(result) == []
+    # Not a widened match, because no widening was allowed to happen.
+    assert "match" not in result
+    # ...and the reply says the filter, not the gallery, emptied it.
+    assert result["excluded_api_matches"] == 2
+    assert "exclude_api" in result["hint"]
+    assert "unmatched_query_words" not in result
+
+
+def test_search_templates_exclude_api_never_calls_a_brand_word_dead(monkeypatch):
+    """`seedream image to image` must not claim `seedream` matched nothing.
+
+    The only row with `seedream` is API-tagged. Computing the dead-word
+    vocabulary after `exclude_api` would tell the agent to drop the brand word,
+    and dropping it hits the same empty result again.
+    """
+    _patch_ls(monkeypatch, _FILTER_ROWS)
+
+    result = server.search_templates("seedream image to image", exclude_api=True)
+
+    assert result["total"] == 0
+    assert result["excluded_api_matches"] == 1
+    assert "unmatched_query_words" not in result
+
+
+def test_search_templates_exclude_api_rescues_a_free_phrasing_miss_beside_an_api_phrase_match(
+    monkeypatch,
+):
+    """One API row matching the phrase must not cost a free row its rescue.
+
+    API `MiniMax: Text to Video` phrase-matches `MiniMax Text to Video`; free
+    `MiniMax H3: Text to Video` is a genuine phrasing miss (one word between).
+    With `exclude_api=True` the free row must still come back as all-words.
+    """
+    _patch_ls(
+        monkeypatch,
+        [
+            _QA_ROWS[0],
+            {
+                **_QA_ROWS[0],
+                "name": "api_minimax_t2v",
+                "title": "MiniMax: Text to Video",
+                "description": "Hosted MiniMax text to video.",
+                "tags": ["API"],
+            },
+        ],
+    )
+
+    result = server.search_templates("MiniMax Text to Video", exclude_api=True)
+
+    assert _names(result) == ["video_minimax_h3_t2v"]
+    assert result["match"] == "all-words"
+
+
+def test_search_templates_exclude_api_rescue_reads_models_items(monkeypatch):
+    """The in-order rescue scans ``models`` items, the phrase pass's vocabulary.
+
+    API `Alpha Beta` phrase-matches `alpha beta`; the free row carries the words
+    in order only inside one ``models`` item. It must come back, not an empty
+    reply claiming no free match.
+    """
+    free = {
+        **_QA_ROWS[0],
+        "name": "free_row_one",
+        "title": "Unrelated title",
+        "description": "Nothing here.",
+        "tags": [],
+        "models": ["Alpha X Beta"],
+    }
+    api = {
+        **free,
+        "name": "api_alpha_beta",
+        "title": "Alpha Beta",
+        "models": [],
+        "tags": ["API"],
+    }
+    _patch_ls(monkeypatch, [free, api])
+
+    result = server.search_templates("alpha beta", exclude_api=True)
+
+    assert _names(result) == ["free_row_one"]
+    assert result["match"] == "all-words"
+
+
+def test_search_templates_exclude_api_rescue_never_joins_two_fields(monkeypatch):
+    """Each field stands alone: words split across title and a tag do not count."""
+    free = {
+        **_QA_ROWS[0],
+        "name": "free_split",
+        "title": "Image something",
+        "description": "Nothing here.",
+        "tags": ["to image"],
+        "models": [],
+    }
+    api = {**free, "name": "api_i2i", "title": "Image to Image", "tags": ["API"]}
+    _patch_ls(monkeypatch, [free, api])
+
+    result = server.search_templates("image to image", exclude_api=True)
+
+    assert _names(result) == []
+    assert "within the active filters" in result["hint"]
+
+
+def test_search_templates_without_exclude_api_the_same_query_is_precise(monkeypatch):
+    """The control: the filter is what changed the answer, not the query.
+
+    Without it the phrase pass answers with exactly the two img2img rows, so the
+    test above is measuring the filter and not a broken phrase pass.
+    """
+    _patch_ls(monkeypatch, _FILTER_ROWS)
+
+    result = server.search_templates("image to image")
+
+    assert _names(result) == ["api_i2i_flux", "api_i2i_seedream"]
+    assert "match" not in result
+
+
+def test_search_templates_exclude_api_keeps_the_phrasing_rescue(monkeypatch):
+    """A PHRASING miss under `exclude_api` still gets the all-words fallback.
+
+    This is the case the cheap fix ("is any filter set? then never fall back")
+    gets wrong, and it is a case the tool's own docstring advertises. Nothing
+    here carries the phrase `minimax text to video`, filter or no filter, so the
+    emptiness is the phrasing's fault rather than `exclude_api`'s and the rescue
+    the fallback exists for must still fire.
+    """
+    _patch_ls(
+        monkeypatch,
+        [
+            _QA_ROWS[0],
+            {**_QA_ROWS[0], "name": "api_minimax_h3_t2v", "tags": ["API"]},
+        ],
+    )
+
+    result = server.search_templates("MiniMax Text to Video", exclude_api=True)
+
+    assert _names(result) == ["video_minimax_h3_t2v"]
+    assert result["match"] == "all-words"
