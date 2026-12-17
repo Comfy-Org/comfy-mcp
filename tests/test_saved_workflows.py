@@ -10,8 +10,9 @@ instead. These lock in:
    never as ``--host``/``--port``, which these verbs would reject).
 3. A host that cannot ride inside a URL being refused before any spawn, rather
    than silently answering for this machine.
-4. ``get_saved_workflow`` returning the absolute path written, ready for
-   ``run_workflow``.
+4. ``get_saved_workflow`` returning the path comfy-cli actually wrote (anchored
+   to the child's cwd, ``COMFY_PROJECT`` when set), ready for ``run_workflow``,
+   and refusing an empty ``out_path``.
 """
 
 from __future__ import annotations
@@ -118,10 +119,79 @@ def test_get_argv_and_returns_abspath(patched_run, tmp_path):
     assert result["node_count"] == 3
 
 
-def test_get_resolves_relative_path(monkeypatch):
-    monkeypatch.setattr(server, "_run_comfy", lambda *a, **k: {"bytes": 1})
+def test_get_relative_path_follows_comfy_project(monkeypatch, patched_run, tmp_path):
+    """With COMFY_PROJECT set, comfy-cli runs there, so a relative out_path lands
+    there too. The tool hands comfy-cli that absolute path and returns the same
+    one, never one under this server's cwd."""
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("COMFY_PROJECT", str(project))
+    monkeypatch.chdir(tmp_path)
+    calls = patched_run(envelope(data={"bytes": 1}))
+
     result = server.get_saved_workflow("flux.json", "flux.json")
-    assert result["path"] == os.path.abspath("flux.json")
+
+    expected = os.path.join(os.path.realpath(str(project)), "flux.json")
+    assert os.path.realpath(result["path"]) == expected
+    assert calls[0]["cmd"][-1] == result["path"]
+    assert calls[0]["cwd"] == str(project)
+
+
+def test_get_relative_path_without_project_uses_server_cwd(
+    monkeypatch, patched_run, tmp_path
+):
+    monkeypatch.delenv("COMFY_PROJECT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    calls = patched_run(envelope(data={"bytes": 1}))
+
+    result = server.get_saved_workflow("flux.json", "flux.json")
+
+    assert os.path.realpath(result["path"]) == os.path.join(
+        os.path.realpath(str(tmp_path)), "flux.json"
+    )
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_get_expands_home(monkeypatch, patched_run, tmp_path):
+    """`~/` is expanded before the spawn, so path and --out agree."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    calls = patched_run(envelope(data={"bytes": 1}))
+
+    result = server.get_saved_workflow("flux.json", "~/flux.json")
+
+    assert result["path"] == str(tmp_path) + "/flux.json"
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_get_does_not_expand_tilde_name(monkeypatch, patched_run, tmp_path):
+    """`~name` is a literal relative name under the project root, not a user's home."""
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    calls = patched_run(envelope(data={"bytes": 1}))
+
+    result = server.get_saved_workflow("flux.json", "~draft.json")
+
+    assert os.path.basename(result["path"]) == "~draft.json"
+    assert calls[0]["cmd"][-1] == result["path"]
+
+
+def test_get_keeps_dotdot_for_the_filesystem(monkeypatch, patched_run, tmp_path):
+    """`link/..` is not collapsed as text (that could redirect the write)."""
+    monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
+    patched_run(envelope(data={"bytes": 1}))
+
+    result = server.get_saved_workflow("flux.json", "link/../flux.json")
+
+    assert result["path"].endswith(os.path.join("link", "..", "flux.json"))
+
+
+@pytest.mark.parametrize("out_path", ["", "   "])
+def test_get_rejects_empty_out_path(patched_run, out_path):
+    calls = patched_run(envelope(data=None))
+
+    with pytest.raises(errors.ComfyCliError, match="empty"):
+        server.get_saved_workflow("flux.json", out_path)
+    assert calls == []
 
 
 def test_get_follows_configured_target_as_local_url(monkeypatch, patched_run, tmp_path):

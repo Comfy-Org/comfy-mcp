@@ -15404,7 +15404,7 @@ def get_saved_workflow(workflow_id: str, out_path: str) -> Any:
 
     ``workflow_id`` is a ``list_saved_workflows`` row's ``id``. Follows
     ``COMFYUI_URL``/``COMFYUI_HOST``. Returns comfy-cli's payload plus ``path``
-    (absolute) for ``run_workflow``. Replaces an existing ``out_path``.
+    (the file written) for ``run_workflow``. Replaces an existing ``out_path``.
     """
     argv._reject_option_like(
         "workflow_id", workflow_id, expected="a saved workflow id (e.g. 'flux.json')"
@@ -15417,16 +15417,25 @@ def get_saved_workflow(workflow_id: str, out_path: str) -> Any:
     )
     argv._reject_nul("workflow_id", workflow_id)
     argv._reject_nul("out_path", out_path)
+    # comfy-cli's `workflow get` treats an empty `--out` as "no file" (stdout),
+    # so an empty value would return a directory as if it were a workflow.
+    if not out_path.strip():
+        raise errors.ComfyCliError("invalid out_path: empty.")
+    # Anchor once to the child's cwd (COMFY_PROJECT when set) and hand comfy-cli
+    # that same string, so the returned `path` is the file actually written.
+    # Joined, never normalized: `abspath` would collapse `link/..` as text before
+    # the filesystem follows `link`. Same shape as `fetch_template`.
+    path = os.path.join(_project_root() or os.getcwd(), _expand_home(out_path))
+    argv._guard_arg_len("out_path", path)
     data = _run_comfy(
         "workflow",
         "get",
         workflow_id,
         "--out",
-        out_path,
+        path,
         timeout=60.0,
         local_url=_saved_workflow_local_url(),
     )
-    path = os.path.abspath(out_path)
     if isinstance(data, dict):
         return {**data, "path": path}
     return {"path": path, "result": data}
