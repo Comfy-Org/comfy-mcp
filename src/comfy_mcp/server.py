@@ -7963,6 +7963,39 @@ def _render_output_media(
     return blocks, records
 
 
+def _viewer_items(
+    records: list[dict[str, Any]], prompt_id: str | None
+) -> list[dict[str, Any]]:
+    """The shared output-viewer ``items`` (contract version 1) for ``records``.
+
+    One item per manifest record, in the same order, so the viewer can pair
+    content blocks with items by walking both lists. The bytes are NOT copied
+    here: an inlined image is marked ``image_block`` (its bytes ride the paired
+    ``ImageContent`` block, as the contract specifies) and an inlined audio clip
+    ``audio_block`` (an additive local field for the paired ``AudioContent``
+    block, which the contract's version 1 allows). No ``url`` is ever set, so no
+    base64 lands in ``structuredContent`` (which reaches the model as text). A
+    file that was not inlined carries neither flag and is shown as a row.
+    """
+    items: list[dict[str, Any]] = []
+    for record in records:
+        kind = _media_kind(record["path"]) or "file"
+        item: dict[str, Any] = {
+            "mime_type": record["media_type"],
+            "kind": kind,
+            "filename": os.path.basename(record["path"]),
+            "size_bytes": record["bytes"],
+        }
+        if prompt_id:
+            item["prompt_id"] = prompt_id
+        if record.get("inline") and kind == "image":
+            item["image_block"] = True
+        elif record.get("inline") and kind == "audio":
+            item["audio_block"] = True
+        items.append(item)
+    return items
+
+
 # The docstring below says "not in _TARGET_AWARE_SUBCOMMANDS" without a module
 # qualifier deliberately: tool docstrings are protocol-visible (the `tools/list`
 # `description` field), so this stays reader prose rather than an internal
@@ -8053,6 +8086,7 @@ def fetch_outputs(
         # itself succeeded, so return its metadata rather than failing the call.
         return data
     blocks, records = _render_output_media(_collect_output_media(data, preview_dir))
+    items = _viewer_items(records, prompt_id)
     # A `CallToolResult` is how this verb carries BOTH content blocks and a
     # `structuredContent` payload — a bare list return produces only the former.
     # The SDK passes a returned `CallToolResult` through unchanged (see
@@ -8070,7 +8104,12 @@ def fetch_outputs(
     ]
     return types.CallToolResult(
         content=content,
-        structured_content={**metadata, output_viewer.MEDIA_MANIFEST_KEY: records},
+        structured_content={
+            **metadata,
+            output_viewer.MEDIA_MANIFEST_KEY: records,
+            output_viewer.CONTRACT_VERSION_KEY: output_viewer.CONTRACT_VERSION,
+            output_viewer.ITEMS_KEY: items,
+        },
     )
 
 
