@@ -313,25 +313,37 @@ OUTPUT_VIEWER_HTML = f"""<!doctype html>
     return rendered;
   }}
 
+  // The contract's fallback: show the result's own `content[]` text (through
+  // `textContent`), never media, when the viewer cannot draw it.
+  function renderTextFallback(content, notice) {{
+    addText(root, "empty", notice);
+    for (var t = 0; t < content.length; t++) {{
+      if (content[t] && content[t].type === "text" &&
+          typeof content[t].text === "string") {{
+        addText(root, "meta", content[t].text);
+      }}
+    }}
+  }}
+
   function render(result) {{
     clear();
     var content = (result && result.content) || [];
     var structured = result && result.structuredContent;
     var version = structured ? structured[CONTRACT_VERSION_KEY] : undefined;
     if (result && result.isError === true) {{
-      addText(root, "empty", "No inline preview available.");
+      renderTextFallback(content, "No inline preview available.");
       reportSize();
       return;
     }}
     if (typeof version === "number" && version !== CONTRACT_VERSION) {{
       // A future contract version: draw no media from version-1 names.
-      addText(root, "empty", "This result needs a newer viewer; see the text reply.");
+      renderTextFallback(content, "This result needs a newer viewer.");
       reportSize();
       return;
     }}
     if (version === CONTRACT_VERSION && Array.isArray(structured[ITEMS_KEY])) {{
       if (!renderItems(structured[ITEMS_KEY], content)) {{
-        addText(root, "empty", "No inline preview available.");
+        renderTextFallback(content, "No inline preview available.");
       }}
       reportSize();
       return;

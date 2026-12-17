@@ -388,16 +388,23 @@ def test_viewer_pairs_nothing_when_flags_and_blocks_disagree():
         },
     }
 
+    wire["content"].insert(0, {"type": "text", "text": "saved to /x/a.png"})
+
     tree = _render_in_stub_dom(wire)
 
     assert _media_tags(_items(tree)) == []
-    assert any(c["text"] == "No inline preview available." for c in tree["children"])
+    texts = [c["text"] for c in tree["children"]]
+    assert "No inline preview available." in texts
+    assert "saved to /x/a.png" in texts  # the contract's text fallback
 
 
 def test_viewer_shows_text_only_for_an_unknown_contract_version():
     """A future `contract_version` draws no media, even with legacy arrays present."""
     wire = {
-        "content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"}],
+        "content": [
+            {"type": "text", "text": "see text"},
+            {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+        ],
         "structuredContent": {
             "contract_version": 2,
             "items": [
@@ -423,6 +430,7 @@ def test_viewer_shows_text_only_for_an_unknown_contract_version():
 
     assert _media_tags(_items(tree)) == []
     assert "newer viewer" in (tree["children"][0]["text"] or "")
+    assert tree["children"][1]["text"] == "see text"
 
 
 def test_viewer_keeps_the_legacy_manifest_without_the_opt_in():
