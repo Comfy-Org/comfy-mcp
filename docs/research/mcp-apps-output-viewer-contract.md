@@ -2,6 +2,7 @@
 
 **Status:** contract only. `items` is the opt-in viewer shape. Cloud already publishes `results` and `outputs`, and this contract keeps those arrays.
 **Date:** 2026-11-14.
+**Local:** `fetch_outputs(inline_images=True)` sends `contract_version: 1` and `items`, and the local viewer reads them. An inlined audio clip stays an `AudioContent` block, flagged `audio_block: true` (an additive field, paired the same way as `image_block`), so no base64 reaches `structuredContent`. `preview_media` is not opted in yet.
 
 `comfy-mcp` (this repo: local ComfyUI, Python, stdio) and `Comfy-Org/comfy-cloud-mcp-server` (hosted, TypeScript) each serve their own HTML. They share the tool metadata, the result object, and the rules below, so an Apps host can show a finished image, video, audio file, or 3D asset from either server.
 
