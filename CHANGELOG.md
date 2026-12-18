@@ -7,7 +7,21 @@ behaviour changes, even though that would be a major bump after 1.0 — while th
 project is pre-1.0, minor is the strongest signal available, so read it as
 "check the notes before upgrading".
 
-## Unreleased
+## 0.14.0
+
+The inline output viewer plays audio, and an install can no longer land on a
+different machine from the one runs go to. Minor rather than patch:
+`fetch_outputs(inline_images=True)` adds the shared output-viewer contract
+(`contract_version`, `items`) to its structured result.
+
+### Added
+
+- The server passes the name your assistant gives itself (`clientInfo.name`,
+  e.g. `claude-ai`, `cursor-vscode`) to comfy-cli as `COMFY_MCP_CLIENT`, so
+  local MCP usage can be split by assistant the way hosted usage already is.
+  Lowercased, limited to `[a-z0-9._/+-]`, capped at 64 characters; a
+  URL-shaped name is dropped whole. comfy-cli records it only in a release
+  that reads the variable, and subject to its consent settings.
 
 ### Changed
 
