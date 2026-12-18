@@ -7,6 +7,22 @@ behaviour changes, even though that would be a major bump after 1.0 — while th
 project is pre-1.0, minor is the strongest signal available, so read it as
 "check the notes before upgrading".
 
+## Unreleased
+
+### Added
+
+- **`list_saved_workflows` / `get_saved_workflow` read ComfyUI's own workflow
+  library.** They wrap `comfy workflow list` and `comfy workflow get --out`, so
+  an agent can run a workflow the user saved in the ComfyUI frontend by name:
+  list it, write it to a local file, hand the path to `run_workflow`. Both
+  follow `COMFYUI_URL` / `COMFYUI_HOST` like the run tools; `comfy workflow`
+  takes no `--host`/`--port`, so the target reaches comfy-cli as
+  `COMFY_LOCAL_URL` in the child's environment, and a host that cannot ride in
+  a URL is refused rather than answered from this machine's library.
+  `get_saved_workflow` returns the path comfy-cli actually wrote (anchored to
+  comfy-cli's working directory, `~` expanded, no normalization) and rejects an
+  empty `out_path`.
+
 ## 0.14.0
 
 The inline output viewer plays audio, and an install can no longer land on a

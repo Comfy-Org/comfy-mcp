@@ -170,7 +170,13 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # Docstring trimmed to the agent contract and one instructions line added so an agent
 # finds it; the `server_info` paragraph now routes to it instead of saying no tool
 # installs ComfyUI. It measures 17,184; same ~25-token step above that.
-_BUDGET_TOKENS = 17_210
+#
+# 17,210 -> 17,370 when `list_saved_workflows` / `get_saved_workflow` were added: two
+# whole new TOOLS, each docstring cut to its agent contract (what it wraps, that it
+# follows `COMFYUI_URL`, the hand-off to `run_workflow`). Main measured 17,184 of
+# 17,210, so no version of two tools fit the slack. It measures 17,344; same
+# ~25-token step above that.
+_BUDGET_TOKENS = 17_370
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
