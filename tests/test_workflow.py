@@ -1427,7 +1427,9 @@ def test_set_workflow_slot_allows_an_unaffected_slot(patched_run):
 
 def test_list_workflow_slots_forwards_node_filter(patched_run, monkeypatch):
     """`node` becomes `--node <id>` after the path, and nothing else moves."""
-    monkeypatch.setattr(server, "_checked_comfy_version", lambda: (1, 26, 0))
+    # At the workflow-reader floor, so the `--node` branch and the reader gate
+    # are both satisfied and the assertion stays about argv alone.
+    monkeypatch.setattr(server, "_checked_comfy_version", lambda: (1, 30, 0))
     data = {"workflow": "/tmp/f.json", "count": 1, "slots": [{"address": "6.text"}]}
     calls = patched_run(envelope(data=data))
 

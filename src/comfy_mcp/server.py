@@ -4665,6 +4665,13 @@ async def run_workflow(
     # that verbatim), so this is input hygiene, not injection defense — see
     # `argv._reject_option_like`.
     argv._guard_workflow_path(workflow_path)
+    # Off the event loop, like the gate `job(action="watch")` runs: a COLD
+    # version memo makes the gate spawn `comfy --version`, and running that on
+    # the loop would stall every other request for the probe's whole timeout.
+    # Placed before the branch below, so it covers BOTH — `wait=False`'s submit
+    # and `wait=True`'s stream — rather than only the one that happens to
+    # await first.
+    await asyncio.to_thread(_reject_stale_workflow_reader)
     if not workflow_path.strip():
         # Before the consent gate below, deliberately: an empty path cannot
         # possibly spend, and comfy-cli will reject it anyway, so raising a
@@ -13462,6 +13469,65 @@ _MIN_MODELS_HOST_COMFY_CLI_STR = "1.27.0"
 _MIN_MODELS_TOKEN_SEARCH_COMFY_CLI_STR = "1.16.0"
 
 
+# The five workflow readers -- `run_workflow`, `validate_workflow`,
+# `list_workflow_slots`, `set_workflow_slot`, `vary_workflow` -- all get their
+# widget values from comfy-cli's frontend->API conversion. Before 1.30.0 that
+# conversion walked `widgets_values` POSITIONALLY against the node schema, so a
+# node whose schema skips a widget (one marked `serialize: false`, or the
+# `control_after_generate` seed) shifted every later value one slot to the
+# left. The conversion still SUCCEEDED, which is the dangerous half: the run
+# went out with a prompt nobody wrote -- a URL in the model slot, the model in
+# the api_key slot -- and reported `ok: true`. comfy-cli 1.30.0
+# (Comfy-Org/comfy-cli#1204) fixed the walk to skip non-serialized widgets and
+# to prefer `widgets_values_named` when the frontend saved the names.
+#
+# Per-VERB, like `_MIN_WATCH_COMFY_CLI`: every other tool works fine at
+# 1.14.0, and refusing all of them over these five readers would be a far worse
+# trade. Letting the five through is not the alternative it looks like -- a
+# WRONG value is silent, so it cannot be the failure this server tolerates.
+_MIN_WORKFLOW_COMFY_CLI = (1, 30, 0)
+_MIN_WORKFLOW_COMFY_CLI_STR = "1.30.0"
+
+_WORKFLOW_VERSION_ERROR = (
+    f"workflow tools require comfy-cli {_MIN_WORKFLOW_COMFY_CLI_STR} or newer: "
+    f"before {_MIN_WORKFLOW_COMFY_CLI_STR} a saved workflow's widget values "
+    "were read positionally against the node schema, so a node with a "
+    "non-serialized widget had every later value shifted one slot -- the run "
+    "succeeded with the wrong prompt instead of failing "
+    "(Comfy-Org/comfy-cli#257, fixed in Comfy-Org/comfy-cli#1204). Upgrade "
+    "with `pip install -U comfy-cli`."
+)
+
+
+def _reject_stale_workflow_reader() -> None:
+    """Refuse a workflow read on a comfy-cli that misaligns widget values.
+
+    Reads the version through :func:`_checked_comfy_version`, the same one-step
+    call every other per-verb floor makes, so this costs no extra ``comfy
+    --version`` and shares the server-wide floor's latch. ``None`` (an
+    unreadable ``--version``) fails OPEN, matching :func:`_check_comfy_version`:
+    a source build must not lose every workflow tool over a version it cannot
+    establish. An unstamped `0.0.0` build already arrives here as ``None``.
+
+    Un-latches the memo on the way out, like the other per-verb floors: a user
+    who follows the upgrade advice and retries in the same long-lived server
+    process has to be able to clear it without a restart.
+    """
+    version = _checked_comfy_version()
+    # `_UNSTAMPED_COMFY_CLI` is exempted again here rather than trusted to have
+    # been normalized upstream: the server-wide floor documents that exact tuple
+    # as comfy-cli's "this build's version is unknown" placeholder, and treating
+    # it as the oldest possible release would refuse every source build -- the
+    # one outcome the fail-OPEN policy exists to prevent.
+    if (
+        version is not None
+        and version != _UNSTAMPED_COMFY_CLI
+        and version < _MIN_WORKFLOW_COMFY_CLI
+    ):
+        _invalidate_version_cache()
+        raise ComfyCliError(_WORKFLOW_VERSION_ERROR)
+
+
 @mcp.tool(
     annotations=types.ToolAnnotations(
         readOnlyHint=True,
@@ -14849,6 +14915,7 @@ def validate_workflow(workflow_path: str, object_info_path: str = "") -> Any:
     # `filename` make. A dash-leading path reaches comfy-cli as a usage error (or
     # prints `--help`) that fails envelope parsing; a named error is better.
     argv._guard_workflow_path(workflow_path)
+    _reject_stale_workflow_reader()
     if object_info_path:
         argv._guard_object_info_path(object_info_path)
     try:
@@ -15005,6 +15072,7 @@ def workflow_models(workflow_path: str, object_info_path: str = "") -> Any:
     # Bare positional: a dash-leading path would be read by comfy-cli as an
     # option (argument injection), so the shared guard is mandatory here.
     argv._guard_workflow_path(workflow_path)
+    _reject_stale_workflow_reader()
     if object_info_path:
         argv._guard_object_info_path(object_info_path)
     args: tuple[str, ...] = (
@@ -15166,8 +15234,8 @@ _SLOT_FILTER_VERSION_ERROR = (
     f"{_MIN_SLOT_FILTER_COMFY_CLI_STR} or newer: `comfy workflow slots` has no "
     f"`--node` option before {_MIN_SLOT_FILTER_COMFY_CLI_STR}, and passing one "
     "makes Click print usage instead of a payload. Upgrade with `pip install "
-    "-U comfy-cli`, or call list_workflow_slots without `node` and filter the "
-    "rows by their `address` prefix."
+    f"-U comfy-cli`; workflow reads need {_MIN_WORKFLOW_COMFY_CLI_STR} or newer "
+    "anyway, so calling without `node` does not work on this version either."
 )
 
 
@@ -15231,6 +15299,12 @@ def list_workflow_slots(workflow_path: str, node: str = "") -> Any:
             _invalidate_version_cache()
             raise ComfyCliError(_SLOT_FILTER_VERSION_ERROR)
         extra = ("--node", node)
+    # AFTER the `--node` floor above, deliberately. Both are per-verb floors on
+    # this one verb, so the NARROWER one speaks first: a caller below 1.23.0 is
+    # owed the error that names the option this call passed, not a general one
+    # about the tool. Above 1.23.0 the `--node` branch is silent and this is the
+    # only thing that can refuse.
+    _reject_stale_workflow_reader()
     data = _run_comfy("workflow", "slots", workflow_path, *extra, timeout=60.0)
     return _flag_mispaired_slots(data)
 
@@ -15359,6 +15433,7 @@ def set_workflow_slot(
     # equivalent way in: consumed as a flag, it shifts the first override into
     # the path slot.
     argv._guard_workflow_path(workflow_path, frontend=True)
+    _reject_stale_workflow_reader()
     rendered = []
     for item in overrides:
         # Rendered per item, then guarded, so the argv guards read what actually
@@ -15458,6 +15533,7 @@ def vary_workflow(
     # already injection-safe; they are guarded below as input hygiene, matching
     # `search_templates`' filters. See `argv._reject_option_like` for the two cases.
     argv._guard_workflow_path(workflow_path, frontend=True)
+    _reject_stale_workflow_reader()
     args = ["workflow", "vary", workflow_path]
     for index, item in enumerate(slots):
         # Rendered first so every guard below reads what actually reaches argv,
