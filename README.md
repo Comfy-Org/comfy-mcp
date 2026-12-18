@@ -456,7 +456,7 @@ full cloud tool list, and the slash-command/prompt tables live.
 
 <a id="optional-environment-variables"></a>
 <details>
-<summary><strong>Optional environment variables</strong> (<code>COMFY_BIN</code>, <code>COMFY_API_KEY</code>, <code>COMFYUI_URL</code>, <code>COMFY_MCP_REMOTE_SHARED_MODELS</code>, <code>COMFY_LOCAL_URL</code>, <code>COMFY_T2I_TEMPLATE</code>; plus <code>COMFY_USER_AGENT</code>, which the server sets itself)</summary>
+<summary><strong>Optional environment variables</strong> (<code>COMFY_BIN</code>, <code>COMFY_API_KEY</code>, <code>COMFYUI_URL</code>, <code>COMFY_MCP_REMOTE_SHARED_MODELS</code>, <code>COMFY_LOCAL_URL</code>, <code>COMFY_T2I_TEMPLATE</code>; plus <code>COMFY_USER_AGENT</code> and <code>COMFY_MCP_CLIENT</code>, which the server sets itself)</summary>
 
 <br>
 
@@ -518,6 +518,12 @@ full cloud tool list, and the slash-command/prompt tables live.
   your prompts, workflows, or outputs travels with it, and comfy-cli's own telemetry stays subject
   to comfy-cli's consent settings (`comfy tracking disable`, or the `DO_NOT_TRACK` /
   `COMFY_NO_TELEMETRY` environment variables, both of which this server passes straight through).
+- **`COMFY_MCP_CLIENT` (set by the server — not yours to configure).** The name your assistant
+  gives itself when it connects (`clientInfo.name`, e.g. `claude-ai` or `cursor-vscode`), passed to
+  each comfy-cli call so usage can be counted per assistant. It is lowercased and limited to a short
+  plain name; a name that looks like a URL is dropped, and an inherited value is removed when the
+  assistant sent no name. Like `COMFY_USER_AGENT`, it carries no prompt, workflow or output content
+  and stays subject to comfy-cli's consent settings.
 - **`COMFY_T2I_TEMPLATE` / `COMFY_T2I_PROMPT_SLOT` / `COMFY_T2I_CHECKPOINT_SLOT` (optional — retarget
   `generate_image`).** `generate_image(prompt)` runs the gallery's `default` template (ComfyUI's own
   basic SD1.5 text-to-image graph), filling its positive-prompt slot `6.text` and, when you pass

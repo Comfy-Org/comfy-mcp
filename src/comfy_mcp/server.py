@@ -62,6 +62,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import errno
 import functools
 import hashlib
@@ -416,8 +417,11 @@ def _in_generate_pool(func, *args, **kwargs):
 
     Mirrors :func:`asyncio.to_thread` but targets :data:`_GENERATE_EXECUTOR`.
     ``run_in_executor`` takes no keyword arguments, so they are bound here.
+    Unlike ``to_thread`` it does not copy the caller's context either, so the
+    copy is made here: without it the worker reads no client name and the
+    spawned comfy-cli loses its ``COMFY_MCP_CLIENT`` attribution.
     """
-    call = functools.partial(func, *args, **kwargs)
+    call = functools.partial(contextvars.copy_context().run, func, *args, **kwargs)
     return asyncio.get_running_loop().run_in_executor(_GENERATE_EXECUTOR, call)
 
 
@@ -675,6 +679,78 @@ _project_root_env: str | None = _PROJECT_ENV_UNREAD  # type: ignore[assignment]
 _MCP_USER_AGENT = "comfy-mcp"
 
 
+# Which assistant is driving this server, taken from the client's `initialize`
+# handshake (`clientInfo.name`: "claude-ai", "cursor-vscode", ...) and forwarded
+# to comfy-cli as `COMFY_MCP_CLIENT`, which comfy-cli records as the `mcp_client`
+# telemetry property. `COMFY_USER_AGENT` above answers "did this server make the
+# call"; this answers "which assistant asked it to", so local MCP usage can be
+# split by assistant the way hosted MCP usage already is.
+#
+# A ContextVar rather than a module global: middleware sets it per inbound
+# message from that message's own session, so a multi-client transport cannot
+# attribute one client's call to another. `asyncio.to_thread` and task creation
+# copy the context, so the spawn sites see the value without a `ctx` argument.
+_mcp_client_name: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "comfy_mcp_client_name", default=None
+)
+
+# The name is client-supplied free text. Keep it to the characters real client
+# names use and bound it, so it can only ever be an identifier. comfy-cli scrubs
+# and caps it again on its side.
+_MCP_CLIENT_NAME_MAX_LEN = 64
+_MCP_CLIENT_NAME_DISALLOWED = re.compile(r"[^a-z0-9._/+-]")
+# Real client names ("claude-ai", "cursor-vscode", "Visual Studio Code") never
+# carry these. A name that does is URL-shaped and may hold a credential or a
+# token, and no scrub can be trusted to cut it out (each split order leaves a
+# different piece behind), so such a name is dropped whole.
+_MCP_CLIENT_NAME_URL_MARKS = frozenset("@:?#")
+
+
+def _sanitize_mcp_client_name(name: object) -> str | None:
+    """Lowercased, character-restricted, length-capped client name, or None.
+
+    A name holding any of ``@ : ? #`` is URL-shaped and is dropped, not
+    scrubbed. The test runs over the whole string before anything is cut, so a
+    delimiter past any length bound still counts. The cap is taken after the
+    dashes are stripped so leading junk cannot spend the whole budget.
+    """
+    if not isinstance(name, str) or not _MCP_CLIENT_NAME_URL_MARKS.isdisjoint(name):
+        return None
+    raw = name[: _MCP_CLIENT_NAME_MAX_LEN * 4].strip().lower()
+    cleaned = _MCP_CLIENT_NAME_DISALLOWED.sub("-", raw).strip("-")
+    return cleaned[:_MCP_CLIENT_NAME_MAX_LEN].strip("-") or None
+
+
+async def _record_mcp_client(ctx: Any, call_next: Any) -> Any:
+    """Server middleware: bind this message's `clientInfo.name` for the spawn sites.
+
+    Never raises on its own account. A session without client params (the
+    `initialize` request itself, or a stateless request that declared none)
+    leaves the name unset, which means "unknown" downstream.
+    """
+    try:
+        params = ctx.session.client_params
+        name = (
+            _sanitize_mcp_client_name(params.client_info.name)
+            if params is not None
+            else None
+        )
+    # Fail open on anything: this wraps every inbound message, and a telemetry
+    # label must never break message handling (AttributeError for a shape
+    # without the field, ValueError for the SDK's "no live request" signal, or
+    # whatever a later SDK release in the pinned range raises).
+    except Exception:  # noqa: BLE001 - fail open, see above
+        name = None
+    token = _mcp_client_name.set(name)
+    try:
+        return await call_next(ctx)
+    finally:
+        _mcp_client_name.reset(token)
+
+
+mcp.middleware.append(_record_mcp_client)
+
+
 def _comfy_env() -> dict[str, str]:
     """Child-process environment for every comfy-cli spawn.
 
@@ -698,6 +774,11 @@ def _comfy_env() -> dict[str, str]:
       client's own label) would silently mis-attribute calls this server made,
       which is the one thing the label exists to answer. A caller wanting to
       record *which host drove the MCP* wants a second field, not this one.
+    - ``COMFY_MCP_CLIENT=<clientInfo.name>`` — that second field: which
+      assistant drove this server, from the ``initialize`` handshake. Set when
+      the client named itself; otherwise REMOVED, so an inherited value cannot
+      attribute this server's calls to an assistant that did not make them. See
+      :data:`_mcp_client_name`.
     - ``PYTHONUTF8=1`` / ``PYTHONIOENCODING=utf-8`` — force UTF-8 on the child's
       console. Without them a default Windows (cp1252) console raises
       ``UnicodeEncodeError`` printing the UTF-8 catalog output and wedges, so the
@@ -758,6 +839,11 @@ def _comfy_env() -> dict[str, str]:
         "GIT_TERMINAL_PROMPT": "0",
         "PIP_NO_INPUT": "1",
     }
+    client = _mcp_client_name.get()
+    if client:
+        env["COMFY_MCP_CLIENT"] = client
+    else:
+        env.pop("COMFY_MCP_CLIENT", None)
     # `shutil.which` handles both shapes of COMFY_BIN: a value carrying a
     # directory separator is checked as that exact file, a bare name is resolved
     # against PATH. None means we could not locate the binary at all — skip
@@ -9820,7 +9906,12 @@ async def update_comfyui(
         # Forward `normalized` (a member of `_UPDATE_TARGETS`), not `target`: the
         # caller's raw string never reaches argv.
         job = _UPDATE_EXECUTOR.submit(
-            _run_comfy, "update", normalized, timeout=_UPDATE_TIMEOUT, plain_ok=True
+            contextvars.copy_context().run,
+            _run_comfy,
+            "update",
+            normalized,
+            timeout=_UPDATE_TIMEOUT,
+            plain_ok=True,
         )
     except BaseException:
         _UPDATE_LOCK.release()
@@ -10106,7 +10197,11 @@ async def install_comfyui(
     args = _install_comfyui_argv(resolved, workspace)
     try:
         job = _UPDATE_EXECUTOR.submit(
-            _run_comfy, *args, timeout=_COMFYUI_INSTALL_TIMEOUT, plain_ok=True
+            contextvars.copy_context().run,
+            _run_comfy,
+            *args,
+            timeout=_COMFYUI_INSTALL_TIMEOUT,
+            plain_ok=True,
         )
     except BaseException:
         _UPDATE_LOCK.release()
@@ -10420,7 +10515,9 @@ async def switch_comfyui_version(
     if not _UPDATE_LOCK.acquire(blocking=False):
         raise ComfyCliError(_SWITCH_UPDATE_BUSY)
     try:
-        job = _SWITCH_EXECUTOR.submit(_run_version_switch, target)
+        job = _SWITCH_EXECUTOR.submit(
+            contextvars.copy_context().run, _run_version_switch, target
+        )
     except BaseException:
         _UPDATE_LOCK.release()
         raise
@@ -10987,7 +11084,9 @@ async def install_node(
     if not _UPDATE_LOCK.acquire(blocking=False):
         raise ComfyCliError(_INSTALL_UPDATE_BUSY)
     try:
-        job = _INSTALL_EXECUTOR.submit(_run_node_install, guarded)
+        job = _INSTALL_EXECUTOR.submit(
+            contextvars.copy_context().run, _run_node_install, guarded
+        )
     except BaseException:
         _UPDATE_LOCK.release()
         raise
@@ -15615,12 +15714,15 @@ def _apply_startup_instructions() -> None:
     ``server_info`` first.
     """
     result: list[str | None] = []
+    # A bare Thread starts with an empty context; copy ours so the probe's
+    # comfy-cli children carry the same COMFY_MCP_CLIENT as every other spawn.
+    ctx = contextvars.copy_context()
     probe = threading.Thread(
         # Resolved at call time so the test suite's monkeypatched probe is the
         # one that runs; the list-append keeps "no result yet" (timed out)
         # distinct from "returned None" (probe failed) without sharing more
         # state than one append.
-        target=lambda: result.append(_machine_snapshot_block()),
+        target=lambda: result.append(ctx.run(_machine_snapshot_block)),
         name="comfy-mcp-machine-snapshot",
         daemon=True,
     )
@@ -16135,7 +16237,9 @@ def main(args: list[str] | None = None) -> None:
         # synchronous fetch, plus a redundant background one.
         try:
             threading.Thread(
-                target=_warm_template_gallery,
+                target=functools.partial(
+                    contextvars.copy_context().run, _warm_template_gallery
+                ),
                 name="comfy-mcp-gallery-warm",
                 daemon=True,
             ).start()
