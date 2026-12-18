@@ -170,7 +170,20 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # Docstring trimmed to the agent contract and one instructions line added so an agent
 # finds it; the `server_info` paragraph now routes to it instead of saying no tool
 # installs ComfyUI. It measures 17,184; same ~25-token step above that.
-_BUDGET_TOKENS = 17_210
+#
+# 17,210 -> 17,310 when `run_workflow`'s `confirm_spend` regained the
+# spend-agreement requirement (comfy-mcp#322). On a client that cannot elicit,
+# `_resolve_optin_spend_consent` returns True with no prompt, so the caller's flag
+# is the only consent that exists. "Set True ONLY when the user has actually
+# agreed - never merely to clear an error" is therefore the agent contract on
+# exactly the path where nobody is asked; `run_template` and `partner_generate`
+# already carry the same line, and comfy-mcp#300 is the record of an agent passing
+# the flag prophylactically because the description had invited it. Merged onto
+# `main` after `install_comfyui` and `model_type` this tree measures 17,238. The
+# step is 100 rather than 25 because a 25-token step was consumed inside two days
+# twice in a row on `main`; 100 leaves ~70 tokens, about one parameter
+# description. The next growth is still a decision.
+_BUDGET_TOKENS = 17_310
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
