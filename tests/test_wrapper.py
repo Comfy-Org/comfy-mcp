@@ -7308,3 +7308,118 @@ def test_detached_head_message_reaches_the_caller(patched_run):
     assert "returned no JSON" not in msg
     # Git's own words are still there rather than replaced.
     assert "not currently on a branch" in msg
+
+
+def test_comfy_env_forwards_the_mcp_client_name(monkeypatch):
+    """The client's `clientInfo.name` reaches comfy-cli as `COMFY_MCP_CLIENT`.
+
+    `COMFY_USER_AGENT` says this server made the call; this says which
+    assistant asked it to, so local MCP usage can be split by assistant.
+    """
+    monkeypatch.delenv("COMFY_MCP_CLIENT", raising=False)
+    token = server._mcp_client_name.set("claude-ai")
+    try:
+        assert server._comfy_env()["COMFY_MCP_CLIENT"] == "claude-ai"
+    finally:
+        server._mcp_client_name.reset(token)
+
+
+def test_comfy_env_drops_an_inherited_mcp_client_when_none_is_known(monkeypatch):
+    """An inherited value is removed, not forwarded, when no client named itself:
+    it would attribute this server's calls to an assistant that did not make them."""
+    monkeypatch.setenv("COMFY_MCP_CLIENT", "stale-value")
+
+    assert "COMFY_MCP_CLIENT" not in server._comfy_env()
+
+
+# `_AT` keeps a scheme, userinfo and host out of one literal for secret scanners.
+_AT = "@"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (" Claude-AI ", "claude-ai"),
+        ("cursor-vscode", "cursor-vscode"),
+        ("https://client.example/?token=s3cret#frag", None),
+        (f"https://u:s3cret{_AT}client.example/x", None),
+        ("client?private=s3cret", None),
+        ("client#private", None),
+        (f"svc{_AT}client", None),
+        # The mark sits past every length bound; it must still drop the name.
+        ("x" * 5_000 + f"u:s3cret{_AT}host", None),
+        ("!" * 100 + "claude-ai", "claude-ai"),
+        ("x" * 5_000_000, "x" * 64),
+        ("Visual Studio Code", "visual-studio-code"),
+        ("x" * 500, "x" * 64),
+        ("", None),
+        ("  ", None),
+        (None, None),
+        (42, None),
+    ],
+)
+def test_mcp_client_name_is_sanitized(raw, expected):
+    assert server._sanitize_mcp_client_name(raw) == expected
+
+
+def test_record_mcp_client_fails_open_on_any_session_error():
+    """The middleware wraps every message: a session that raises something other
+    than AttributeError/ValueError must still reach the handler, name unset."""
+
+    class _Boom:
+        @property
+        def client_params(self):
+            raise RuntimeError("sdk shape change")
+
+    class _Ctx:
+        session = _Boom()
+
+    seen = []
+
+    async def _next(ctx):
+        seen.append(server._mcp_client_name.get())
+        return "handled"
+
+    assert asyncio.run(server._record_mcp_client(_Ctx(), _next)) == "handled"
+    assert seen == [None]
+
+
+def test_a_real_session_forwards_its_client_name_to_the_spawn(patched_run, monkeypatch):
+    """End to end over an in-memory MCP session: the name a client sends in
+    `initialize` is on the env of the comfy-cli child a tool call spawns."""
+    from mcp import types
+    from mcp.client import Client
+
+    monkeypatch.delenv("COMFY_MCP_CLIENT", raising=False)
+    calls = patched_run(envelope(data={"queue_running": [], "queue_pending": []}))
+
+    async def _drive():
+        async with Client(
+            server.mcp,
+            client_info=types.Implementation(name="Claude-AI", version="1.0"),
+        ) as client:
+            await client.call_tool("job", {"action": "queue"})
+
+    asyncio.run(_drive())
+
+    assert calls, "the tool call spawned nothing"
+    assert calls[-1]["env"]["COMFY_MCP_CLIENT"] == "claude-ai"
+
+
+def test_generate_pool_workers_keep_the_mcp_client_name(monkeypatch):
+    """`partner_generate`, `emit_partner_workflow` and non-waiting template runs
+    spawn comfy-cli from `_GENERATE_EXECUTOR` via `run_in_executor`, which (unlike
+    `to_thread`) does not copy the caller's context. The worker must still see
+    the session's client name, or those spawns lose attribution."""
+    monkeypatch.delenv("COMFY_MCP_CLIENT", raising=False)
+
+    async def _drive():
+        token = server._mcp_client_name.set("claude-ai")
+        try:
+            return await server._in_generate_pool(server._comfy_env)
+        finally:
+            server._mcp_client_name.reset(token)
+
+    env = asyncio.run(_drive())
+
+    assert env.get("COMFY_MCP_CLIENT") == "claude-ai"
