@@ -15507,6 +15507,9 @@ def _saved_workflow_local_url() -> str | None:
     return f"http://{target._format_target_endpoint(host, port)}"
 
 
+_WORKFLOW_LIST_OFFSET_COMFY_CLI_STR = "1.24.0"
+
+
 @mcp.tool(
     annotations=types.ToolAnnotations(
         readOnlyHint=True,
@@ -15522,11 +15525,28 @@ def list_saved_workflows(name: str = "", limit: int = 20, offset: int = 0) -> An
     ``id`` to ``get_saved_workflow``. ``name`` filters by substring; page with
     ``offset`` = the previous ``next_offset``.
     """
-    args = ["workflow", "list", "--limit", str(limit), "--offset", str(offset)]
+    args = ["workflow", "list", "--limit", str(limit)]
+    # `--offset` ships in comfy-cli 1.24.0; `workflow list` itself is older. The
+    # first page (offset 0) is the default, so leave the option off and the tool
+    # keeps working on every supported comfy-cli. A later page on an older one is
+    # the only call that needs the newer release, and says so.
+    if offset:
+        args += ["--offset", str(offset)]
     if name:
         argv._reject_nul("name", name)
         args += ["--name", name]
-    return _run_comfy(*args, timeout=60.0, local_url=_saved_workflow_local_url())
+    try:
+        return _run_comfy(*args, timeout=60.0, local_url=_saved_workflow_local_url())
+    except ComfyCliError as exc:
+        if not offset or not clitext._is_missing_option_error(exc, "--offset"):
+            raise
+        raise ComfyCliError(
+            "list_saved_workflows cannot page: the installed comfy-cli's "
+            "`comfy workflow list` has no `--offset`, which needs comfy-cli "
+            f'{_WORKFLOW_LIST_OFFSET_COMFY_CLI_STR} or newer. Upgrade with `update_comfyui(target="cli")` '
+            "or `pip install -U comfy-cli`; the first page (offset 0) works on this "
+            "version."
+        ) from exc
 
 
 @mcp.tool(

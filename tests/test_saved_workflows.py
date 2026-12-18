@@ -47,8 +47,6 @@ def test_list_argv_local_default(patched_run):
         "list",
         "--limit",
         "20",
-        "--offset",
-        "0",
     ]
     assert "COMFY_LOCAL_URL" not in calls[0]["env"]
 
@@ -179,10 +177,11 @@ def test_get_keeps_dotdot_for_the_filesystem(monkeypatch, patched_run, tmp_path)
     """`link/..` is not collapsed as text (that could redirect the write)."""
     monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
     patched_run(envelope(data={"bytes": 1}))
+    out = os.path.join("link", "..", "flux.json")
 
-    result = server.get_saved_workflow("flux.json", "link/../flux.json")
+    result = server.get_saved_workflow("flux.json", out)
 
-    assert result["path"].endswith(os.path.join("link", "..", "flux.json"))
+    assert result["path"].endswith(out)
 
 
 @pytest.mark.parametrize("out_path", ["", "   "])
@@ -238,3 +237,28 @@ def test_always_reads_the_local_store_never_cloud(patched_run, call):
     call()
 
     assert calls[0]["cmd"][1:4] == ["--json", "--where", "local"]
+
+
+def test_list_first_page_sends_no_offset(patched_run):
+    """`--offset` needs comfy-cli 1.24.0; the default page works without it."""
+    calls = patched_run(envelope(data=LIST_DATA))
+
+    server.list_saved_workflows()
+
+    assert "--offset" not in calls[0]["cmd"]
+
+
+def test_list_later_page_sends_offset(patched_run):
+    calls = patched_run(envelope(data=LIST_DATA))
+
+    server.list_saved_workflows(offset=20)
+
+    cmd = calls[0]["cmd"]
+    assert cmd[cmd.index("--offset") + 1] == "20"
+
+
+def test_list_offset_on_old_comfy_cli_names_the_upgrade(patched_run):
+    patched_run("", returncode=2, stderr="Error: No such option: '--offset'.\n")
+
+    with pytest.raises(errors.ComfyCliError, match="1.24.0"):
+        server.list_saved_workflows(offset=20)
