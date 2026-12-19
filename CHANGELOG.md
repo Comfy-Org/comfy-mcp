@@ -7,6 +7,25 @@ behaviour changes, even though that would be a major bump after 1.0 — while th
 project is pre-1.0, minor is the strongest signal available, so read it as
 "check the notes before upgrading".
 
+## Unreleased
+
+### Changed
+
+- **Six tool arguments now use the names Cloud MCP uses, so one prompt works
+  against both servers.** `get_template` takes `template_id`,
+  `search_templates` takes `media_type`, `run_template` takes `slot_overrides`,
+  `confirm` and `wait_for_output`, and `partner_generate` takes `confirm`.
+  `upload_file` also accepts a single `file_path`; `paths` stays for batches.
+  `run_workflow` keeps `confirm_spend`, since Cloud MCP has no tool of that
+  name to match.
+
+### Deprecated
+
+- **The old names (`name`, `type`, `params`, `confirm_spend`, `wait`) still
+  work on those tools for two minor releases.** A call that uses one gets a
+  `deprecated_args` note naming its replacement. Passing both spellings with
+  different values is refused before anything runs or spends.
+
 ## 0.14.0
 
 The inline output viewer plays audio, and an install can no longer land on a
