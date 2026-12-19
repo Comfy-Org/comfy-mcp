@@ -6758,6 +6758,7 @@ async def run_template(
     wait: bool = True,
     timeout_seconds: float = 600.0,
     ctx: Context | None = None,
+    slot_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run a gallery template — fetch, fill params, execute.
 
@@ -6767,9 +6768,9 @@ async def run_template(
     ``run_workflow``.
 
     Args:
-        params: ``{slot: value}``, slot an address (``"6.text"``) or unique
-            name (``"prompt"``); list slots by fetching the template first.
-            Subgraph interior slots use ``A/B.name`` addressing.
+        slot_overrides: ``{slot: value}``, slot an address (``"6.text"``) or
+            unique name (``"prompt"``); fetching the template lists slots.
+            Subgraph slots: ``A/B.name``. ``params``: deprecated alias.
         confirm_spend: SOME templates embed partner-API (paid) nodes and spend
             the signed-in account's Comfy credits when run. Set True ONLY when
             the user has actually agreed — never merely to clear an error.
@@ -6785,10 +6786,21 @@ async def run_template(
         - A missing referenced model surfaces as a per-node error.
     """
     # Local alias, not the module-level bare `params`: this function's own
-    # `params` ARGUMENT (this tool's public schema — cannot be renamed) shadows
-    # the module import for the rest of this function body, so it is imported
-    # again here under a distinct name to reach it qualified anyway.
+    # `params` ARGUMENT (the deprecated public spelling, kept for two minor
+    # releases) shadows the module import for the rest of this function body,
+    # so it is imported again here under a distinct name.
     from . import params as _params
+
+    # One argument vocabulary across local and Cloud MCP (see get_template):
+    # `slot_overrides` is the hosted name (same flat {slot: value} shape);
+    # `params` stays a deprecated alias. Refused before anything spawns.
+    if slot_overrides is not None and params is not None and slot_overrides != params:
+        raise ComfyCliError(
+            "run_template: pass slot_overrides only; params is its deprecated "
+            "alias and the two disagree."
+        )
+    used_params_alias = params is not None and slot_overrides is None
+    params = slot_overrides if slot_overrides is not None else params
 
     if not name:
         raise ComfyCliError(
@@ -6816,7 +6828,13 @@ async def run_template(
     # Submit-vs-stream and the parent's grace over the engine deadline are
     # `_run_template_exec`'s, shared with `generate_image` — which rides this very
     # verb, so the two spend the budget identically.
-    return await _run_template_exec(args, budget, wait=wait, ctx=ctx)
+    result = await _run_template_exec(args, budget, wait=wait, ctx=ctx)
+    if used_params_alias and isinstance(result, dict):
+        result["deprecated_args"] = {
+            "params": "renamed to slot_overrides (the Cloud MCP name); "
+            "params will be removed after two minor releases."
+        }
+    return result
 
 
 # How many trailing traceback frames survive into a `job(action="error")`

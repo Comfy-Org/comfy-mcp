@@ -428,7 +428,9 @@ def test_run_template_tool_submit_forwards_host_port(patched_run, monkeypatch):
     calls = patched_run(envelope(data={"prompt_id": "p1"}))
 
     asyncio.run(
-        server.run_template("image_flux2", params={"prompt": "a cat"}, wait=False)
+        server.run_template(
+            "image_flux2", slot_overrides={"prompt": "a cat"}, wait=False
+        )
     )
 
     assert calls[0]["cmd"][4:] == [

@@ -174,7 +174,7 @@ def test_run_template_argv_is_a_local_json_stream_passthrough(patched_streamed_r
     """`comfy --json-stream --where local run-template <name> --param=k=v`."""
     calls = patched_streamed_run()
 
-    result = _run_template("image_flux2", params={"prompt": "a red fox"})
+    result = _run_template("image_flux2", slot_overrides={"prompt": "a red fox"})
 
     assert result == {"outputs": ["/x.png"]}  # envelope data unwrapped
     cmd = calls[0]["cmd"]
@@ -198,7 +198,9 @@ def test_run_template_streams_progress_notifications(patched_streamed_run):
     patched_streamed_run()
     ctx = _RecordingCtx()
 
-    result = _run_template("image_flux2", params={"prompt": "a red fox"}, ctx=ctx)
+    result = _run_template(
+        "image_flux2", slot_overrides={"prompt": "a red fox"}, ctx=ctx
+    )
 
     assert result == {"outputs": ["/x.png"]}
     # The canned stream carries queued + executing + progress + two executed
@@ -238,7 +240,7 @@ def test_run_template_survives_a_failing_progress_notification(patched_streamed_
     calls = patched_streamed_run()
     ctx = _BrokenCtx()
 
-    result = _run_template("api_seedance", params={"prompt": "a cat"}, ctx=ctx)
+    result = _run_template("api_seedance", slot_overrides={"prompt": "a cat"}, ctx=ctx)
 
     assert result == {"outputs": ["/x.png"]}  # the run's own result still lands
     assert calls[0]["cmd"][1] == "--json-stream"
@@ -253,7 +255,7 @@ def test_run_template_marshals_param_types_as_json(patched_streamed_run):
 
     _run_template(
         "image_flux2",
-        params={
+        slot_overrides={
             "prompt": "a cat",  # str -> quoted JSON string (stays a string)
             "6.text": "hi",  # slot address key
             "steps": 30,  # int
@@ -291,7 +293,7 @@ def test_run_template_param_value_with_equals_and_dash_stays_intact(
     """
     calls = patched_streamed_run()
 
-    _run_template("t", params={"expr": "a=b-c"})
+    _run_template("t", slot_overrides={"expr": "a=b-c"})
 
     assert calls[0]["cmd"][4:] == [
         "run-template",
@@ -317,7 +319,7 @@ def test_run_template_withholds_consent_by_default(patched_streamed_run):
     """The default sends NO `--allow-spend`: a paid template is left to fail closed."""
     calls = patched_streamed_run()
 
-    _run_template("api_seedance", params={"prompt": "a cat"})
+    _run_template("api_seedance", slot_overrides={"prompt": "a cat"})
 
     assert "--allow-spend" not in calls[0]["cmd"]
 
@@ -331,7 +333,9 @@ def test_run_template_forwards_consent_when_confirmed(patched_streamed_run):
     """
     calls = patched_streamed_run()
 
-    _run_template("api_seedance", params={"prompt": "a cat"}, confirm_spend=True)
+    _run_template(
+        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm_spend=True
+    )
 
     assert calls[0]["cmd"][1] == "--json-stream"  # granted consent, still streamed
     assert calls[0]["cmd"][4:] == [
@@ -354,7 +358,7 @@ def test_run_template_free_run_is_never_prompted(patched_streamed_run):
     patched_streamed_run()
     ctx = _FakeCtx()
 
-    _run_template("image_flux2", params={"prompt": "a cat"}, ctx=ctx)
+    _run_template("image_flux2", slot_overrides={"prompt": "a cat"}, ctx=ctx)
 
     assert ctx.elicitations == []
 
@@ -365,7 +369,7 @@ def test_run_template_asks_the_user_before_unlocking_spend(patched_streamed_run)
     ctx = _FakeCtx(action="accept", approve=True)
 
     _run_template(
-        "api_seedance", params={"prompt": "a cat"}, confirm_spend=True, ctx=ctx
+        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm_spend=True, ctx=ctx
     )
 
     assert len(ctx.elicitations) == 1
@@ -435,7 +439,7 @@ def test_run_template_handshake_version_still_elicits(patched_streamed_run):
     ctx = _FakeCtx(action="accept", approve=True, protocol_version="2025-11-25")
 
     _run_template(
-        "api_seedance", params={"prompt": "a cat"}, confirm_spend=True, ctx=ctx
+        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm_spend=True, ctx=ctx
     )
 
     assert len(ctx.elicitations) == 1
@@ -478,7 +482,10 @@ def test_run_template_input_required_retry_with_approve_runs(patched_streamed_ru
     # sealed state to them, so an approval never covers a changed call.
     first = _FakeCtx(protocol_version=_INPUT_REQUIRED)
     pending = _run_template(
-        "api_seedance", params={"prompt": "a cat"}, confirm_spend=True, ctx=first
+        "api_seedance",
+        slot_overrides={"prompt": "a cat"},
+        confirm_spend=True,
+        ctx=first,
     )
     [key] = pending.input_requests
 
@@ -488,7 +495,7 @@ def test_run_template_input_required_retry_with_approve_runs(patched_streamed_ru
         request_state=pending.request_state,
     )
     _run_template(
-        "api_seedance", params={"prompt": "a cat"}, confirm_spend=True, ctx=ctx
+        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm_spend=True, ctx=ctx
     )
 
     assert "--allow-spend" in calls[0]["cmd"]
@@ -649,7 +656,7 @@ def test_run_template_free_run_is_never_asked_on_input_required(patched_streamed
     calls = patched_streamed_run()
     ctx = _FakeCtx(protocol_version=_INPUT_REQUIRED)
 
-    _run_template("image_flux2", params={"prompt": "a cat"}, ctx=ctx)
+    _run_template("image_flux2", slot_overrides={"prompt": "a cat"}, ctx=ctx)
 
     assert "--allow-spend" not in calls[0]["cmd"]
     assert ctx.elicitations == []
@@ -692,7 +699,7 @@ def test_run_template_spend_refusal_raises_with_code(patched_streamed_run):
     )
 
     with pytest.raises(server.ComfyCliError, match="spend_consent_required"):
-        _run_template("api_seedance", params={"prompt": "a cat"})
+        _run_template("api_seedance", slot_overrides={"prompt": "a cat"})
 
 
 # --- wait / async -----------------------------------------------------------
@@ -711,7 +718,7 @@ def test_run_template_wait_false_submits_async(patched_run, monkeypatch):
         lambda *a, **k: pytest.fail("wait=False must not stream"),
     )
 
-    result = _run_template("image_flux2", params={"prompt": "x"}, wait=False)
+    result = _run_template("image_flux2", slot_overrides={"prompt": "x"}, wait=False)
 
     assert result == {"prompt_id": "p9"}
     assert calls[0]["cmd"][1:4] == ["--json", "--where", "local"]
@@ -741,7 +748,7 @@ def test_run_template_wait_false_still_forwards_consent(patched_run):
     calls = patched_run(envelope(data={"prompt_id": "p9"}))
 
     _run_template(
-        "api_seedance", params={"prompt": "x"}, confirm_spend=True, wait=False
+        "api_seedance", slot_overrides={"prompt": "x"}, confirm_spend=True, wait=False
     )
 
     assert calls[0]["cmd"][4:] == [
@@ -799,7 +806,7 @@ def test_run_template_rejects_option_like_param_key(patched_streamed_run, key):
     calls = patched_streamed_run()
 
     with pytest.raises(server.ComfyCliError, match="invalid param key"):
-        _run_template("t", params={key: "v"})
+        _run_template("t", slot_overrides={key: "v"})
 
     assert calls == []
 
@@ -812,7 +819,7 @@ def test_run_template_rejects_param_keys_with_equals_or_whitespace(
     calls = patched_streamed_run()
 
     with pytest.raises(server.ComfyCliError, match="cannot contain"):
-        _run_template("t", params={key: "v"})
+        _run_template("t", slot_overrides={key: "v"})
 
     assert calls == []
 
@@ -821,13 +828,16 @@ def test_run_template_rejects_param_keys_with_equals_or_whitespace(
     ("kwargs", "match"),
     [
         ({"name": "t\0mpl"}, "invalid template name"),
-        ({"name": "t", "params": {"pro\0mpt": "a"}}, "param key"),
-        ({"name": "t", "params": {"prompt": "a\0b"}}, "value for param"),
+        ({"name": "t", "slot_overrides": {"pro\0mpt": "a"}}, "param key"),
+        ({"name": "t", "slot_overrides": {"prompt": "a\0b"}}, "value for param"),
         # Nested in a container: json.dumps would escape it to a literal
         # `\u0000` and quietly fill it into the graph rather than crash.
-        ({"name": "t", "params": {"sizes": ["a\0b"]}}, "value for param"),
-        ({"name": "t", "params": {"opts": {"k": ["deep\0"]}}}, "value for param"),
-        ({"name": "t", "params": {"opts": {"k\0": "v"}}}, "value for param"),
+        ({"name": "t", "slot_overrides": {"sizes": ["a\0b"]}}, "value for param"),
+        (
+            {"name": "t", "slot_overrides": {"opts": {"k": ["deep\0"]}}},
+            "value for param",
+        ),
+        ({"name": "t", "slot_overrides": {"opts": {"k\0": "v"}}}, "value for param"),
     ],
 )
 def test_run_template_rejects_embedded_nul(patched_streamed_run, kwargs, match):
@@ -914,3 +924,52 @@ def test_instructions_mention_run_template(patched_run):
     instructions = server.mcp.instructions
 
     assert "run_template" in instructions
+
+
+# --- shared vocabulary: slot_overrides (Cloud MCP's name), params deprecated ---
+
+
+def test_run_template_slot_overrides_sends_the_same_params(patched_streamed_run):
+    """`slot_overrides` is the hosted name; it fills slots exactly as `params` did."""
+    calls = patched_streamed_run()
+
+    result = _run_template("image_flux2", slot_overrides={"prompt": "a red fox"})
+
+    assert '--param=prompt="a red fox"' in calls[0]["cmd"]
+    assert "deprecated_args" not in result
+
+
+def test_run_template_params_alias_still_works_with_a_notice(patched_streamed_run):
+    """The old `params` spelling runs unchanged and says it is deprecated."""
+    calls = patched_streamed_run()
+
+    result = _run_template("image_flux2", params={"prompt": "a red fox"})
+
+    assert '--param=prompt="a red fox"' in calls[0]["cmd"]
+    assert "slot_overrides" in result["deprecated_args"]["params"]
+
+
+def test_run_template_equal_params_and_slot_overrides_accepted(patched_streamed_run):
+    """Both spellings with the same value is not a conflict and carries no notice."""
+    calls = patched_streamed_run()
+
+    result = _run_template(
+        "image_flux2", params={"prompt": "x"}, slot_overrides={"prompt": "x"}
+    )
+
+    assert '--param=prompt="x"' in calls[0]["cmd"]
+    assert "deprecated_args" not in result
+
+
+def test_run_template_conflicting_params_and_slot_overrides_refused(
+    patched_streamed_run,
+):
+    """Disagreeing spellings are refused before any child spawns."""
+    calls = patched_streamed_run()
+
+    with pytest.raises(server.ComfyCliError, match="slot_overrides"):
+        _run_template(
+            "image_flux2", params={"prompt": "x"}, slot_overrides={"prompt": "y"}
+        )
+
+    assert calls == []
