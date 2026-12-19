@@ -11633,10 +11633,11 @@ def search_templates(
     provider: str = "",
     exclude_api: bool = False,
     runnable_only: bool = False,
+    media_type: str = "",
 ) -> Any:
     """Search the built-in ComfyUI workflow-template gallery.
 
-    Wraps ``comfy templates ls`` (~558 rows, narrows/pages it). Returns
+    Wraps ``comfy templates ls`` (narrows/pages it). Returns
     ``{"total", "shown", "offset", "rows"}`` — rows projected to
     ``name/title/description/output_type/tags/category_title`` plus a derived
     ``api`` boolean. ``API`` in ``tags`` means paid hosted — it spends the
@@ -11659,8 +11660,8 @@ def search_templates(
             so ``MiniMax Text to Video`` finds ``MiniMax H3: Text to Video``.
             Word-anchored: ``flux`` finds ``flux2``, ``ext`` misses ``text``.
             No match adds ``unmatched_query_words`` naming the dead words.
-        tag/type/model/provider: forwarded filters (``tag``/``type`` exact,
-            ``model``/``provider`` substring).
+        tag/media_type/model/provider: filters (``tag``/``media_type`` exact,
+            ``model``/``provider`` substring; ``type``: deprecated alias).
         exclude_api: drop ``API``-tagged rows. If that empties the phrase
             pass, all-words needs the words IN ORDER in one field, whole
             words but the last (``excluded_api_matches``: phrase hits removed).
@@ -11670,7 +11671,7 @@ def search_templates(
             MANDATORY. The FIRST such call is slow (300s cap, not 60s).
             ``query`` still narrows on top, without ``unmatched_query_words``.
             A remote target adds a ``comfy_target_note``.
-        limit/offset: page results (``limit`` capped at 200).
+        limit/offset: page (``limit`` max 200).
 
     Step 1: pick a ``name``, inspect with ``get_template`` (and
     ``check_template`` for a runnable verdict), then ``fetch_template``. Step 4
@@ -11682,6 +11683,15 @@ def search_templates(
     if limit < 0:
         raise ComfyCliError(f"invalid limit: {limit} (must be >= 0)")
     limit = min(limit, _TEMPLATE_LIST_MAX_LIMIT)
+    # One argument vocabulary across local and Cloud MCP (see get_template):
+    # `media_type` is the hosted name; `type` stays a deprecated alias.
+    if media_type and type and media_type != type:
+        raise ComfyCliError(
+            "search_templates: pass media_type only; type is its deprecated "
+            f"alias and the two disagree ({media_type!r} vs {type!r})."
+        )
+    used_type_alias = bool(type) and not media_type
+    type = media_type or type
 
     args = ["templates", "ls"]
     for flag, value in (
@@ -11838,6 +11848,11 @@ def search_templates(
             f"{', '.join(unmatched)}. Drop or reword them and search again — all "
             "query words must match, so each extra word only narrows the result."
         )
+    if used_type_alias:
+        result["deprecated_args"] = {
+            "type": "renamed to media_type (the Cloud MCP name); "
+            "type will be removed after two minor releases."
+        }
     if runnable_only:
         return target._annotate_comfy_target(result, target._TEMPLATE_TARGET_NOTE)
     return result

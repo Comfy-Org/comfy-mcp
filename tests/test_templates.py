@@ -1535,3 +1535,44 @@ def test_get_template_schema_advertises_template_id():
     schema = getattr(tool, "input_schema", None) or tool.inputSchema
     props = schema["properties"]
     assert "template_id" in props and "name" in props
+
+
+def test_search_templates_media_type_and_type_alias_agree(patched_run):
+    """`media_type` (Cloud MCP's name) and the deprecated `type` send the same
+    `--type` filter; only the alias carries a notice."""
+    calls = patched_run(envelope(data=_payload()))
+    canonical = server.search_templates(media_type="image")
+    alias = server.search_templates(type="image")
+    same = server.search_templates(media_type="image", type="image")
+
+    expected = ["templates", "ls", "--type", "image"]
+    assert calls[0]["cmd"][4:] == calls[1]["cmd"][4:] == calls[2]["cmd"][4:] == expected
+    assert "deprecated_args" not in canonical
+    assert "deprecated_args" not in same
+    assert "media_type" in alias["deprecated_args"]["type"]
+    assert {k: v for k, v in alias.items() if k != "deprecated_args"} == canonical
+
+
+def test_search_templates_refuses_conflicting_media_type(monkeypatch):
+    monkeypatch.setattr(
+        server, "_run_comfy", lambda *a, **k: pytest.fail("child spawned")
+    )
+    with pytest.raises(server.ComfyCliError, match="disagree"):
+        server.search_templates(media_type="image", type="video")
+
+
+def test_search_templates_media_type_rejects_option_like(monkeypatch):
+    monkeypatch.setattr(
+        server, "_run_comfy", lambda *a, **k: pytest.fail("child spawned")
+    )
+    with pytest.raises(server.ComfyCliError, match="leading '-'"):
+        server.search_templates(media_type="--help")
+
+
+def test_search_templates_schema_advertises_media_type():
+    import asyncio
+
+    tools = asyncio.run(server.mcp.list_tools())
+    tool = next(t for t in tools if t.name == "search_templates")
+    schema = getattr(tool, "input_schema", None) or tool.inputSchema
+    assert "media_type" in schema["properties"] and "type" in schema["properties"]
