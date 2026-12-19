@@ -10,7 +10,7 @@ lives in comfy-cli. These lock in what the wrapper owns:
    granted consent for that call (the per-call elicitation prompt, or the
    explicit ``confirm_spend`` fallback on a client that cannot elicit), a
    free-by-default run is never prompted at all, and an agent's own
-   ``confirm_spend=True`` is not a way around the prompt. The engine still owns
+   ``confirm=True`` is not a way around the prompt. The engine still owns
    the fail-closed interlock; these only prove what we forward, and that a
    decline spawns no child.
 3. The result contract: ``comfy run-template`` emits an ``envelope/1`` (unlike the
@@ -325,7 +325,7 @@ def test_run_template_withholds_consent_by_default(patched_streamed_run):
 
 
 def test_run_template_forwards_consent_when_confirmed(patched_streamed_run):
-    """`confirm_spend=True` forwards `--allow-spend`, comfy-cli's paid-node consent.
+    """`confirm=True` forwards `--allow-spend`, comfy-cli's paid-node consent.
 
     Consent resolves BEFORE the spawn, so the flag has to survive onto the
     streaming command line — the interplay between the gate and the dialect is
@@ -333,9 +333,7 @@ def test_run_template_forwards_consent_when_confirmed(patched_streamed_run):
     """
     calls = patched_streamed_run()
 
-    _run_template(
-        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm_spend=True
-    )
+    _run_template("api_seedance", slot_overrides={"prompt": "a cat"}, confirm=True)
 
     assert calls[0]["cmd"][1] == "--json-stream"  # granted consent, still streamed
     assert calls[0]["cmd"][4:] == [
@@ -348,7 +346,7 @@ def test_run_template_forwards_consent_when_confirmed(patched_streamed_run):
 
 
 def test_run_template_free_run_is_never_prompted(patched_streamed_run):
-    """`confirm_spend=False` can't spend, so the user is not asked anything.
+    """`confirm=False` can't spend, so the user is not asked anything.
 
     Most gallery templates are free OSS graphs. Prompting on every call would
     train the user to click through the one prompt that actually matters, and
@@ -364,12 +362,12 @@ def test_run_template_free_run_is_never_prompted(patched_streamed_run):
 
 
 def test_run_template_asks_the_user_before_unlocking_spend(patched_streamed_run):
-    """`confirm_spend=True` is a REQUEST to spend; the human grants it per call."""
+    """`confirm=True` is a REQUEST to spend; the human grants it per call."""
     calls = patched_streamed_run()
     ctx = _FakeCtx(action="accept", approve=True)
 
     _run_template(
-        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm_spend=True, ctx=ctx
+        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm=True, ctx=ctx
     )
 
     assert len(ctx.elicitations) == 1
@@ -396,7 +394,7 @@ def test_run_template_declined_spend_spawns_no_child(
     ctx = _FakeCtx(action=action, approve=approve)
 
     with pytest.raises(server.ComfyCliError, match="spend not confirmed"):
-        _run_template("api_seedance", confirm_spend=True, ctx=ctx)
+        _run_template("api_seedance", confirm=True, ctx=ctx)
 
     assert calls == []
 
@@ -404,7 +402,7 @@ def test_run_template_declined_spend_spawns_no_child(
 def test_run_template_confirm_spend_is_not_a_way_around_the_prompt(
     patched_streamed_run,
 ):
-    """An agent setting `confirm_spend=True` itself does not authorize the spend.
+    """An agent setting `confirm=True` itself does not authorize the spend.
 
     The hole this closes: a host's blanket "always allow this tool" toggle lets
     an agent set the argument for itself, which would otherwise be standing
@@ -415,7 +413,7 @@ def test_run_template_confirm_spend_is_not_a_way_around_the_prompt(
     ctx = _FakeCtx(action="decline")
 
     with pytest.raises(server.ComfyCliError, match="spend not confirmed"):
-        _run_template("api_seedance", confirm_spend=True, ctx=ctx)
+        _run_template("api_seedance", confirm=True, ctx=ctx)
 
     assert calls == []
 
@@ -427,7 +425,7 @@ def test_run_template_falls_back_to_confirm_spend_when_client_cannot_elicit(
     calls = patched_streamed_run()
     ctx = _FakeCtx(supports_elicitation=False)
 
-    _run_template("api_seedance", confirm_spend=True, ctx=ctx)
+    _run_template("api_seedance", confirm=True, ctx=ctx)
 
     assert ctx.elicitations == []
     assert "--allow-spend" in calls[0]["cmd"]
@@ -439,7 +437,7 @@ def test_run_template_handshake_version_still_elicits(patched_streamed_run):
     ctx = _FakeCtx(action="accept", approve=True, protocol_version="2025-11-25")
 
     _run_template(
-        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm_spend=True, ctx=ctx
+        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm=True, ctx=ctx
     )
 
     assert len(ctx.elicitations) == 1
@@ -461,7 +459,7 @@ def test_run_template_input_required_first_round_asks_via_the_result(
     calls = patched_streamed_run()
     ctx = _FakeCtx(protocol_version=_INPUT_REQUIRED, input_responses=None)
 
-    result = _run_template("api_seedance", confirm_spend=True, ctx=ctx)
+    result = _run_template("api_seedance", confirm=True, ctx=ctx)
 
     assert isinstance(result, types.InputRequiredResult)
     assert result.result_type == "input_required"
@@ -484,7 +482,7 @@ def test_run_template_input_required_retry_with_approve_runs(patched_streamed_ru
     pending = _run_template(
         "api_seedance",
         slot_overrides={"prompt": "a cat"},
-        confirm_spend=True,
+        confirm=True,
         ctx=first,
     )
     [key] = pending.input_requests
@@ -495,7 +493,7 @@ def test_run_template_input_required_retry_with_approve_runs(patched_streamed_ru
         request_state=pending.request_state,
     )
     _run_template(
-        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm_spend=True, ctx=ctx
+        "api_seedance", slot_overrides={"prompt": "a cat"}, confirm=True, ctx=ctx
     )
 
     assert "--allow-spend" in calls[0]["cmd"]
@@ -515,12 +513,10 @@ def test_run_template_input_required_answer_is_honored_once(patched_streamed_run
     """Replaying one prompt's sealed state + "yes" asks afresh, not a second run."""
     calls = patched_streamed_run()
     first = _FakeCtx(protocol_version=_INPUT_REQUIRED)
-    pending = _run_template("api_seedance", confirm_spend=True, ctx=first)
+    pending = _run_template("api_seedance", confirm=True, ctx=first)
 
-    _run_template("api_seedance", confirm_spend=True, ctx=_approved_retry(pending))
-    replay = _run_template(
-        "api_seedance", confirm_spend=True, ctx=_approved_retry(pending)
-    )
+    _run_template("api_seedance", confirm=True, ctx=_approved_retry(pending))
+    replay = _run_template("api_seedance", confirm=True, ctx=_approved_retry(pending))
 
     assert isinstance(replay, types.InputRequiredResult)
     assert len(calls) == 1
@@ -537,15 +533,13 @@ def test_consumed_nonce_survives_a_full_cache(patched_streamed_run, monkeypatch)
     monkeypatch.setattr(server, "_CONSUMED_CONSENT_NONCES", server.OrderedDict())
     monkeypatch.setattr(server, "_CONSUMED_CONSENT_NONCES_MAX", 2)
     first = _FakeCtx(protocol_version=_INPUT_REQUIRED)
-    pending = _run_template("api_seedance", confirm_spend=True, ctx=first)
-    _run_template("api_seedance", confirm_spend=True, ctx=_approved_retry(pending))
+    pending = _run_template("api_seedance", confirm=True, ctx=first)
+    _run_template("api_seedance", confirm=True, ctx=_approved_retry(pending))
     for _ in range(3):  # overflow the cap with fresh, separately answered prompts
-        other = _run_template("api_seedance", confirm_spend=True, ctx=first)
-        _run_template("api_seedance", confirm_spend=True, ctx=_approved_retry(other))
+        other = _run_template("api_seedance", confirm=True, ctx=first)
+        _run_template("api_seedance", confirm=True, ctx=_approved_retry(other))
 
-    replay = _run_template(
-        "api_seedance", confirm_spend=True, ctx=_approved_retry(pending)
-    )
+    replay = _run_template("api_seedance", confirm=True, ctx=_approved_retry(pending))
 
     assert isinstance(replay, types.InputRequiredResult)
     assert pending.request_state.rsplit(":", 1)[1] in server._CONSUMED_CONSENT_NONCES
@@ -563,18 +557,18 @@ def test_consumed_nonce_is_forgotten_only_after_the_state_ttl(
     monkeypatch.setattr(server.time, "time", lambda: clock[0])
     ttl = server._REQUEST_STATE_SECURITY.ttl
     first = _FakeCtx(protocol_version=_INPUT_REQUIRED)
-    pending = _run_template("api_seedance", confirm_spend=True, ctx=first)
-    _run_template("api_seedance", confirm_spend=True, ctx=_approved_retry(pending))
+    pending = _run_template("api_seedance", confirm=True, ctx=first)
+    _run_template("api_seedance", confirm=True, ctx=_approved_retry(pending))
     [nonce] = server._CONSUMED_CONSENT_NONCES
 
     clock[0] += ttl - 1  # still inside the TTL: retained across a new claim
-    other = _run_template("api_seedance", confirm_spend=True, ctx=first)
-    _run_template("api_seedance", confirm_spend=True, ctx=_approved_retry(other))
+    other = _run_template("api_seedance", confirm=True, ctx=first)
+    _run_template("api_seedance", confirm=True, ctx=_approved_retry(other))
     assert nonce in server._CONSUMED_CONSENT_NONCES
 
     clock[0] += 2  # past the TTL: the SDK rejects the state now, so it is pruned
-    third = _run_template("api_seedance", confirm_spend=True, ctx=first)
-    _run_template("api_seedance", confirm_spend=True, ctx=_approved_retry(third))
+    third = _run_template("api_seedance", confirm=True, ctx=first)
+    _run_template("api_seedance", confirm=True, ctx=_approved_retry(third))
     assert nonce not in server._CONSUMED_CONSENT_NONCES
 
 
@@ -592,23 +586,21 @@ def test_expired_consent_is_refused_at_redemption(patched_streamed_run, monkeypa
     monkeypatch.setattr(server.time, "time", lambda: clock[0])
     ttl = server._REQUEST_STATE_SECURITY.ttl
     first = _FakeCtx(protocol_version=_INPUT_REQUIRED)
-    pending = _run_template("api_seedance", confirm_spend=True, ctx=first)
+    pending = _run_template("api_seedance", confirm=True, ctx=first)
     clock[0] += 1
-    _run_template("api_seedance", confirm_spend=True, ctx=_approved_retry(pending))
+    _run_template("api_seedance", confirm=True, ctx=_approved_retry(pending))
     assert len(calls) == 1
 
     clock[0] += ttl + 1  # the consumed nonce is now prunable
-    replay = _run_template(
-        "api_seedance", confirm_spend=True, ctx=_approved_retry(pending)
-    )
+    replay = _run_template("api_seedance", confirm=True, ctx=_approved_retry(pending))
 
     assert isinstance(replay, types.InputRequiredResult)
     assert len(calls) == 1
     # An expired answer never reaches the consumed set or the pruning pass.
-    unanswered = _run_template("api_seedance", confirm_spend=True, ctx=first)
+    unanswered = _run_template("api_seedance", confirm=True, ctx=first)
     clock[0] += ttl
     refused = _run_template(
-        "api_seedance", confirm_spend=True, ctx=_approved_retry(unanswered)
+        "api_seedance", confirm=True, ctx=_approved_retry(unanswered)
     )
     assert isinstance(refused, types.InputRequiredResult)
     assert len(calls) == 1
@@ -632,7 +624,7 @@ def test_run_template_input_required_refusal_spawns_no_child(
     """Decline, cancel, a yes-less accept, or a missing answer all spend nothing."""
     calls = patched_streamed_run()
     first = _FakeCtx(protocol_version=_INPUT_REQUIRED)
-    pending = _run_template("api_seedance", confirm_spend=True, ctx=first)
+    pending = _run_template("api_seedance", confirm=True, ctx=first)
     [key] = pending.input_requests
     responses = {key if k == "__key__" else k: v for k, v in answer.items()}
 
@@ -643,16 +635,16 @@ def test_run_template_input_required_refusal_spawns_no_child(
     )
     if not responses:
         # No answer for this gate's key: the gate asks again rather than running.
-        result = _run_template("api_seedance", confirm_spend=True, ctx=ctx)
+        result = _run_template("api_seedance", confirm=True, ctx=ctx)
         assert isinstance(result, types.InputRequiredResult)
     else:
         with pytest.raises(server.ComfyCliError, match=match):
-            _run_template("api_seedance", confirm_spend=True, ctx=ctx)
+            _run_template("api_seedance", confirm=True, ctx=ctx)
     assert calls == []
 
 
 def test_run_template_free_run_is_never_asked_on_input_required(patched_streamed_run):
-    """`confirm_spend=False` cannot spend, so even 2026-07-28 raises no question."""
+    """`confirm=False` cannot spend, so even 2026-07-28 raises no question."""
     calls = patched_streamed_run()
     ctx = _FakeCtx(protocol_version=_INPUT_REQUIRED)
 
@@ -681,7 +673,7 @@ def test_run_template_does_not_consult_the_generate_auto_confirm(
     # A free run: no consent machinery should be reached at all.
     patched_streamed_run()
 
-    _run_template("image_flux2", confirm_spend=True, ctx=ctx)
+    _run_template("image_flux2", confirm=True, ctx=ctx)
 
     assert len(ctx.elicitations) == 1
 
@@ -748,7 +740,7 @@ def test_run_template_wait_false_still_forwards_consent(patched_run):
     calls = patched_run(envelope(data={"prompt_id": "p9"}))
 
     _run_template(
-        "api_seedance", slot_overrides={"prompt": "x"}, confirm_spend=True, wait=False
+        "api_seedance", slot_overrides={"prompt": "x"}, confirm=True, wait=False
     )
 
     assert calls[0]["cmd"][4:] == [
@@ -971,5 +963,41 @@ def test_run_template_conflicting_params_and_slot_overrides_refused(
         _run_template(
             "image_flux2", params={"prompt": "x"}, slot_overrides={"prompt": "y"}
         )
+
+    assert calls == []
+
+
+# --- shared vocabulary: confirm (Cloud MCP's name), confirm_spend deprecated ---
+
+
+def test_run_template_confirm_spend_alias_still_works_with_a_notice(
+    patched_streamed_run,
+):
+    """The old `confirm_spend` spelling still grants consent and says it is deprecated."""
+    calls = patched_streamed_run()
+
+    result = _run_template("api_seedance", confirm_spend=True)
+
+    assert "--allow-spend" in calls[0]["cmd"]
+    assert "confirm" in result["deprecated_args"]["confirm_spend"]
+
+
+def test_run_template_confirm_carries_no_notice(patched_streamed_run):
+    calls = patched_streamed_run()
+
+    result = _run_template("api_seedance", confirm=True)
+
+    assert "--allow-spend" in calls[0]["cmd"]
+    assert "deprecated_args" not in result
+
+
+def test_run_template_conflicting_confirm_and_confirm_spend_refused(
+    patched_streamed_run,
+):
+    """Disagreeing spellings are refused before any child spawns or prompt rises."""
+    calls = patched_streamed_run()
+
+    with pytest.raises(server.ComfyCliError, match="confirm_spend"):
+        _run_template("api_seedance", confirm=False, confirm_spend=True)
 
     assert calls == []

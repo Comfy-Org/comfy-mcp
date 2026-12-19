@@ -6050,6 +6050,29 @@ def partner_model_schema(model: str) -> Any:
         raise
 
 
+def _confirm_alias(
+    tool: str, confirm: bool | None, confirm_spend: bool | None
+) -> tuple[bool, bool]:
+    """Fold the deprecated ``confirm_spend`` into Cloud MCP's ``confirm``.
+
+    Returns ``(consent, used_alias)``. Disagreeing values are refused before
+    anything spawns or prompts, so neither spelling can override the other.
+    """
+    if confirm is not None and confirm_spend is not None and confirm != confirm_spend:
+        raise ComfyCliError(
+            f"{tool}: pass confirm only; confirm_spend is its deprecated alias "
+            "and the two disagree."
+        )
+    used_alias = confirm_spend is not None and confirm is None
+    return bool(confirm if confirm is not None else confirm_spend), used_alias
+
+
+_CONFIRM_DEPRECATION = {
+    "confirm_spend": "renamed to confirm (the Cloud MCP name); "
+    "confirm_spend will be removed after two minor releases."
+}
+
+
 @mcp.tool(
     annotations=types.ToolAnnotations(
         readOnlyHint=False,
@@ -6063,10 +6086,11 @@ def partner_model_schema(model: str) -> Any:
 async def partner_generate(
     model: str,
     params: dict[str, Any] | None = None,
-    confirm_spend: bool = False,
+    confirm_spend: bool | None = None,
     out_path: str | None = None,
     timeout_seconds: float = 600.0,
     ctx: Context | None = None,
+    confirm: bool | None = None,
 ) -> dict[str, Any]:
     """Run a hosted PARTNER model (Flux / Ideogram / DALL·E / Recraft / …) — SPENDS CREDITS.
 
@@ -6081,12 +6105,12 @@ async def partner_generate(
             …), forwarded verbatim. Discover them with ``list_partner_models()``
             and ``partner_model_schema(model)`` — not ``nodes`` /
             ``search_templates``, which answer a local-install question.
-        confirm_spend: this call ALWAYS spends credits. Set True ONLY when the
+        confirm: this call ALWAYS spends credits. Set True ONLY when the
             user has actually agreed to spend on this call — never merely to
             clear an error. A client that supports MCP elicitation prompts the
-            user anyway, so this is the fallback for one that cannot. A durable
-            ``comfy generate consent always`` in comfy-cli's own config skips
-            the prompt — the engine consenting to itself, not this server.
+            user anyway, so this is the fallback for one that cannot.
+            ``comfy generate consent always`` skips the prompt.
+            ``confirm_spend``: deprecated alias.
         out_path: forwards ``--download <path>``; a save-path TEMPLATE, not a
             filename — ``{request_id}``/``{index}``/``{ext}`` are substituted,
             and a trailing slash means "default filename in this directory".
@@ -6097,6 +6121,10 @@ async def partner_generate(
         - Saved paths come back as ``saved_paths``, verbatim from what
           comfy-cli printed.
     """
+    # One argument vocabulary across local and Cloud MCP (see get_template).
+    consent, used_confirm_alias = _confirm_alias(
+        "partner_generate", confirm, confirm_spend
+    )
     # Local alias, not the module-level bare `params`: this function's own
     # `params` ARGUMENT (this tool's public schema — cannot be renamed) shadows
     # the module import for the rest of this function body, so it is imported
@@ -6136,7 +6164,7 @@ async def partner_generate(
     # Prove the engine's interlock exists BEFORE asking the user to approve a
     # spend — there is no point prompting for a call this would refuse anyway.
     await asyncio.to_thread(_require_spend_gate)
-    if await _resolve_spend_consent(model, confirm_spend, ctx):
+    if await _resolve_spend_consent(model, consent, ctx):
         # comfy-cli's non-interactive spend consent; a bare boolean meta flag.
         args.append("--yes")
     # `_run_comfy` blocks for as long as the generation takes (up to an hour),
@@ -6146,12 +6174,15 @@ async def partner_generate(
     # not interrupt the thread, so an abandoned run stays parked until comfy-cli
     # returns and would otherwise sit on the default executor for up to an hour.
     # See `_GENERATE_EXECUTOR`.
-    return await _in_generate_pool(
+    result = await _in_generate_pool(
         _run_comfy,
         *args,
         timeout=timeout_seconds + _GENERATE_TIMEOUT_GRACE,
         plain_ok=True,
     )
+    if used_confirm_alias and isinstance(result, dict):
+        result["deprecated_args"] = dict(_CONFIRM_DEPRECATION)
+    return result
 
 
 # `--emit-workflow` writes a JSON file from a mapping table comfy-cli already
@@ -6754,11 +6785,12 @@ async def _run_template_exec(
 async def run_template(
     name: str,
     params: dict[str, Any] | None = None,
-    confirm_spend: bool = False,
+    confirm_spend: bool | None = None,
     wait: bool = True,
     timeout_seconds: float = 600.0,
     ctx: Context | None = None,
     slot_overrides: dict[str, Any] | None = None,
+    confirm: bool | None = None,
 ) -> dict[str, Any]:
     """Run a gallery template — fetch, fill params, execute.
 
@@ -6771,10 +6803,10 @@ async def run_template(
         slot_overrides: ``{slot: value}``, slot an address (``"6.text"``) or
             unique name (``"prompt"``); fetching the template lists slots.
             Subgraph slots: ``A/B.name``. ``params``: deprecated alias.
-        confirm_spend: SOME templates embed partner-API (paid) nodes and spend
+        confirm: SOME templates embed partner-API (paid) nodes and spend
             the signed-in account's Comfy credits when run. Set True ONLY when
             the user has actually agreed — never merely to clear an error.
-            Free templates are never gated by this.
+            Free templates are never gated. ``confirm_spend``: deprecated alias.
         wait: if True (default), block and stream progress, returning the full
             result. If False, submit ``--async`` and return a ``prompt_id`` to
             poll — preferred for long (video) runs.
@@ -6800,6 +6832,7 @@ async def run_template(
             "alias and the two disagree."
         )
     used_params_alias = params is not None and slot_overrides is None
+    consent, used_confirm_alias = _confirm_alias("run_template", confirm, confirm_spend)
     params = slot_overrides if slot_overrides is not None else params
 
     if not name:
@@ -6822,18 +6855,23 @@ async def run_template(
         wait=wait,
         timeout_seconds=timeout_seconds,
     )
-    if await _resolve_template_spend_consent(name, confirm_spend, ctx):
+    if await _resolve_template_spend_consent(name, consent, ctx):
         # comfy-cli's paid-node consent for run-template; a bare boolean flag.
         args.append("--allow-spend")
     # Submit-vs-stream and the parent's grace over the engine deadline are
     # `_run_template_exec`'s, shared with `generate_image` — which rides this very
     # verb, so the two spend the budget identically.
     result = await _run_template_exec(args, budget, wait=wait, ctx=ctx)
-    if used_params_alias and isinstance(result, dict):
-        result["deprecated_args"] = {
-            "params": "renamed to slot_overrides (the Cloud MCP name); "
-            "params will be removed after two minor releases."
-        }
+    if isinstance(result, dict) and (used_params_alias or used_confirm_alias):
+        notes: dict[str, str] = {}
+        if used_params_alias:
+            notes["params"] = (
+                "renamed to slot_overrides (the Cloud MCP name); "
+                "params will be removed after two minor releases."
+            )
+        if used_confirm_alias:
+            notes.update(_CONFIRM_DEPRECATION)
+        result["deprecated_args"] = notes
     return result
 
 

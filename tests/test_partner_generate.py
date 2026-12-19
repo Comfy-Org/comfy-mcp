@@ -231,14 +231,14 @@ def test_partner_generate_withholds_consent_by_default(patched_plain_run):
 
 
 def test_partner_generate_forwards_consent_when_confirmed(patched_plain_run):
-    """`confirm_spend=True` forwards `--yes` on a client that cannot elicit.
+    """`confirm=True` forwards `--yes` on a client that cannot elicit.
 
     The fallback path: with no elicitation-capable client there is no prompt to
     raise, so the explicit argument is the only consent available.
     """
     calls = patched_plain_run(0, stdout="done")
 
-    _generate("flux-pro", params={"prompt": "a cat"}, confirm_spend=True)
+    _generate("flux-pro", params={"prompt": "a cat"}, confirm=True)
 
     assert calls[0]["cmd"][4:] == [
         "generate",
@@ -300,7 +300,7 @@ def test_partner_generate_spends_nothing_when_the_user_does_not_approve(
 
 
 def test_partner_generate_elicits_even_when_confirm_spend_is_set(patched_plain_run):
-    """`confirm_spend=True` is NOT a way around the per-call prompt.
+    """`confirm=True` is NOT a way around the per-call prompt.
 
     The design rule this locks in: spend consent != tool permission. An agent
     host that grants blanket "always allow this tool" (and a caller that sets
@@ -312,7 +312,7 @@ def test_partner_generate_elicits_even_when_confirm_spend_is_set(patched_plain_r
     ctx = _FakeCtx(action="decline")
 
     with pytest.raises(server.ComfyCliError, match="spend not confirmed"):
-        _generate("flux-pro", confirm_spend=True, ctx=ctx)
+        _generate("flux-pro", confirm=True, ctx=ctx)
 
     assert len(ctx.elicitations) == 1
     assert calls == []
@@ -323,7 +323,7 @@ def test_partner_generate_does_not_elicit_without_client_support(patched_plain_r
     calls = patched_plain_run(0, stdout="done")
     ctx = _FakeCtx(supports_elicitation=False)
 
-    _generate("flux-pro", confirm_spend=True, ctx=ctx)
+    _generate("flux-pro", confirm=True, ctx=ctx)
 
     assert ctx.elicitations == []  # no prompt raised at a client that can't show one
     assert "--yes" in calls[0]["cmd"]  # the explicit argument still carries consent
@@ -709,7 +709,7 @@ def test_partner_generate_refuses_when_comfy_cli_has_no_spend_gate(
     The fail-closed guarantee is comfy-cli's. It ships in 1.13.0, below the floor
     this server enforces, but the floor check fails OPEN (an unparseable `--version`,
     a source build, a fork), so the version check still cannot PROVE the gate is
-    there. Against a CLI without it a default `confirm_spend=False` call would
+    there. Against a CLI without it a default `confirm=False` call would
     charge the user with nothing to stop it.
     """
     monkeypatch.setattr(server, "_spend_gate_probed", False)
@@ -793,7 +793,7 @@ def test_an_errored_capability_probe_still_asks_before_spending(patched_plain_ru
     """A probe error must not silently promote `confirm_spend` into a free pass.
 
     The failure this locks out: an elicitation-CAPABLE client whose probe merely
-    errored gets treated as incapable, so `confirm_spend=True` forwards `--yes`
+    errored gets treated as incapable, so `confirm=True` forwards `--yes`
     and spends credits with no human prompt — exactly the "tool permission
     became spend consent" outcome this tool exists to prevent. Unknown means
     ASK.
@@ -808,7 +808,7 @@ def test_an_errored_capability_probe_still_asks_before_spending(patched_plain_ru
     ctx.session = _BrokenSession()
 
     with pytest.raises(server.ComfyCliError, match="spend not confirmed"):
-        _generate("flux-pro", confirm_spend=True, ctx=ctx)
+        _generate("flux-pro", confirm=True, ctx=ctx)
 
     assert len(ctx.elicitations) == 1  # asked, despite the broken probe
     assert calls == []  # and the decline still spent nothing
@@ -896,8 +896,8 @@ def test_partner_generate_probes_the_spend_gate_once_then_generates(
     monkeypatch.setattr(server, "_spend_gate_probed", False)
     calls = patched_plain_run(0, stdout="done")
 
-    _generate("flux-pro", confirm_spend=True)
-    _generate("flux-pro", confirm_spend=True)
+    _generate("flux-pro", confirm=True)
+    _generate("flux-pro", confirm=True)
 
     assert [c["cmd"][4:6] for c in calls] == [
         ["generate", "consent"],  # probed once...
@@ -917,7 +917,7 @@ def test_partner_generate_synthesizes_success_without_an_envelope(patched_plain_
     """
     patched_plain_run(0, stdout="Generated 1 image -> /tmp/out.png")
 
-    result = _generate("flux-pro", params={"prompt": "a cat"}, confirm_spend=True)
+    result = _generate("flux-pro", params={"prompt": "a cat"}, confirm=True)
 
     assert result["ok"] is True
     assert result["action"] == "generate flux-pro"  # stops before the flags
@@ -1024,7 +1024,7 @@ def test_partner_generate_reports_saved_paths(patched_plain_run):
     """The destination comes back as data, alongside the raw text."""
     patched_plain_run(0, stdout="Saved:\n  /tmp/a.png\n  /tmp/b.png\n", stderr="  \n")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == ["/tmp/a.png", "/tmp/b.png"]
     assert "Saved:" in result["message"]  # the raw text is RETAINED, not replaced
@@ -1045,7 +1045,7 @@ def test_partner_generate_reassembles_a_path_rich_folded(patched_plain_run):
     assert len(rendered.splitlines()) == 2  # it genuinely folded, mid-filename
     patched_plain_run(0, stdout=f"Saved:\n{rendered}\n")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == [path]
 
@@ -1058,7 +1058,7 @@ def test_partner_generate_reassembles_a_path_folded_more_than_once(
     assert len(path) > 160  # genuinely spans three 80-column lines
     patched_plain_run(0, stdout=f"Saved:\n{_fold(path)}\n")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == [path]
 
@@ -1082,7 +1082,7 @@ def test_a_path_containing_spaces_survives_richs_word_wrap(patched_plain_run):
     assert rendered.splitlines()[0] == "  /Users/someone/My"  # ...at the space
     patched_plain_run(0, stdout=f"Saved:\n{rendered}\n  /tmp/b.png\n")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == [path, "/tmp/b.png"]
 
@@ -1101,7 +1101,7 @@ def test_a_path_of_wide_characters_is_measured_in_cells_not_code_points(
     assert len(rendered.splitlines()) > 1  # ...but in CELLS it did
     patched_plain_run(0, stdout=f"Saved:\n{rendered}\n")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == [path]
 
@@ -1117,7 +1117,7 @@ def test_a_path_left_unfinished_is_dropped_rather_than_truncated(patched_plain_r
     assert len(first_line) == clitext._RICH_DEFAULT_WIDTH  # the text stops here
     patched_plain_run(0, stdout=f"Saved:\n  /tmp/a.png\n{first_line}")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == ["/tmp/a.png"]  # the prefix is NOT reported
 
@@ -1128,7 +1128,7 @@ def test_an_over_long_path_is_dropped_rather_than_sliced(patched_plain_run):
     huge = "/tmp/" + "d" * (clitext._MAX_SAVED_PATH_CHARS + 10) + ".png"
     patched_plain_run(0, stdout=f"Saved:\n  /tmp/a.png\n  {huge}\n  /tmp/b.png\n")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == ["/tmp/a.png", "/tmp/b.png"]
 
@@ -1144,7 +1144,7 @@ def test_saved_paths_stop_at_unrelated_output(patched_plain_run):
         stdout="Saved:\n  /tmp/a.png\nAll done in 12.4s\n",
     )
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == ["/tmp/a.png"]
 
@@ -1160,7 +1160,7 @@ def test_saved_paths_stop_at_unrelated_output_after_a_long_path(patched_plain_ru
     assert 2 + len(path) < clitext._RICH_DEFAULT_WIDTH  # rendered, it did not fold
     patched_plain_run(0, stdout=f"Saved:\n  {path}\nAll done in 12.4s\n")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == [path]
 
@@ -1174,7 +1174,7 @@ def test_saved_paths_survive_the_message_cap(patched_plain_run):
     noise = "\n".join(f"progress line {i}" for i in range(200))
     patched_plain_run(0, stdout=f"Saved:\n  /tmp/a.png\n\n{noise}\n")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == ["/tmp/a.png"]
     assert "/tmp/a.png" not in result["message"]  # the cap really did drop it
@@ -1192,7 +1192,7 @@ def test_saved_paths_follow_the_console_width_the_child_rendered_at(
     path = "/Users/someone/Pictures/comfy-generations/partner-jellyfish.png"
     patched_plain_run(0, stdout=f"Saved:\n{_fold(path, width=50)}\n")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == [path]
 
@@ -1225,7 +1225,7 @@ def test_saved_paths_are_absent_when_nothing_was_saved(patched_plain_run):
     """No `Saved:` block -> no key at all, rather than a misleading empty list."""
     patched_plain_run(0, stdout="Generated 1 image -> https://example.invalid/x.png")
 
-    assert "saved_paths" not in _generate("flux-pro", confirm_spend=True)
+    assert "saved_paths" not in _generate("flux-pro", confirm=True)
 
 
 def test_saved_paths_are_bounded(patched_plain_run):
@@ -1233,7 +1233,7 @@ def test_saved_paths_are_bounded(patched_plain_run):
     block = "\n".join(f"  /tmp/out-{i}.png" for i in range(200))
     patched_plain_run(0, stdout=f"Saved:\n{block}\n")
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert len(result["saved_paths"]) == clitext._MAX_SAVED_PATHS
 
@@ -1252,7 +1252,7 @@ def test_saved_paths_are_not_confused_by_a_long_stderr_line(patched_plain_run):
         stderr="x" * 400,  # longer than any console width
     )
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result["saved_paths"] == [path]
 
@@ -1268,7 +1268,7 @@ def test_partner_generate_prefers_a_real_envelope_when_comfy_cli_emits_one(
 
     patched_run(envelope(data={"images": ["/tmp/out.png"]}))
 
-    result = _generate("flux-pro", confirm_spend=True)
+    result = _generate("flux-pro", confirm=True)
 
     assert result == {"images": ["/tmp/out.png"]}
 
@@ -1281,7 +1281,7 @@ def test_partner_generate_error_envelope_raises_with_code(patched_run):
     )
 
     with pytest.raises(server.ComfyCliError, match="unknown_model"):
-        _generate("nope-not-a-model", confirm_spend=True)
+        _generate("nope-not-a-model", confirm=True)
 
 
 def test_instructions_warn_that_partner_generate_spends_credits():
@@ -1306,3 +1306,27 @@ def test_partner_generate_takes_an_injected_context():
 
     assert tool.context_kwarg == "ctx"
     assert "ctx" not in tool.parameters["properties"]
+
+
+# --- shared vocabulary: confirm (Cloud MCP's name), confirm_spend deprecated ---
+
+
+def test_partner_generate_confirm_spend_alias_still_works_with_a_notice(patched_run):
+    """The old `confirm_spend` spelling still forwards `--yes` and says it is deprecated."""
+    calls = patched_run(envelope(data={"images": ["/tmp/out.png"]}))
+
+    result = _generate("flux-pro", confirm_spend=True)
+
+    assert "--yes" in calls[0]["cmd"]
+    assert result["images"] == ["/tmp/out.png"]
+    assert "confirm" in result["deprecated_args"]["confirm_spend"]
+
+
+def test_partner_generate_conflicting_confirm_and_confirm_spend_refused(patched_run):
+    """Disagreeing spellings are refused before any child spawns or prompt rises."""
+    calls = patched_run(envelope(data={}))
+
+    with pytest.raises(server.ComfyCliError, match="confirm_spend"):
+        _generate("flux-pro", confirm=True, confirm_spend=False)
+
+    assert calls == []
