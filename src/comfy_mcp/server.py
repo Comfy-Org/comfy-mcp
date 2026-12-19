@@ -14848,7 +14848,11 @@ _UPLOAD_STDOUT_MAX_CHARS = 4 * 1024 * 1024
         openWorldHint=False,
     )
 )
-async def upload_file(paths: list[str], overwrite: bool = False) -> Any:
+async def upload_file(
+    paths: list[str] | None = None,
+    overwrite: bool = False,
+    file_path: str | None = None,
+) -> Any:
     """Upload files from this machine into the target ComfyUI's ``input`` directory.
 
     Wraps ``comfy upload <files...> --overwrite/--no-overwrite``. Stages
@@ -14856,13 +14860,13 @@ async def upload_file(paths: list[str], overwrite: bool = False) -> Any:
     img2img/inpaint.
 
     Args:
+        file_path: one file, as in Cloud MCP; ``paths``: several.
         overwrite: True replaces an existing file; False (default) keeps it
             and stores the upload under a deduplicated name.
 
     Uploads to whichever ComfyUI this server targets (local, or a configured
-    ``COMFYUI_URL``/``COMFYUI_HOST``) — needs comfy-cli >= 1.14.0 for the
-    remote case; older raises rather than silently staging files the remote
-    can never find.
+    ``COMFYUI_URL``/``COMFYUI_HOST``) — a remote needs comfy-cli >= 1.14.0;
+    older raises rather than staging files the remote never sees.
 
     Gotchas:
     - Every path must exist on THIS filesystem and be ABSOLUTE — a relative
@@ -14872,6 +14876,20 @@ async def upload_file(paths: list[str], overwrite: bool = False) -> Any:
       absolute path some clients inject into context (e.g. Claude Code's
       ``[Image: source: <path>]``) and pass that.
     """
+    # One argument vocabulary across local and Cloud MCP: `file_path` is the
+    # hosted name for one file; `paths` stays (not deprecated) for batches,
+    # which Cloud MCP has no form for. Exactly one of the two.
+    if file_path is not None and paths is not None:
+        raise ComfyCliError(
+            "upload_file: pass file_path (one file) or paths (several), not both."
+        )
+    if file_path is None and paths is None:
+        raise ComfyCliError(
+            "upload_file: file_path is required (an absolute path to the file)."
+        )
+    if file_path is not None:
+        paths = [file_path]
+    assert paths is not None
     # Off the event loop: see `argv._validate_upload_paths` for why its scan must not
     # run inline in an async tool.
     await asyncio.to_thread(argv._validate_upload_paths, paths)

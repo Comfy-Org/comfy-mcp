@@ -7423,3 +7423,37 @@ def test_generate_pool_workers_keep_the_mcp_client_name(monkeypatch):
     env = asyncio.run(_drive())
 
     assert env.get("COMFY_MCP_CLIENT") == "claude-ai"
+
+
+def test_upload_file_file_path_matches_single_paths(patched_async_run):
+    """`file_path` (Cloud MCP's name) runs the same comfy-cli call as `paths=[x]`."""
+    procs = patched_async_run(envelope(data={"uploaded": 1}))
+
+    assert _upload_file(file_path="/tmp/one.png") == {"uploaded": 1}
+    assert _upload_file(["/tmp/one.png"]) == {"uploaded": 1}
+
+    assert procs[0].cmd == procs[1].cmd
+    assert procs[0].cmd[4:] == ["upload", "/tmp/one.png", "--no-overwrite"]
+
+
+def test_upload_file_refuses_both_or_neither(no_spawn):
+    """Both names, or neither, is refused before any child spawns."""
+    with pytest.raises(server.ComfyCliError, match="not both"):
+        _upload_file(["/tmp/a.png"], file_path="/tmp/b.png")
+    with pytest.raises(server.ComfyCliError, match="file_path is required"):
+        _upload_file()
+
+
+def test_upload_file_file_path_rejects_option_like():
+    """The argv guards still apply to the single-file spelling."""
+    with pytest.raises(server.ComfyCliError, match="leading '-'"):
+        _upload_file(file_path="--overwrite")
+
+
+def test_upload_file_schema_advertises_file_path():
+    """Both spellings are in the advertised schema; neither is required."""
+    tool = asyncio.run(server.mcp.list_tools())
+    found = next(t for t in tool if t.name == "upload_file")
+    schema = getattr(found, "input_schema", None) or found.inputSchema
+    assert {"file_path", "paths"} <= set(schema["properties"])
+    assert not set(schema.get("required", [])) & {"file_path", "paths"}
