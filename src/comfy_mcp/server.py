@@ -6786,11 +6786,12 @@ async def run_template(
     name: str,
     params: dict[str, Any] | None = None,
     confirm_spend: bool | None = None,
-    wait: bool = True,
+    wait: bool | None = None,
     timeout_seconds: float = 600.0,
     ctx: Context | None = None,
     slot_overrides: dict[str, Any] | None = None,
     confirm: bool | None = None,
+    wait_for_output: bool | None = None,
 ) -> dict[str, Any]:
     """Run a gallery template — fetch, fill params, execute.
 
@@ -6807,9 +6808,9 @@ async def run_template(
             the signed-in account's Comfy credits when run. Set True ONLY when
             the user has actually agreed — never merely to clear an error.
             Free templates are never gated. ``confirm_spend``: deprecated alias.
-        wait: if True (default), block and stream progress, returning the full
-            result. If False, submit ``--async`` and return a ``prompt_id`` to
-            poll — preferred for long (video) runs.
+        wait_for_output: True (default) blocks and returns the full result;
+            False returns a ``prompt_id`` to poll — preferred for long (video)
+            runs. ``wait``: deprecated alias.
         timeout_seconds: bounds this call's wall clock (default 600s).
 
     Gotchas:
@@ -6833,6 +6834,18 @@ async def run_template(
         )
     used_params_alias = params is not None and slot_overrides is None
     consent, used_confirm_alias = _confirm_alias("run_template", confirm, confirm_spend)
+    # `wait_for_output` is the hosted name; local keeps its blocking default.
+    if wait_for_output is not None and wait is not None and wait_for_output != wait:
+        raise ComfyCliError(
+            "run_template: pass wait_for_output only; wait is its deprecated "
+            "alias and the two disagree."
+        )
+    used_wait_alias = wait is not None and wait_for_output is None
+    wait = bool(
+        wait_for_output
+        if wait_for_output is not None
+        else (True if wait is None else wait)
+    )
     params = slot_overrides if slot_overrides is not None else params
 
     if not name:
@@ -6862,7 +6875,9 @@ async def run_template(
     # `_run_template_exec`'s, shared with `generate_image` — which rides this very
     # verb, so the two spend the budget identically.
     result = await _run_template_exec(args, budget, wait=wait, ctx=ctx)
-    if isinstance(result, dict) and (used_params_alias or used_confirm_alias):
+    if isinstance(result, dict) and (
+        used_params_alias or used_confirm_alias or used_wait_alias
+    ):
         notes: dict[str, str] = {}
         if used_params_alias:
             notes["params"] = (
@@ -6871,6 +6886,11 @@ async def run_template(
             )
         if used_confirm_alias:
             notes.update(_CONFIRM_DEPRECATION)
+        if used_wait_alias:
+            notes["wait"] = (
+                "renamed to wait_for_output (the Cloud MCP name); "
+                "wait will be removed after two minor releases."
+            )
         result["deprecated_args"] = notes
     return result
 

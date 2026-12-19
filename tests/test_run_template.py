@@ -698,7 +698,7 @@ def test_run_template_spend_refusal_raises_with_code(patched_streamed_run):
 
 
 def test_run_template_wait_false_submits_async(patched_run, monkeypatch):
-    """`wait=False` appends `--async` and uses the short fire-and-return timeout.
+    """`wait_for_output=False` appends `--async` and uses the short fire-and-return timeout.
 
     It also stays on the plain `--json` dialect: there is nothing to stream from a
     submit that returns as soon as the job is queued.
@@ -710,7 +710,9 @@ def test_run_template_wait_false_submits_async(patched_run, monkeypatch):
         lambda *a, **k: pytest.fail("wait=False must not stream"),
     )
 
-    result = _run_template("image_flux2", slot_overrides={"prompt": "x"}, wait=False)
+    result = _run_template(
+        "image_flux2", slot_overrides={"prompt": "x"}, wait_for_output=False
+    )
 
     assert result == {"prompt_id": "p9"}
     assert calls[0]["cmd"][1:4] == ["--json", "--where", "local"]
@@ -740,7 +742,10 @@ def test_run_template_wait_false_still_forwards_consent(patched_run):
     calls = patched_run(envelope(data={"prompt_id": "p9"}))
 
     _run_template(
-        "api_seedance", slot_overrides={"prompt": "x"}, confirm=True, wait=False
+        "api_seedance",
+        slot_overrides={"prompt": "x"},
+        confirm=True,
+        wait_for_output=False,
     )
 
     assert calls[0]["cmd"][4:] == [
@@ -999,5 +1004,50 @@ def test_run_template_conflicting_confirm_and_confirm_spend_refused(
 
     with pytest.raises(server.ComfyCliError, match="confirm_spend"):
         _run_template("api_seedance", confirm=False, confirm_spend=True)
+
+    assert calls == []
+
+
+# --- shared vocabulary: wait_for_output (Cloud MCP's name), wait deprecated ---
+
+
+def test_run_template_wait_for_output_false_submits_async(patched_run):
+    calls = patched_run(envelope(data={"prompt_id": "p9"}))
+
+    result = _run_template("image_flux2", wait_for_output=False)
+
+    assert result == {"prompt_id": "p9"}
+    assert calls[0]["cmd"][-1] == "--async"
+
+
+def test_run_template_wait_alias_still_works_with_a_notice(patched_run):
+    """The old `wait` spelling still selects the submit path and says it is deprecated."""
+    calls = patched_run(envelope(data={"prompt_id": "p9"}))
+
+    result = _run_template("image_flux2", wait=False)
+
+    assert calls[0]["cmd"][-1] == "--async"
+    assert result["prompt_id"] == "p9"
+    assert "wait_for_output" in result["deprecated_args"]["wait"]
+
+
+def test_run_template_default_still_blocks_without_a_notice(patched_streamed_run):
+    """Neither spelling passed: the local blocking default holds, no notice."""
+    calls = patched_streamed_run()
+
+    result = _run_template("image_flux2")
+
+    assert "--async" not in calls[0]["cmd"]
+    assert "deprecated_args" not in result
+
+
+def test_run_template_conflicting_wait_and_wait_for_output_refused(
+    patched_streamed_run,
+):
+    """Disagreeing spellings are refused before any child spawns."""
+    calls = patched_streamed_run()
+
+    with pytest.raises(server.ComfyCliError, match="wait_for_output"):
+        _run_template("image_flux2", wait=True, wait_for_output=False)
 
     assert calls == []
