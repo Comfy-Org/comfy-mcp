@@ -12232,13 +12232,18 @@ def _check_not_requested() -> dict:
         openWorldHint=True,
     )
 )
-def get_template(name: str, check_local: bool = True) -> Any:
+def get_template(
+    name: str | None = None,
+    check_local: bool = True,
+    template_id: str | None = None,
+) -> Any:
     """Show one template's details/schema, and whether your install can run it.
 
     Wraps ``comfy templates show <name>``. Step 2 of the on-ramp: inspect
     before ``fetch_template(name, out_path)`` writes the runnable JSON.
 
     Args:
+        template_id: as in Cloud MCP. ``name``: deprecated alias.
         check_local: True (default) adds a ``local_check`` block comparing
             the graph against the LIVE local ``object_info``.
             ``{"checked": true, "runnable": false}`` fails until updated;
@@ -12247,30 +12252,52 @@ def get_template(name: str, check_local: bool = True) -> Any:
             ``.get("runnable")``. ``False`` skips the extra fetch+validate,
             but the check still must happen before the run.
 
-    ``local_check`` is CONDITIONAL, like ``server_info``'s ``hardware``: on a
-    drifted (non-dict) payload there is no ``local_check`` key at all.
+    ``local_check`` is CONDITIONAL: on a drifted (non-dict) payload there is
+    no ``local_check`` key at all.
 
     Freshness: CACHED, 24h TTL as of v1.14.0 (this server's floor); refresh
     with ``comfy templates refresh``. NOT read from the local install.
     """
+    # One argument vocabulary across local and Cloud MCP: the hosted
+    # name wins and the old local name stays a deprecated alias, so a caller
+    # written against either server keeps working through the transition.
+    if template_id is not None and name is not None and template_id != name:
+        raise ComfyCliError(
+            "get_template: pass template_id only; name is its deprecated alias "
+            f"and the two disagree ({template_id!r} vs {name!r})."
+        )
+    if template_id is None and name is None:
+        raise ComfyCliError(
+            "get_template: template_id is required (e.g. 'image_flux2')."
+        )
+    used_alias = template_id is None
+    tid = name if used_alias else template_id
+    assert tid is not None
+    label = "name" if used_alias else "template_id"
     # Bare positional: a leading-dash name is read by comfy-cli as an option
     # rather than the template to show (argument injection).
     argv._reject_option_like(
-        "name", name, expected="a template name (e.g. 'image_flux2')"
+        label, tid, expected="a template name (e.g. 'image_flux2')"
     )
-    argv._reject_nul("name", name)
-    data = _run_comfy("templates", "show", name, timeout=60.0)
+    argv._reject_nul(label, tid)
+    data = _run_comfy("templates", "show", tid, timeout=60.0)
     if not isinstance(data, dict):
         # comfy-cli emits `{"template": {...}}`; on a drifted shape there is no
         # object to attach to, so hand the payload back untouched rather than
         # re-wrap it into something the caller does not expect.
         return data
-    return {
+    result = {
         **data,
-        "local_check": _check_template_by_name(name)
+        "local_check": _check_template_by_name(tid)
         if check_local
         else _check_not_requested(),
     }
+    if used_alias:
+        result["deprecated_args"] = {
+            "name": "renamed to template_id (the Cloud MCP name); "
+            "name will be removed after two minor releases."
+        }
+    return result
 
 
 @mcp.tool(

@@ -577,7 +577,7 @@ def test_get_template_argv(patched_run):
     """Passthrough: `comfy --json --where local templates show <name>`."""
     calls = patched_run(envelope(data={"name": "flux_dev", "nodes": 12}))
 
-    result = server.get_template("flux_dev", check_local=False)
+    result = server.get_template(template_id="flux_dev", check_local=False)
 
     assert calls[0]["cmd"][4:] == ["templates", "show", "flux_dev"]
     # The metadata rides through untouched; only `local_check` is added.
@@ -1481,3 +1481,57 @@ def test_search_templates_exclude_api_keeps_the_phrasing_rescue(monkeypatch):
 
     assert _names(result) == ["video_minimax_h3_t2v"]
     assert result["match"] == "all-words"
+
+
+# One argument vocabulary across local and Cloud MCP. `template_id`
+# is the hosted name and now canonical here; `name` is a deprecated alias.
+
+
+def test_get_template_template_id_and_name_alias_agree(patched_run):
+    """Both spellings show the same template; only the alias carries a notice."""
+    calls = patched_run(envelope(data={"name": "flux_dev", "nodes": 12}))
+    canonical = server.get_template(template_id="flux_dev", check_local=False)
+    alias = server.get_template(name="flux_dev", check_local=False)
+
+    assert (
+        calls[0]["cmd"][4:]
+        == calls[1]["cmd"][4:]
+        == [
+            "templates",
+            "show",
+            "flux_dev",
+        ]
+    )
+    assert "deprecated_args" not in canonical
+    assert "template_id" in alias["deprecated_args"]["name"]
+    assert {k: v for k, v in alias.items() if k != "deprecated_args"} == canonical
+
+
+def test_get_template_refuses_conflicting_or_missing_id(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("no comfy-cli child may be spawned")
+
+    monkeypatch.setattr(server, "_run_comfy", boom)
+    with pytest.raises(server.ComfyCliError, match="disagree"):
+        server.get_template(name="a", template_id="b")
+    with pytest.raises(server.ComfyCliError, match="required"):
+        server.get_template()
+
+
+def test_get_template_template_id_rejects_option_like(monkeypatch):
+    monkeypatch.setattr(
+        server, "_run_comfy", lambda *a, **k: pytest.fail("child spawned")
+    )
+    with pytest.raises(server.ComfyCliError, match="leading '-'"):
+        server.get_template(template_id="--help")
+
+
+def test_get_template_schema_advertises_template_id():
+    """The served schema names template_id, so a client can discover it."""
+    import asyncio
+
+    tools = asyncio.run(server.mcp.list_tools())
+    tool = next(t for t in tools if t.name == "get_template")
+    schema = getattr(tool, "input_schema", None) or tool.inputSchema
+    props = schema["properties"]
+    assert "template_id" in props and "name" in props
