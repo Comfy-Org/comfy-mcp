@@ -7849,6 +7849,18 @@ _INLINE_IMAGE_MAX_COUNT = 8
 _INLINE_IMAGE_MAX_BYTES = 16 * 1024 * 1024
 
 
+# Optional wheel. Loading is explicit and happens once, before serving requests.
+_NATIVE_MEDIA_MIN_BYTES = 4096
+_native_b64 = None
+if os.environ.get("MODELVAULT_NATIVE") == "1":
+    try:
+        from modelvault_mcp_media import encode_v1 as _native_b64
+    except (ImportError, OSError):
+        logging.getLogger(__name__).warning(
+            "Rust media encoder unavailable, using Python"
+        )
+
+
 def _iter_strings(obj: Any) -> Any:
     """Yield every string value nested anywhere inside ``obj`` (dicts/lists/scalars)."""
     if isinstance(obj, str):
@@ -7989,6 +8001,8 @@ def _read_b64(path: str, size: int) -> str | None:
         return None
     if len(raw) != size:
         return None
+    if _native_b64 is not None and size >= _NATIVE_MEDIA_MIN_BYTES:
+        return _native_b64(raw)
     return base64.b64encode(raw).decode()
 
 

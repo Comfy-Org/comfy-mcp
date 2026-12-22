@@ -1,0 +1,19 @@
+[package]
+name = "modelvault-mcp-media"
+description = "Optional SIMD Base64 encoding for bounded Comfy MCP media"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "modelvault_mcp_media"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.27.2", features = ["abi3-py310", "generate-import-lib", "extension-module"] }
+base64-simd = "0.8.0"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
