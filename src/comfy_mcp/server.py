@@ -851,6 +851,10 @@ def _comfy_env() -> dict[str, str]:
     # curated missing-binary error ahead of any spawn and this must not add a
     # second failure mode.
     resolved = shutil.which(COMFY_BIN)
+    # Python 3.11 can accept an extensionless text file on Windows even
+    # though no registered executable extension matched it.
+    if os.name == "nt" and resolved and not os.path.splitext(resolved)[1]:
+        resolved = None
     if resolved:
         bin_dir = os.path.dirname(_absolute_keeping_links(resolved))
         # A directory whose own name contains `os.pathsep` cannot be expressed as
@@ -1647,6 +1651,13 @@ def _spawn_failure(
     return ComfyCliError(message)
 
 
+def _check_windows_argv(cmd: list[str]) -> None:
+    """Check free-form arguments too, before any Windows child can start."""
+    if os.name == "nt":
+        for value in cmd:
+            argv._native_argv_bytes(value)
+
+
 def _run_comfy_raw(
     *args: str, timeout: float | None = None, local_url: str | None = None
 ) -> tuple[dict | None, str, tuple[str, ...], int, str]:
@@ -1693,6 +1704,7 @@ def _run_comfy_raw(
     # has the timeout and BaseException handlers below, and a spawn that raised
     # has no child to reap. See `_spawn_failure`.
     try:
+        _check_windows_argv(cmd)
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -2828,6 +2840,7 @@ async def _run_comfy_async(
     # already reaps everything a STARTED child needs reaped, and a spawn that
     # raised produced none. See `_spawn_failure`.
     try:
+        _check_windows_argv(cmd)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -3214,6 +3227,7 @@ async def _run_comfy_streaming(
     # Only the spawn — the pump, the drain and the timeout below all belong to a
     # child that actually started. See `_spawn_failure`.
     try:
+        _check_windows_argv(cmd)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -4371,6 +4385,7 @@ async def _start_login() -> tuple[_LoginChild | None, dict]:
     # an environment that pushes the total over `ARG_MAX`, and the binary
     # vanishing between `_require_comfy_bin` and the spawn. See `_spawn_failure`.
     try:
+        _check_windows_argv(cmd)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,

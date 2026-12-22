@@ -249,6 +249,10 @@ def _guard_arg_len(label: str, value: str, limit: int | None = None) -> str:
     return value
 
 
+def _native_argv_bytes(value: str) -> bytes:
+    return value.encode("utf-8") if os.name == "nt" else os.fsencode(value)
+
+
 def _encode_argv(label: str, value: str) -> bytes:
     """Render a tool argument the way ``subprocess`` will, or refuse it.
 
@@ -265,16 +269,13 @@ def _encode_argv(label: str, value: str) -> bytes:
     every other bad input produces. Exactly the reason :func:`_reject_nul`
     exists for the bare ``ValueError`` on an embedded NUL.
 
-    POSIX only, and deliberately not papered over. On Windows ``subprocess``
-    builds a UTF-16 command line for ``CreateProcessW`` and never calls
-    :func:`os.fsencode` at all, and that platform's filesystem error handler is
-    ``surrogatepass`` — so nothing here raises and the byte count is a UTF-8
-    estimate of a limit Windows does not express in bytes. The guard is a no-op
-    there rather than wrong, and the Windows command-line limit is out of scope
-    for the same reason :data:`_MAX_UPLOAD_PATHS_TOTAL_BYTES` says it is.
+    Windows passes wide strings to CreateProcessW. Refuse unpaired surrogates
+    at the tool boundary even though os.fsencode uses surrogatepass there.
+    Use strict UTF-8 for the shared upload budget, not as a prediction of the
+    Windows command-line length. POSIX keeps native surrogateescape semantics.
     """
     try:
-        return os.fsencode(value)
+        return _native_argv_bytes(value)
     except UnicodeEncodeError:
         # NOT diagnosed as "unpaired surrogate": `os.fsencode` uses the
         # interpreter's filesystem encoding, inherited from the environment this

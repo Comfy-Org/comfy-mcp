@@ -2158,6 +2158,7 @@ def test_upload_file_rejects_an_unencodable_path(no_spawn):
 
 def test_upload_file_counts_undecodable_filename_bytes_as_subprocess_would(
     patched_async_run,
+    monkeypatch,
 ):
     """The aggregate uses `os.fsencode`, not a near-enough proxy.
 
@@ -2173,13 +2174,31 @@ def test_upload_file_counts_undecodable_filename_bytes_as_subprocess_would(
     per_entry = "/tmp/" + "\udcff" * 2000
     count = 60
     paths = [per_entry] * count
-    assert sum(len(os.fsencode(p)) for p in paths) < argv._MAX_UPLOAD_PATHS_TOTAL_BYTES
+    if os.name == "nt":
+        # Exercise the POSIX byte-preserving codec on this platform too.
+        # Native Windows rejection has separate coverage below.
+        monkeypatch.setattr(
+            argv, "_native_argv_bytes", lambda p: p.encode("utf-8", "surrogateescape")
+        )
+    assert (
+        sum(len(argv._native_argv_bytes(p)) for p in paths)
+        < argv._MAX_UPLOAD_PATHS_TOTAL_BYTES
+    )
     surrogatepass_total = sum(len(p.encode("utf-8", "surrogatepass")) for p in paths)
     assert surrogatepass_total > argv._MAX_UPLOAD_PATHS_TOTAL_BYTES
 
     _upload_file(paths)
 
     assert procs[0].cmd[4:] == ["upload", *paths, "--no-overwrite"]
+
+
+def test_native_filename_encoding(no_spawn):
+    assert argv._encode_argv("path", "測試🌲") == os.fsencode("測試🌲")
+    if os.name == "nt":
+        with pytest.raises(server.ComfyCliError, match="cannot be encoded"):
+            _upload_file(["bad\udcff.png"])
+    else:
+        assert argv._encode_argv("path", "\udcff") == b"\xff"
 
 
 def test_upload_file_reports_a_bad_entry_ahead_of_the_aggregate(no_spawn):
@@ -4744,10 +4763,14 @@ def test_sync_timeout_kills_the_whole_process_group(monkeypatch):
         [server.COMFY_BIN, "update", "all"], _timeout(stderr=None, stdout=None)
     )
     signalled: list[tuple[int, int]] = []
+    monkeypatch.setattr(signal, "SIGKILL", getattr(signal, "SIGKILL", 9), raising=False)
     monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **kw: proc)
     monkeypatch.setattr(
-        server.os, "killpg", lambda pgid, sig: signalled.append((pgid, sig))
+        server.os,
+        "killpg",
+        lambda pgid, sig: signalled.append((pgid, sig)),
+        raising=False,
     )
 
     with pytest.raises(server.ComfyCliError) as exc:
@@ -4780,16 +4803,27 @@ def test_group_kill_is_not_gated_on_the_leader_still_running(monkeypatch):
         exited=True,  # the leader is already gone; its group is not
     )
     signalled: list[tuple[int, int]] = []
+    monkeypatch.setattr(signal, "SIGKILL", getattr(signal, "SIGKILL", 9), raising=False)
     monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **kw: proc)
     monkeypatch.setattr(
-        server.os, "killpg", lambda pgid, sig: signalled.append((pgid, sig))
+        server.os,
+        "killpg",
+        lambda pgid, sig: signalled.append((pgid, sig)),
+        raising=False,
     )
 
     with pytest.raises(server.ComfyCliError):
         server._run_comfy("update", "all", timeout=1800.0)
 
     assert signalled == [(proc.pid, signal.SIGKILL)]  # the survivors still die
+
+
+def test_kill_falls_back_when_process_groups_are_unavailable(monkeypatch):
+    proc = _GroupKillProc([server.COMFY_BIN], _timeout(stderr=None, stdout=None))
+    monkeypatch.delattr(server.os, "killpg", raising=False)
+    server._kill_proc_tree(proc)
+    assert proc.killed is True
 
 
 def test_drain_second_timeout_keeps_the_longer_capture(monkeypatch):
@@ -4817,7 +4851,7 @@ def test_drain_second_timeout_keeps_the_longer_capture(monkeypatch):
     )
     monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **kw: proc)
-    monkeypatch.setattr(server.os, "killpg", lambda pgid, sig: None)
+    monkeypatch.setattr(server.os, "killpg", lambda pgid, sig: None, raising=False)
 
     with pytest.raises(server.ComfyCliError) as exc:
         server._run_comfy("update", "all", timeout=1800.0)
@@ -4848,7 +4882,7 @@ def test_drain_non_timeout_failure_falls_back_to_the_first_capture(monkeypatch):
     )
     monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **kw: proc)
-    monkeypatch.setattr(server.os, "killpg", lambda pgid, sig: None)
+    monkeypatch.setattr(server.os, "killpg", lambda pgid, sig: None, raising=False)
 
     with pytest.raises(server.ComfyCliError) as exc:
         server._run_comfy("update", "all", timeout=1800.0)
@@ -6468,10 +6502,29 @@ def test_fetch_outputs_oversized_first_file_is_a_path_only_record(
     assert small["inline"] is True
 
 
-def test_fetch_outputs_kind_follows_the_resolved_file(patched_run, tmp_path):
+def test_fetch_outputs_kind_follows_the_resolved_file(
+    patched_run, tmp_path, monkeypatch
+):
     """A media-named symlink to a non-media file is dropped, not inlined as an image."""
     (tmp_path / "notes.txt").write_bytes(b"hello")
-    (tmp_path / "gen.png").symlink_to(tmp_path / "notes.txt")
+    link = tmp_path / "gen.png"
+    target = tmp_path / "notes.txt"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Without symlink privileges, supply only this one resolution.
+        # The decoy must actually exist so ignoring realpath fails the test.
+        link.write_bytes(target.read_bytes())
+        realpath = os.path.realpath
+
+        def resolve(path, **kwargs):
+            if pathlib.Path(path) == link:
+                return realpath(target, **kwargs)
+            return realpath(path, **kwargs)
+
+        monkeypatch.setattr(server.os.path, "realpath", resolve)
     patched_run(envelope(data={"downloaded": ["gen.png"]}))
 
     result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
@@ -7029,7 +7082,9 @@ def test_streaming_run_keeps_the_event_loop_responsive(monkeypatch):
     high tick count could come from one long stall plus a fast burst.
     """
     ticks: list[float] = []
-    step = 0.02  # per-line delay: the run lasts long enough to sample the loop
+    # Allow multiple native Windows timer ticks per line without weakening
+    # either the heartbeat count or the worst-stall assertion.
+    step = 0.06 if os.name == "nt" else 0.02
 
     class _PacedProc:
         """Emits its canned lines one `step` apart, yielding to the loop between."""
