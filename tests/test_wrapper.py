@@ -33,6 +33,7 @@ import pytest
 from conftest import (
     _OK_STREAM,
     NO_SUCH_OPTION_STDERR,
+    CliReply,
     _FakeProc,
     _RecordingCtx,
     envelope,
@@ -222,7 +223,7 @@ def test_run_comfy_leaves_askpass_alone(patched_run, monkeypatch):
 
 _needs_posix_exec = pytest.mark.skipif(
     sys.platform == "win32",
-    reason="POSIX exec bit; which() needs a PATHEXT suffix on Windows",
+    reason="Windows does not implement the POSIX executable permission bit",
 )
 
 # The spawn-site fixtures stub `shutil.which` to a fixed "/fake/comfy" (they
@@ -342,6 +343,17 @@ def test_comfy_env_leaves_path_alone_when_comfy_bin_unresolvable(tmp_path, monke
     assert server._comfy_env()["PATH"] == inherited
 
 
+def test_comfy_env_prepends_dir_of_resolved_extensionless_bin(tmp_path, monkeypatch):
+    """Honor a successful which() result regardless of executable suffix."""
+    exe = _dummy_comfy(tmp_path)
+    monkeypatch.setattr(server, "COMFY_BIN", str(exe))
+    monkeypatch.setattr(server.shutil, "which", lambda name: str(exe))
+    monkeypatch.setenv("PATH", str(tmp_path / "other"))
+
+    assert server._comfy_env()["PATH"].split(os.pathsep)[0] == str(exe.parent)
+
+
+@_needs_posix_exec
 def test_comfy_env_skips_a_non_executable_comfy_bin(tmp_path, monkeypatch):
     """A file that exists but is not executable is not a resolution — skip it."""
     exe = tmp_path / "not-exec" / "comfy"
@@ -5634,25 +5646,24 @@ def test_lifecycle_refuses_unencodable_extra_before_stop(lifecycle, no_spawn):
         lifecycle(["--output-directory", "bad\ud800"])
 
 
-def test_restart_does_not_recover_port_clash_from_spawn_message(monkeypatch):
-    """An argument quoted by the wrapper cannot establish a bind failure."""
-
-    def fake_stop():
-        raise server.ComfyCliError("No ComfyUI is running in the background.")
-
-    def fail_to_start(*args, **kwargs):
-        raise server._spawn_failure(["comfy", *args], args, OSError("cannot start"))
+def test_restart_does_not_recover_port_clash_from_spawn_message(
+    patched_run, monkeypatch
+):
+    """A failed launch spawn cannot establish a port clash via a quoted argument."""
+    calls = patched_run(
+        replies=[
+            CliReply("No ComfyUI is running in the background.", returncode=1),
+            OSError("cannot start"),
+        ]
+    )
 
     def unexpected_recovery(*args):
         pytest.fail("listener recovery requires a launch attempt")
 
-    monkeypatch.setattr(server, "stop_comfyui", fake_stop)
-    monkeypatch.setattr(server, "_run_comfy", fail_to_start)
     monkeypatch.setattr(server, "_offer_untracked_kill", unexpected_recovery)
-    monkeypatch.setattr(failure_log, "_log_failure", lambda *a, **kw: None)
-
     with pytest.raises(server.ComfyCliError, match="could not start comfy-cli") as exc:
         _restart(["--output-directory", "Address already in use"])
+    assert len(calls) == 2
     assert server._PORT_IN_USE_TEXT_RE.search(str(exc.value))
 
 

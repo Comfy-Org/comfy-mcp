@@ -851,10 +851,6 @@ def _comfy_env() -> dict[str, str]:
     # curated missing-binary error ahead of any spawn and this must not add a
     # second failure mode.
     resolved = shutil.which(COMFY_BIN)
-    # Python 3.11 can accept an extensionless text file on Windows even
-    # though no registered executable extension matched it.
-    if os.name == "nt" and resolved and not os.path.splitext(resolved)[1]:
-        resolved = None
     if resolved:
         bin_dir = os.path.dirname(_absolute_keeping_links(resolved))
         # A directory whose own name contains `os.pathsep` cannot be expressed as

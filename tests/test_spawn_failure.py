@@ -160,6 +160,17 @@ def test_unencodable_argument_is_converted_not_raised(patched_run):
     assert "embedded NUL" not in message
 
 
+def test_unencodable_argument_is_logged_as_valid_json(patched_run, log_path):
+    """A refused argv value must not prevent writing the failure itself."""
+    patched_run()
+    with pytest.raises(server.ComfyCliError, match="cannot be encoded"):
+        server.search_models(query=_UNENCODABLE)
+
+    entry = json.loads(log_path.read_text(encoding="utf-8"))
+    assert entry["kind"] == "spawn_failed"
+    assert _UNENCODABLE in entry["args"]
+
+
 def test_unencodable_argument_message_stays_bounded(patched_run):
     """A long unencodable value is clipped out of the message like any other."""
     patched_run()
