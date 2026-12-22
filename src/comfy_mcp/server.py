@@ -1565,6 +1565,10 @@ def _timeout_failure(
     return ComfyCliError(message, timed_out=True)
 
 
+class _SpawnFailure(ComfyCliError):
+    """The CLI never started. Its rendered argv is not output from a child."""
+
+
 def _spawn_failure(
     cmd: list[str],
     args: tuple[str, ...],
@@ -1648,7 +1652,7 @@ def _spawn_failure(
     # subcommand and its flags, scrubbed by `_log_failure`) so a reader can tell
     # WHICH call could not be started.
     failure_log._log_failure("spawn_failed", args, message=message)
-    return ComfyCliError(message)
+    return _SpawnFailure(message)
 
 
 def _check_windows_argv(cmd: list[str]) -> None:
@@ -9514,6 +9518,10 @@ def _restart_comfyui_locked(
         nothing_to_stop = True
     try:
         return _launch_comfyui_sync(extra_args)
+    except _SpawnFailure:
+        # An argument in the rendered command can look like a port clash.
+        # No child ran, so there is no bind failure to recover from.
+        raise
     except ComfyCliError as exc:
         # Only when BOTH halves happened — nothing recorded to stop, then the
         # port was taken anyway. A port clash after a stop that genuinely killed

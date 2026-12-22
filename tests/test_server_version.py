@@ -59,12 +59,17 @@ def _stdio_server_info() -> dict:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        # MCP stdio uses UTF-8 even when the Windows locale uses a legacy code page.
+        encoding="utf-8",
         # Point the startup machine-snapshot probe at a binary that cannot
         # exist. The probe is best-effort and falls open either way, but letting
         # it resolve a real `comfy` would make this test's runtime depend on
         # whether the machine has comfy-cli installed and how fast it answers.
-        env={**os.environ, "COMFY_BIN": "/nonexistent/comfy-mcp-test-binary"},
+        env={
+            **os.environ,
+            "COMFY_BIN": "/nonexistent/comfy-mcp-test-binary",
+            "PYTHONIOENCODING": "utf-8",
+        },
     )
     try:
         # Closing stdin after the one request is what ends the server: it reads

@@ -5626,6 +5626,36 @@ def test_restart_comfyui_reraises_unrelated_plain_stop_failure(
     assert launched == []
 
 
+@pytest.mark.parametrize("lifecycle", [_launch, _restart])
+def test_lifecycle_refuses_unencodable_extra_before_stop(lifecycle, no_spawn):
+    with pytest.raises(
+        server.ComfyCliError, match=r"extra_args\[1\].*cannot be encoded"
+    ):
+        lifecycle(["--output-directory", "bad\ud800"])
+
+
+def test_restart_does_not_recover_port_clash_from_spawn_message(monkeypatch):
+    """An argument quoted by the wrapper cannot establish a bind failure."""
+
+    def fake_stop():
+        raise server.ComfyCliError("No ComfyUI is running in the background.")
+
+    def fail_to_start(*args, **kwargs):
+        raise server._spawn_failure(["comfy", *args], args, OSError("cannot start"))
+
+    def unexpected_recovery(*args):
+        pytest.fail("listener recovery requires a launch attempt")
+
+    monkeypatch.setattr(server, "stop_comfyui", fake_stop)
+    monkeypatch.setattr(server, "_run_comfy", fail_to_start)
+    monkeypatch.setattr(server, "_offer_untracked_kill", unexpected_recovery)
+    monkeypatch.setattr(failure_log, "_log_failure", lambda *a, **kw: None)
+
+    with pytest.raises(server.ComfyCliError, match="could not start comfy-cli") as exc:
+        _restart(["--output-directory", "Address already in use"])
+    assert server._PORT_IN_USE_TEXT_RE.search(str(exc.value))
+
+
 def test_restart_comfyui_explains_port_clash_after_nothing_to_stop(monkeypatch):
     """Nothing to stop + port taken = a running server comfy-cli never launched."""
 

@@ -491,7 +491,7 @@ _MAX_EXTRA_ARG_LEN = 4096
 def _guard_extra_args(extra_args: list[str] | None) -> list[str]:
     """Validate a lifecycle tool's ``extra_args`` and return it as a plain list.
 
-    Three jobs, all about the fact that these entries go STRAIGHT into argv:
+    Four checks on the arguments forwarded directly to ComfyUI:
 
     - **Shape.** ``None`` means "no extras". Anything that is not a list/tuple of
       strings is a caller mistake worth naming: a bare ``str`` would be splatted
@@ -501,6 +501,7 @@ def _guard_extra_args(extra_args: list[str] | None) -> list[str]:
     - **NUL.** :func:`_reject_nul`, for the reason that function documents:
       ``subprocess.Popen`` raises a bare ``ValueError: embedded null byte``, which
       would escape as an internal error instead of a :class:`ComfyCliError`.
+    - **Encoding.** Check before a restart can stop the current server.
     - **Size.** :data:`_MAX_EXTRA_ARGS` entries of :data:`_MAX_EXTRA_ARG_LEN`
       characters each, for the reason those constants document: past the kernel's
       ``ARG_MAX`` the failure is an unconverted ``OSError`` rather than a
@@ -538,7 +539,10 @@ def _guard_extra_args(extra_args: list[str] | None) -> list[str]:
                 f"{_MAX_EXTRA_ARG_LEN}-character maximum for one command-line "
                 "argument."
             )
-        guarded.append(_reject_nul(f"extra_args[{index}]", arg))
+        label = f"extra_args[{index}]"
+        _reject_nul(label, arg)
+        _encode_argv(label, arg)
+        guarded.append(arg)
     return guarded
 
 

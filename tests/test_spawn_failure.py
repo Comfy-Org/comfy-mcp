@@ -106,7 +106,9 @@ def test_oversized_argv_records_a_spawn_failed_entry(patched_run, log_path):
         server.search_models(query=_OVERSIZED)
 
     (entry,) = [
-        json.loads(line) for line in log_path.read_text().splitlines() if line.strip()
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
     ]
     assert entry["kind"] == "spawn_failed"
     assert entry["exit_code"] is None  # there is no child to have reported one
