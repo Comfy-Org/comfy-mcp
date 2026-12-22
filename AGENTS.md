@@ -158,10 +158,6 @@ CI (`.github/workflows/ci.yml`) runs all three on Python 3.10 and 3.14 every PR;
 green locally. Never add a `paths`/`paths-ignore` filter to its `pull_request` trigger —
 `test (py3.10)`/`test (py3.14)` must report every PR; it no-ops on Markdown-only changes.
 
-The optional encoder in [native/media](native/media/README.md) uses Rust and
-maturin. Keep the default Python build independent of it. When changing the
-encoder, run its Cargo tests and the Python media tests with the wheel enabled.
-
 ## Tests
 
 Tests live in `tests/` and mock comfy-cli — no real ComfyUI, no `comfy` binary. `_run_comfy`
