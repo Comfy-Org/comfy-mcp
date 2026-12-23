@@ -97,6 +97,51 @@ def test_unforwardable_host_refused_before_spawn(monkeypatch, patched_run):
     assert calls == []
 
 
+@pytest.mark.parametrize("host", ["gpu:8189", "gpu:", "1:2:3", "fe80::1%eth0"])
+def test_colon_host_that_is_not_ipv6_refused_before_spawn(
+    monkeypatch, patched_run, host
+):
+    """`gpu:8189` would become `http://[gpu:8189]:8188`, which comfy-cli cannot
+    parse; it would fall back to this machine and answer from the wrong library."""
+    monkeypatch.setenv("COMFYUI_HOST", host)
+    calls = patched_run(envelope(data=LIST_DATA))
+
+    for call in (
+        lambda: server.list_saved_workflows(),
+        lambda: server.get_saved_workflow("flux.json", "flux.json"),
+    ):
+        with pytest.raises(errors.ComfyCliError, match="NOT returned instead"):
+            call()
+    assert calls == []
+
+
+@pytest.mark.parametrize("host", ["::1", "2001:db8::1", "[2001:db8::1]"])
+def test_valid_ipv6_host_is_forwarded(monkeypatch, patched_run, host):
+    monkeypatch.setenv("COMFYUI_HOST", host)
+    calls = patched_run(envelope(data=LIST_DATA))
+
+    server.list_saved_workflows()
+
+    assert calls[0]["env"]["COMFY_LOCAL_URL"].startswith("http://[")
+
+
+@pytest.mark.parametrize("workflow_id", ["", "   "])
+def test_get_rejects_blank_workflow_id(patched_run, workflow_id):
+    calls = patched_run(envelope(data=None))
+
+    with pytest.raises(errors.ComfyCliError, match="empty"):
+        server.get_saved_workflow(workflow_id, "flux.json")
+    assert calls == []
+
+
+def test_get_rejects_an_oversized_workflow_id(patched_run):
+    calls = patched_run(envelope(data=None))
+
+    with pytest.raises(errors.ComfyCliError):
+        server.get_saved_workflow("x" * 200_000, "flux.json")
+    assert calls == []
+
+
 def test_get_argv_and_returns_abspath(patched_run, tmp_path):
     out = tmp_path / "flux.json"
     calls = patched_run(
@@ -176,12 +221,14 @@ def test_get_does_not_expand_tilde_name(monkeypatch, patched_run, tmp_path):
 def test_get_keeps_dotdot_for_the_filesystem(monkeypatch, patched_run, tmp_path):
     """`link/..` is not collapsed as text (that could redirect the write)."""
     monkeypatch.setenv("COMFY_PROJECT", str(tmp_path))
-    patched_run(envelope(data={"bytes": 1}))
+    calls = patched_run(envelope(data={"bytes": 1}))
     out = os.path.join("link", "..", "flux.json")
 
     result = server.get_saved_workflow("flux.json", out)
 
-    assert result["path"].endswith(out)
+    expected = os.path.join(str(tmp_path), out)
+    assert result["path"] == expected
+    assert calls[0]["cmd"][-1] == expected
 
 
 @pytest.mark.parametrize("out_path", ["", "   "])

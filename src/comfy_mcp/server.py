@@ -15499,8 +15499,9 @@ def _saved_workflow_local_url() -> str | None:
     if not target._host_fits_local_url(host):
         raise ComfyCliError(
             "cannot point `comfy workflow` at the configured ComfyUI: the host is "
-            "empty or contains whitespace or URL-special characters, so it cannot be "
-            "handed over as COMFY_LOCAL_URL. Nothing was read, and this machine's "
+            "empty, contains whitespace or URL-special characters, or has a colon but "
+            "is not an IPv6 address, so it cannot be handed over as COMFY_LOCAL_URL. "
+            "Nothing was read, and this machine's "
             "saved workflows were NOT returned instead. Set COMFYUI_HOST / "
             "COMFYUI_URL to a plain host name or IP address."
         )
@@ -15564,6 +15565,10 @@ def get_saved_workflow(workflow_id: str, out_path: str) -> Any:
     ``COMFYUI_URL``/``COMFYUI_HOST``. Returns comfy-cli's payload plus ``path``
     (the file written) for ``run_workflow``. Replaces an existing ``out_path``.
     """
+    # Size first, ahead of the value guards — see `argv._guard_arg_len`.
+    argv._guard_arg_len("workflow_id", workflow_id)
+    if not workflow_id.strip():
+        raise errors.ComfyCliError("invalid workflow_id: empty.")
     argv._reject_option_like(
         "workflow_id", workflow_id, expected="a saved workflow id (e.g. 'flux.json')"
     )

@@ -195,7 +195,8 @@ through these steps IN ORDER — a later step never overrides an earlier one:
   most tools execute. A `comfy_target` block carrying a `host` diverts every
   job-SUBMITTING tool — `run_workflow`, `generate_image`, `run_template` —
   plus the `job` tool (`fetch_outputs` still works against a remote
-  job; see its docstring), so the thresholds below govern generation only
+  job; see its docstring) and `list_saved_workflows`/`get_saved_workflow`
+  (that machine's library), so the thresholds below govern generation only
   while the target is THIS machine. Count the target as another machine only
   when its `host` is neither a loopback address (`127.0.0.0/8`, `localhost`,
   IPv6 `::1`) nor this host's own name or address; an ERROR-shaped

@@ -20,6 +20,7 @@ public name in this module.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -580,9 +581,21 @@ def _host_fits_local_url(host: str) -> bool:
     machine instead of the configured target. Callers refuse such a host rather
     than forward it.
     """
-    return bool(host) and not any(
+    if not host or any(
         c.isspace() or not c.isprintable() or c in "/@?#[]\\" for c in host
-    )
+    ):
+        return False
+    # A colon means an IPv6 literal, which `_format_target_endpoint` brackets.
+    # Anything else (`gpu:8189`) would become `http://[gpu:8189]:8188`, a URL
+    # comfy-cli cannot parse, so it would fall back to THIS machine. A zone id
+    # (`%eth0`) is refused too: it needs `%25` escaping inside a URL.
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        return "%" not in host
+    return True
 
 
 def _malformed_target_note(exc: ComfyCliError) -> dict[str, str]:
@@ -603,7 +616,8 @@ def _malformed_target_note(exc: ComfyCliError) -> dict[str, str]:
             "COMFYUI_URL/COMFYUI_HOST is set but malformed, so no remote is "
             "resolved; the submit/poll tools (run_workflow, generate_image, "
             "run_template, the jobs/queue tools, upload_file and search_models) "
-            "will raise this same error until it is fixed."
+            "and the saved-workflow tools (list_saved_workflows, "
+            "get_saved_workflow) will raise this same error until it is fixed."
         ),
     }
 
