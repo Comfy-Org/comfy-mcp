@@ -9,6 +9,7 @@ is on PATH). A failure here means comfy-cli moved, not that this repo broke.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 
@@ -17,6 +18,16 @@ import pytest
 from comfy_mcp import server
 
 pytestmark = pytest.mark.cli_contract
+
+# Typer forces Rich's terminal mode when GITHUB_ACTIONS is set (NO_COLOR does
+# not undo it), and Rich styles each leading dash of an option separately, so
+# `--runnable` reaches stdout as `-<esc>-runnable`. Strip SGR codes before
+# looking for a flag, or the check fails in CI while the flag is present.
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _plain(text: str) -> str:
+    return _ANSI_SGR.sub("", text)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -119,7 +130,7 @@ def test_templates_ls_advertises_the_runnable_filter():
         f"`comfy templates ls --help` did not exit 0: rc={proc.returncode} "
         f"stderr={proc.stderr[-400:]!r}"
     )
-    assert "--runnable" in proc.stdout, (
+    assert "--runnable" in _plain(proc.stdout), (
         "`comfy templates ls` does not advertise `--runnable`, which this repo "
         f"says comfy-cli {server._MIN_RUNNABLE_COMFY_CLI_STR} and newer carry "
         "(search_templates(runnable_only=True) wraps it). "
@@ -148,7 +159,7 @@ def test_models_search_advertises_the_host_forward():
         f"`comfy models search --help` did not exit 0: rc={proc.returncode} "
         f"stderr={proc.stderr[-400:]!r}"
     )
-    assert "--host" in proc.stdout, (
+    assert "--host" in _plain(proc.stdout), (
         "`comfy models search` does not advertise `--host`, which this repo "
         f"says comfy-cli {server._MIN_MODELS_HOST_COMFY_CLI_STR} and newer "
         "carry — without it search_models answers about the wrong machine. "
