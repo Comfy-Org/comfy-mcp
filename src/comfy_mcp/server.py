@@ -9882,6 +9882,20 @@ async def update_comfyui(
             "('comfy' = ComfyUI core, 'all' = installed custom node packs, "
             "'cli' = comfy-cli itself)."
         )
+    # `comfy update comfy|all` takes no --host/--port and rewrites THIS machine's
+    # workspace, so a configured remote would never get the update. Refused
+    # before the prompt and before any spawn; see
+    # `target._reject_remote_workspace_change`. `cli` is left alone: comfy-cli
+    # handles it before resolving any workspace and only upgrades its own local
+    # package, which is correct whichever ComfyUI the run tools target.
+    if normalized != "cli":
+        # Local alias: this tool's `target` ARGUMENT (public schema, cannot be
+        # renamed) shadows the module import here, as `params` does elsewhere.
+        from . import target as _target
+
+        _target._reject_remote_workspace_change(
+            "update_comfyui", f"comfy update {normalized}"
+        )
     if normalized == _UPDATE_ALL_TARGET:
         # An advisory peek before the prompt, the way `switch_comfyui_version`
         # does it: a user should not be asked to approve something that is then
@@ -10498,7 +10512,14 @@ async def switch_comfyui_version(
     Returns ``{"switched_to", "result", "restart_required": True}`` — always
     True.
     """
-    target = argv._guard_version(version)
+    version_target = argv._guard_version(version)
+    # `comfy update comfy --version` takes no --host/--port: with a remote
+    # configured it would switch THIS machine's install. Refused before the
+    # `comfy env` pre-flight, the prompt and any spawn; see
+    # `target._reject_remote_workspace_change`.
+    target._reject_remote_workspace_change(
+        "switch_comfyui_version", "comfy update comfy --version"
+    )
     # Everything before the prompt answers one question: could this switch
     # proceed at all? A user should not be asked to approve something that is
     # then refused. This peek is advisory — the authoritative, race-free acquire
@@ -10508,7 +10529,7 @@ async def switch_comfyui_version(
         raise ComfyCliError(_SWITCH_UPDATE_BUSY)
     # `server_info` is sync and spawns children, so it runs off the event loop.
     await asyncio.to_thread(_refuse_if_local_comfyui_running)
-    await _resolve_switch_consent(target, confirm_switch, ctx)
+    await _resolve_switch_consent(version_target, confirm_switch, ctx)
     # Refuse rather than queue, exactly as `update_comfyui` does and for the same
     # reason — see its comment. Acquired AFTER consent so a declined call never
     # blocks an update that is legitimately in flight.
@@ -10516,7 +10537,7 @@ async def switch_comfyui_version(
         raise ComfyCliError(_SWITCH_UPDATE_BUSY)
     try:
         job = _SWITCH_EXECUTOR.submit(
-            contextvars.copy_context().run, _run_version_switch, target
+            contextvars.copy_context().run, _run_version_switch, version_target
         )
     except BaseException:
         _UPDATE_LOCK.release()
@@ -10533,7 +10554,7 @@ async def switch_comfyui_version(
     # cancelled before it ever starts, so the lock cannot leak either way.
     job.add_done_callback(lambda _job: _UPDATE_LOCK.release())
     result = await asyncio.wrap_future(job)
-    return {"switched_to": target, "result": result, "restart_required": True}
+    return {"switched_to": version_target, "result": result, "restart_required": True}
 
 
 # `comfy node install` clones each pack and pip-installs its requirements into the
