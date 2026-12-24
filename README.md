@@ -1347,15 +1347,17 @@ header`. Two routes work:
 - **Bind to the address the container reaches the host on** (Linux). **Prerequisite:** every
   container on that bridge, and anything else that can route to that address, can then reach
   a server with **no authentication** and no Host check. Do this only when you have confirmed
-  nothing else can (a firewall rule on the port, or no other containers on the host), or put
-  an authenticating proxy in front instead. The bridge address is in
+  nothing else can (a firewall rule on the port, or no other containers on the host). A proxy
+  that authenticates only helps if comfy-mcp itself stays on loopback and the proxy is what
+  listens on the bridge; otherwise the server stays reachable around it. The bridge address is in
   `docker network inspect bridge` (usually `172.17.0.1`):
 
   ```bash
   COMFY_MCP_TRANSPORT=http COMFY_MCP_HOST=172.17.0.1 COMFY_MCP_ALLOW_REMOTE_BIND=1 comfy-mcp
   ```
 
-  Start the client container with `--add-host=host.docker.internal:host-gateway` and give it
+  Start the client container with `--add-host=host.docker.internal:172.17.0.1` (the same
+  address you bound; `host-gateway` can resolve to a different one) and give it
   `http://host.docker.internal:8765/mcp`.
 
 A server running *inside* a container is the next section.
