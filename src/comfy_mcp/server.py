@@ -9873,6 +9873,9 @@ async def update_comfyui(
           boot (``target="cli"`` needs no restart).
         - One update at a time: refused immediately while another update (or
           ``switch_comfyui_version``) is in flight.
+        - ``"comfy"``/``"all"`` REFUSE with ``COMFYUI_URL``/``COMFYUI_HOST``/
+          ``COMFY_LOCAL_URL`` set (even loopback): they would change this
+          machine, not that server. ``"cli"`` still runs.
     """
     normalized = target.strip().lower() if isinstance(target, str) else ""
     if normalized not in _UPDATE_TARGETS:
@@ -10498,12 +10501,16 @@ async def switch_comfyui_version(
             without the leading ``v`` (``"0.24.0"``/``"v0.24.0"``); anything
             else is refused before any subprocess runs.
 
-    **Canonical flow — this tool does not restart anything**::
+    **Check first:** with ``COMFYUI_URL``/``COMFYUI_HOST``/``COMFY_LOCAL_URL``
+    set (even loopback) this REFUSES, so stop nothing. Otherwise, as this tool
+    restarts nothing::
 
         stop_comfyui -> switch_comfyui_version -> launch_comfyui -> server_info
 
     Gotchas:
     - REFUSES while a local ComfyUI is running — stop it first.
+    - A refusal changes and rolls back nothing; restarting a ComfyUI you
+      stopped is a separate step.
     - Consent is per call, from the USER: an MCP client prompts even with
       ``confirm_switch=True``; that flag is the no-prompt fallback — set it
       ONLY when the user has actually agreed.
