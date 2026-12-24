@@ -1344,13 +1344,19 @@ header`. Two routes work:
 
 - **Run the client outside the container** (AnythingLLM Desktop, for one) and keep the
   loopback bind. This is the safer choice.
-- **Bind to the address the container reaches the host on.** On Linux that is the Docker
-  bridge (`docker network inspect bridge` shows it, usually `172.17.0.1`):
-  `COMFY_MCP_HOST=172.17.0.1 COMFY_MCP_ALLOW_REMOTE_BIND=1`, client container started with
-  `--add-host=host.docker.internal:host-gateway`, client URL
-  `http://host.docker.internal:8765/mcp`. Every container on that bridge can then reach the
-  server, which still has **no authentication**, and a non-loopback bind drops the Host check,
-  so only do this on a machine whose containers you trust.
+- **Bind to the address the container reaches the host on** (Linux). **Prerequisite:** every
+  container on that bridge, and anything else that can route to that address, can then reach
+  a server with **no authentication** and no Host check. Do this only when you have confirmed
+  nothing else can (a firewall rule on the port, or no other containers on the host), or put
+  an authenticating proxy in front instead. The bridge address is in
+  `docker network inspect bridge` (usually `172.17.0.1`):
+
+  ```bash
+  COMFY_MCP_TRANSPORT=http COMFY_MCP_HOST=172.17.0.1 COMFY_MCP_ALLOW_REMOTE_BIND=1 comfy-mcp
+  ```
+
+  Start the client container with `--add-host=host.docker.internal:host-gateway` and give it
+  `http://host.docker.internal:8765/mcp`.
 
 A server running *inside* a container is the next section.
 
