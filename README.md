@@ -1336,8 +1336,23 @@ AnythingLLM that is an entry in `anythingllm_mcp_servers.json` with `"type": "st
 }
 ```
 
-If the client itself runs in a container, `127.0.0.1` there is the container, not your
-machine; see the next section.
+If the client itself runs in a container (AnythingLLM's Docker image, say), `127.0.0.1`
+there is the container, not your machine. `http://host.docker.internal:8765/mcp` does not
+work against the default bind either: a loopback listener only answers requests addressed to a
+loopback name (DNS-rebinding protection), so it refuses that hostname with `421 Invalid Host
+header`. Two routes work:
+
+- **Run the client outside the container** (AnythingLLM Desktop, for one) and keep the
+  loopback bind. This is the safer choice.
+- **Bind to the address the container reaches the host on.** On Linux that is the Docker
+  bridge (`docker network inspect bridge` shows it, usually `172.17.0.1`):
+  `COMFY_MCP_HOST=172.17.0.1 COMFY_MCP_ALLOW_REMOTE_BIND=1`, client container started with
+  `--add-host=host.docker.internal:host-gateway`, client URL
+  `http://host.docker.internal:8765/mcp`. Every container on that bridge can then reach the
+  server, which still has **no authentication**, and a non-loopback bind drops the Host check,
+  so only do this on a machine whose containers you trust.
+
+A server running *inside* a container is the next section.
 
 ### Inside a Docker container
 
