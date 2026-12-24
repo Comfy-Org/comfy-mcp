@@ -208,6 +208,11 @@ the rename is **not** something `pip install .` finishes on its own, because `co
 All three clients speak the same MCP stdio contract: run the `comfy-mcp` command as a
 server. Pick your client.
 
+> **Client only takes a URL?** Some clients (AnythingLLM, for one) connect to an MCP server
+> over HTTP instead of launching it. `comfy-mcp` serves Streamable HTTP too: see
+> [Serving over HTTP instead of stdio](#serving-over-http-instead-of-stdio), which includes a
+> Windows PowerShell start command and an AnythingLLM config entry.
+
 > The **server key** (`comfy-mcp` in every snippet below) is just the label your client files
 > these tools under — it is yours to choose, and the `"command"` (`comfy-mcp`) is the only part
 > that has to match the installed console script. Earlier versions of this README used
@@ -1305,6 +1310,34 @@ and `COMFY_MCP_ASSUME_CONSENT` pre-answers those prompts for every client that
 reaches the listener, so the server prints a warning on stderr when both are set.
 On a machine other people can log in to, keep `COMFY_MCP_ASSUME_CONSENT` unset or
 stay on stdio.
+
+### Windows, and a client that takes a URL
+
+In PowerShell, with `comfy` and `comfy-mcp` on `PATH` (or `COMFY_BIN` set to the full path of
+`comfy.exe`), start the server and leave the window open:
+
+```powershell
+$env:COMFY_MCP_TRANSPORT = 'http'
+comfy-mcp
+```
+
+Then point the client at `http://127.0.0.1:8765/mcp` as a **Streamable HTTP** server. In
+AnythingLLM that is an entry in `anythingllm_mcp_servers.json` with `"type": "streamable"`
+(leaving `type` out makes AnythingLLM try legacy SSE, which this server does not speak):
+
+```json
+{
+  "mcpServers": {
+    "comfy-mcp": {
+      "type": "streamable",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+If the client itself runs in a container, `127.0.0.1` there is the container, not your
+machine; see the next section.
 
 ### Inside a Docker container
 
