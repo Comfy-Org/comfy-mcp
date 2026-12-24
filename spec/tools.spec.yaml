@@ -501,7 +501,8 @@ tools:
     requires: []
     profiles: [full, lean]
     route: hosted_only
-    why: ''
+    why: 'custom-build target only via `target: deployment:<id>`, served under flag:deployment-targeting
+      (full+lean, not chatgpt); spec cannot yet say an arg is flag-gated'
   use_previous_output:
     targets: [cloud]
     targets_basis: measured
@@ -650,7 +651,7 @@ tools:
     why: LOCAL:workflow_path, object_info_path; live check forwards only a local host/port (comfy-mcp v0.12.0
       source read)
 
-  # --- other target sets: 7 ---
+  # --- other target sets: 10 ---
   discover:
     targets: []
     targets_basis: measured
@@ -679,6 +680,30 @@ tools:
     requires: [local_fs]
     route: needs_local_files
     why: LOCAL:workflow_path
+  manage_build:
+    targets: [custom-build]
+    targets_basis: measured
+    deployments: [hosted]
+    requires: ['config:deploy_api_base', 'flag:deployment-targeting']
+    profiles: [full]
+    route: hosted_only
+    why: read-only Build/Release/deployment lookup; flag-gated (deployment-targeting, cloud-mcp 1.8.0)
+  manage_deployment:
+    targets: [custom-build]
+    targets_basis: measured
+    deployments: [hosted]
+    requires: ['config:deploy_api_base', 'flag:deployment-targeting']
+    profiles: [full]
+    route: hosted_only
+    why: read-only Build/Release/deployment lookup; flag-gated (deployment-targeting, cloud-mcp 1.8.0)
+  manage_release:
+    targets: [custom-build]
+    targets_basis: measured
+    deployments: [hosted]
+    requires: ['config:deploy_api_base', 'flag:deployment-targeting']
+    profiles: [full]
+    route: hosted_only
+    why: read-only Build/Release/deployment lookup; flag-gated (deployment-targeting, cloud-mcp 1.8.0)
   preview_media:
     targets: []
     targets_basis: measured
