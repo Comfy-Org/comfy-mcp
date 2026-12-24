@@ -1346,8 +1346,8 @@ header`. Two routes work:
   loopback bind. This is the safer choice.
 - **Bind to the address the container reaches the host on** (Linux). **Prerequisite:** every
   container on that bridge, and anything else that can route to that address, can then reach
-  a server with **no authentication** and no Host check. Do this only when you have confirmed
-  nothing else can (a firewall rule on the port, or no other containers on the host). A proxy
+  a server with **no authentication** and no Host check. Do this only behind a firewall rule
+  that admits the client container alone to that port; an empty host today is not a control. A proxy
   that authenticates only helps if comfy-mcp itself stays on loopback and the proxy is what
   listens on the bridge; otherwise the server stays reachable around it. The bridge address is in
   `docker network inspect bridge` (usually `172.17.0.1`):
