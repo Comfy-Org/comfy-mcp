@@ -170,7 +170,14 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # Docstring trimmed to the agent contract and one instructions line added so an agent
 # finds it; the `server_info` paragraph now routes to it instead of saying no tool
 # installs ComfyUI. It measures 17,184; same ~25-token step above that.
-_BUDGET_TOKENS = 17_210
+#
+# 17,210 -> 17,330 for review of the remote-workspace refusal: `update_comfyui` and
+# `switch_comfyui_version` now refuse with a remote configured, and the CHANGELOG
+# alone does not reach a client. The switch's stop -> switch flow, in its docstring
+# and in INSTRUCTIONS, now says to check for a remote BEFORE stopping, so an agent
+# does not stop a local ComfyUI and only then learn the switch cannot run (and
+# `launch_comfyui` refuses the same config). It measures 17,322.
+_BUDGET_TOKENS = 17_330
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

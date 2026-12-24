@@ -7,6 +7,22 @@ behaviour changes, even though that would be a major bump after 1.0 — while th
 project is pre-1.0, minor is the strongest signal available, so read it as
 "check the notes before upgrading".
 
+## Unreleased
+
+### Fixed
+
+- **`update_comfyui` and `switch_comfyui_version` no longer change the wrong
+  machine when a remote ComfyUI is configured.** Both wrap `comfy update`,
+  which takes no `--host`/`--port`, so with `COMFYUI_URL` / `COMFYUI_HOST` set
+  they updated or switched the ComfyUI install on the machine running this
+  server, while the remote the run tools submit to kept its old code. They now
+  refuse up front, before the consent prompt and before anything spawns
+  (including `switch_comfyui_version`'s running-server check), the same way
+  `install_node` does: same rules, so a set `COMFY_LOCAL_URL` and a loopback
+  target are refused too, and a lone `COMFYUI_PORT` or no target config behaves
+  as before. `update_comfyui(target="cli")` is unchanged: it upgrades the local
+  comfy-cli package, which is correct whichever ComfyUI runs go to.
+
 ## 0.14.0
 
 The inline output viewer plays audio, and an install can no longer land on a

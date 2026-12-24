@@ -129,7 +129,8 @@ flows:
 - After a detached `launch_comfyui`, read the background server's own output
   with `get_logs` — it tails the captured ComfyUI log (invisible otherwise).
 - Rolling ComfyUI back (or forward) to a specific version — "does this break
-  on 0.24.0?" — is `switch_comfyui_version(version)`, in this order:
+  on 0.24.0?" — is `switch_comfyui_version(version)`. With `COMFYUI_URL`/
+  `COMFYUI_HOST`/`COMFY_LOCAL_URL` set it refuses, so stop nothing. Else:
   `stop_comfyui` -> `switch_comfyui_version` -> `launch_comfyui` ->
   `server_info` to confirm what came up. It is DESTRUCTIVE (stashes
   uncommitted ComfyUI changes, reinstalls dependencies) and refuses while a
