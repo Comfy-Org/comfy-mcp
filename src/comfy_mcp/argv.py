@@ -249,6 +249,10 @@ def _guard_arg_len(label: str, value: str, limit: int | None = None) -> str:
     return value
 
 
+def _native_argv_bytes(value: str) -> bytes:
+    return value.encode("utf-8") if os.name == "nt" else os.fsencode(value)
+
+
 def _encode_argv(label: str, value: str) -> bytes:
     """Render a tool argument the way ``subprocess`` will, or refuse it.
 
@@ -265,16 +269,13 @@ def _encode_argv(label: str, value: str) -> bytes:
     every other bad input produces. Exactly the reason :func:`_reject_nul`
     exists for the bare ``ValueError`` on an embedded NUL.
 
-    POSIX only, and deliberately not papered over. On Windows ``subprocess``
-    builds a UTF-16 command line for ``CreateProcessW`` and never calls
-    :func:`os.fsencode` at all, and that platform's filesystem error handler is
-    ``surrogatepass`` — so nothing here raises and the byte count is a UTF-8
-    estimate of a limit Windows does not express in bytes. The guard is a no-op
-    there rather than wrong, and the Windows command-line limit is out of scope
-    for the same reason :data:`_MAX_UPLOAD_PATHS_TOTAL_BYTES` says it is.
+    Windows passes wide strings to CreateProcessW. Refuse unpaired surrogates
+    at the tool boundary even though os.fsencode uses surrogatepass there.
+    Use strict UTF-8 for the shared upload budget, not as a prediction of the
+    Windows command-line length. POSIX keeps native surrogateescape semantics.
     """
     try:
-        return os.fsencode(value)
+        return _native_argv_bytes(value)
     except UnicodeEncodeError:
         # NOT diagnosed as "unpaired surrogate": `os.fsencode` uses the
         # interpreter's filesystem encoding, inherited from the environment this
@@ -490,7 +491,7 @@ _MAX_EXTRA_ARG_LEN = 4096
 def _guard_extra_args(extra_args: list[str] | None) -> list[str]:
     """Validate a lifecycle tool's ``extra_args`` and return it as a plain list.
 
-    Three jobs, all about the fact that these entries go STRAIGHT into argv:
+    Four checks on the arguments forwarded directly to ComfyUI:
 
     - **Shape.** ``None`` means "no extras". Anything that is not a list/tuple of
       strings is a caller mistake worth naming: a bare ``str`` would be splatted
@@ -500,6 +501,7 @@ def _guard_extra_args(extra_args: list[str] | None) -> list[str]:
     - **NUL.** :func:`_reject_nul`, for the reason that function documents:
       ``subprocess.Popen`` raises a bare ``ValueError: embedded null byte``, which
       would escape as an internal error instead of a :class:`ComfyCliError`.
+    - **Encoding.** Check before a restart can stop the current server.
     - **Size.** :data:`_MAX_EXTRA_ARGS` entries of :data:`_MAX_EXTRA_ARG_LEN`
       characters each, for the reason those constants document: past the kernel's
       ``ARG_MAX`` the failure is an unconverted ``OSError`` rather than a
@@ -537,7 +539,10 @@ def _guard_extra_args(extra_args: list[str] | None) -> list[str]:
                 f"{_MAX_EXTRA_ARG_LEN}-character maximum for one command-line "
                 "argument."
             )
-        guarded.append(_reject_nul(f"extra_args[{index}]", arg))
+        label = f"extra_args[{index}]"
+        _reject_nul(label, arg)
+        _encode_argv(label, arg)
+        guarded.append(arg)
     return guarded
 
 

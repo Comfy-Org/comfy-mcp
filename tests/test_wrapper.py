@@ -33,6 +33,7 @@ import pytest
 from conftest import (
     _OK_STREAM,
     NO_SUCH_OPTION_STDERR,
+    CliReply,
     _FakeProc,
     _RecordingCtx,
     envelope,
@@ -222,7 +223,7 @@ def test_run_comfy_leaves_askpass_alone(patched_run, monkeypatch):
 
 _needs_posix_exec = pytest.mark.skipif(
     sys.platform == "win32",
-    reason="POSIX exec bit; which() needs a PATHEXT suffix on Windows",
+    reason="Windows does not implement the POSIX executable permission bit",
 )
 
 # The spawn-site fixtures stub `shutil.which` to a fixed "/fake/comfy" (they
@@ -342,6 +343,17 @@ def test_comfy_env_leaves_path_alone_when_comfy_bin_unresolvable(tmp_path, monke
     assert server._comfy_env()["PATH"] == inherited
 
 
+def test_comfy_env_prepends_dir_of_resolved_extensionless_bin(tmp_path, monkeypatch):
+    """Honor a successful which() result regardless of executable suffix."""
+    exe = _dummy_comfy(tmp_path)
+    monkeypatch.setattr(server, "COMFY_BIN", str(exe))
+    monkeypatch.setattr(server.shutil, "which", lambda name: str(exe))
+    monkeypatch.setenv("PATH", str(tmp_path / "other"))
+
+    assert server._comfy_env()["PATH"].split(os.pathsep)[0] == str(exe.parent)
+
+
+@_needs_posix_exec
 def test_comfy_env_skips_a_non_executable_comfy_bin(tmp_path, monkeypatch):
     """A file that exists but is not executable is not a resolution — skip it."""
     exe = tmp_path / "not-exec" / "comfy"
@@ -2158,6 +2170,7 @@ def test_upload_file_rejects_an_unencodable_path(no_spawn):
 
 def test_upload_file_counts_undecodable_filename_bytes_as_subprocess_would(
     patched_async_run,
+    monkeypatch,
 ):
     """The aggregate uses `os.fsencode`, not a near-enough proxy.
 
@@ -2173,13 +2186,31 @@ def test_upload_file_counts_undecodable_filename_bytes_as_subprocess_would(
     per_entry = "/tmp/" + "\udcff" * 2000
     count = 60
     paths = [per_entry] * count
-    assert sum(len(os.fsencode(p)) for p in paths) < argv._MAX_UPLOAD_PATHS_TOTAL_BYTES
+    if os.name == "nt":
+        # Exercise the POSIX byte-preserving codec on this platform too.
+        # Native Windows rejection has separate coverage below.
+        monkeypatch.setattr(
+            argv, "_native_argv_bytes", lambda p: p.encode("utf-8", "surrogateescape")
+        )
+    assert (
+        sum(len(argv._native_argv_bytes(p)) for p in paths)
+        < argv._MAX_UPLOAD_PATHS_TOTAL_BYTES
+    )
     surrogatepass_total = sum(len(p.encode("utf-8", "surrogatepass")) for p in paths)
     assert surrogatepass_total > argv._MAX_UPLOAD_PATHS_TOTAL_BYTES
 
     _upload_file(paths)
 
     assert procs[0].cmd[4:] == ["upload", *paths, "--no-overwrite"]
+
+
+def test_native_filename_encoding(no_spawn):
+    assert argv._encode_argv("path", "測試🌲") == os.fsencode("測試🌲")
+    if os.name == "nt":
+        with pytest.raises(server.ComfyCliError, match="cannot be encoded"):
+            _upload_file(["bad\udcff.png"])
+    else:
+        assert argv._encode_argv("path", "\udcff") == b"\xff"
 
 
 def test_upload_file_reports_a_bad_entry_ahead_of_the_aggregate(no_spawn):
@@ -4744,10 +4775,14 @@ def test_sync_timeout_kills_the_whole_process_group(monkeypatch):
         [server.COMFY_BIN, "update", "all"], _timeout(stderr=None, stdout=None)
     )
     signalled: list[tuple[int, int]] = []
+    monkeypatch.setattr(signal, "SIGKILL", getattr(signal, "SIGKILL", 9), raising=False)
     monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **kw: proc)
     monkeypatch.setattr(
-        server.os, "killpg", lambda pgid, sig: signalled.append((pgid, sig))
+        server.os,
+        "killpg",
+        lambda pgid, sig: signalled.append((pgid, sig)),
+        raising=False,
     )
 
     with pytest.raises(server.ComfyCliError) as exc:
@@ -4780,16 +4815,27 @@ def test_group_kill_is_not_gated_on_the_leader_still_running(monkeypatch):
         exited=True,  # the leader is already gone; its group is not
     )
     signalled: list[tuple[int, int]] = []
+    monkeypatch.setattr(signal, "SIGKILL", getattr(signal, "SIGKILL", 9), raising=False)
     monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **kw: proc)
     monkeypatch.setattr(
-        server.os, "killpg", lambda pgid, sig: signalled.append((pgid, sig))
+        server.os,
+        "killpg",
+        lambda pgid, sig: signalled.append((pgid, sig)),
+        raising=False,
     )
 
     with pytest.raises(server.ComfyCliError):
         server._run_comfy("update", "all", timeout=1800.0)
 
     assert signalled == [(proc.pid, signal.SIGKILL)]  # the survivors still die
+
+
+def test_kill_falls_back_when_process_groups_are_unavailable(monkeypatch):
+    proc = _GroupKillProc([server.COMFY_BIN], _timeout(stderr=None, stdout=None))
+    monkeypatch.delattr(server.os, "killpg", raising=False)
+    server._kill_proc_tree(proc)
+    assert proc.killed is True
 
 
 def test_drain_second_timeout_keeps_the_longer_capture(monkeypatch):
@@ -4817,7 +4863,7 @@ def test_drain_second_timeout_keeps_the_longer_capture(monkeypatch):
     )
     monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **kw: proc)
-    monkeypatch.setattr(server.os, "killpg", lambda pgid, sig: None)
+    monkeypatch.setattr(server.os, "killpg", lambda pgid, sig: None, raising=False)
 
     with pytest.raises(server.ComfyCliError) as exc:
         server._run_comfy("update", "all", timeout=1800.0)
@@ -4848,7 +4894,7 @@ def test_drain_non_timeout_failure_falls_back_to_the_first_capture(monkeypatch):
     )
     monkeypatch.setattr(server.shutil, "which", lambda _: "/fake/comfy")
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **kw: proc)
-    monkeypatch.setattr(server.os, "killpg", lambda pgid, sig: None)
+    monkeypatch.setattr(server.os, "killpg", lambda pgid, sig: None, raising=False)
 
     with pytest.raises(server.ComfyCliError) as exc:
         server._run_comfy("update", "all", timeout=1800.0)
@@ -5590,6 +5636,35 @@ def test_restart_comfyui_reraises_unrelated_plain_stop_failure(
     with pytest.raises(server.ComfyCliError, match="operation not permitted"):
         _restart()
     assert launched == []
+
+
+@pytest.mark.parametrize("lifecycle", [_launch, _restart])
+def test_lifecycle_refuses_unencodable_extra_before_stop(lifecycle, no_spawn):
+    with pytest.raises(
+        server.ComfyCliError, match=r"extra_args\[1\].*cannot be encoded"
+    ):
+        lifecycle(["--output-directory", "bad\ud800"])
+
+
+def test_restart_does_not_recover_port_clash_from_spawn_message(
+    patched_run, monkeypatch
+):
+    """A failed launch spawn cannot establish a port clash via a quoted argument."""
+    calls = patched_run(
+        replies=[
+            CliReply("No ComfyUI is running in the background.", returncode=1),
+            OSError("cannot start"),
+        ]
+    )
+
+    def unexpected_recovery(*args):
+        pytest.fail("listener recovery requires a launch attempt")
+
+    monkeypatch.setattr(server, "_offer_untracked_kill", unexpected_recovery)
+    with pytest.raises(server.ComfyCliError, match="could not start comfy-cli") as exc:
+        _restart(["--output-directory", "Address already in use"])
+    assert len(calls) == 2
+    assert server._PORT_IN_USE_TEXT_RE.search(str(exc.value))
 
 
 def test_restart_comfyui_explains_port_clash_after_nothing_to_stop(monkeypatch):
@@ -6468,10 +6543,29 @@ def test_fetch_outputs_oversized_first_file_is_a_path_only_record(
     assert small["inline"] is True
 
 
-def test_fetch_outputs_kind_follows_the_resolved_file(patched_run, tmp_path):
+def test_fetch_outputs_kind_follows_the_resolved_file(
+    patched_run, tmp_path, monkeypatch
+):
     """A media-named symlink to a non-media file is dropped, not inlined as an image."""
     (tmp_path / "notes.txt").write_bytes(b"hello")
-    (tmp_path / "gen.png").symlink_to(tmp_path / "notes.txt")
+    link = tmp_path / "gen.png"
+    target = tmp_path / "notes.txt"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Without symlink privileges, supply only this one resolution.
+        # The decoy must actually exist so ignoring realpath fails the test.
+        link.write_bytes(target.read_bytes())
+        realpath = os.path.realpath
+
+        def resolve(path, **kwargs):
+            if pathlib.Path(path) == link:
+                return realpath(target, **kwargs)
+            return realpath(path, **kwargs)
+
+        monkeypatch.setattr(server.os.path, "realpath", resolve)
     patched_run(envelope(data={"downloaded": ["gen.png"]}))
 
     result = server.fetch_outputs("pid", str(tmp_path), inline_images=True)
@@ -7029,7 +7123,9 @@ def test_streaming_run_keeps_the_event_loop_responsive(monkeypatch):
     high tick count could come from one long stall plus a fast burst.
     """
     ticks: list[float] = []
-    step = 0.02  # per-line delay: the run lasts long enough to sample the loop
+    # Allow multiple native Windows timer ticks per line without weakening
+    # either the heartbeat count or the worst-stall assertion.
+    step = 0.06 if os.name == "nt" else 0.02
 
     class _PacedProc:
         """Emits its canned lines one `step` apart, yielding to the loop between."""

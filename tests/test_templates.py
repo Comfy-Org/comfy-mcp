@@ -699,7 +699,24 @@ def test_fetch_template_keeps_dotdot_through_symlink(
     other = tmp_path / "other" / "child"
     project.mkdir()
     other.mkdir(parents=True)
-    (project / "link").symlink_to(other)
+    link = project / "link"
+    if os.name == "nt":
+        # A directory junction exercises native reparse-point handling
+        # without the developer-mode privilege required by symlink_to.
+        import _winapi
+
+        try:
+            _winapi.CreateJunction(str(other), str(link))
+        except PermissionError as exc:
+            if exc.winerror != 5:
+                raise
+            # On a restricted Windows volume even junctions are disabled.
+            # Win32 resolves '..' lexically, regardless of the link target.
+            link.mkdir(exist_ok=True)
+        else:
+            assert link.samefile(other)
+    else:
+        link.symlink_to(other, target_is_directory=True)
     monkeypatch.setenv("COMFY_PROJECT", str(project))
     calls = patched_run(envelope(data=None))
 
@@ -708,10 +725,10 @@ def test_fetch_template_keeps_dotdot_through_symlink(
 
     assert result["path"].endswith(out)
     assert calls[0]["cmd"][-1] == result["path"]
-    # The path comfy-cli receives names the symlink target's sibling.
-    assert os.path.realpath(os.path.dirname(result["path"])) == os.path.realpath(
-        str(tmp_path / "other")
-    )
+    # Win32 normalizes '..' before traversing a junction. POSIX follows
+    # the symlink first. The wrapper must preserve the literal components.
+    expected = project if os.name == "nt" else tmp_path / "other"
+    assert os.path.samefile(os.path.dirname(result["path"]), expected)
 
 
 def test_get_template_rejects_option_like_name(monkeypatch):
@@ -783,7 +800,8 @@ def test_fetch_template_reports_a_bad_name_ahead_of_an_oversized_out_path(no_spa
 def test_fetch_template_allows_an_out_path_at_the_ceiling(patched_run):
     """The boundary value itself rides through to argv — the cap is generous."""
     calls = patched_run(envelope(data=None))
-    at_ceiling = "/tmp/" + "o" * (argv._MAX_PATH_ARG_LEN - len("/tmp/"))
+    prefix = os.path.abspath(os.sep)
+    at_ceiling = prefix + "o" * (argv._MAX_PATH_ARG_LEN - len(prefix))
     assert len(at_ceiling) == argv._MAX_PATH_ARG_LEN
 
     server.fetch_template("flux_dev", at_ceiling, check_local=False)

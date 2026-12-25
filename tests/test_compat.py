@@ -1254,14 +1254,19 @@ def test_comfy_bin_follows_child_path_when_prepend_is_skipped(tmp_path, monkeypa
 def test_relative_comfy_bin_resolves_per_platform(tmp_path, monkeypatch):
     # POSIX: the child chdirs to COMFY_PROJECT before exec. Windows:
     # CreateProcess resolves against the server's own cwd.
+    # Keep the executable lookup valid on Windows versions of shutil.which
+    # that consult PATHEXT even for commands with a directory component.
+    name = "comfy.exe" if os.name == "nt" else "comfy"
+    if os.name == "nt":
+        monkeypatch.setenv("PATHEXT", ".EXE")
     here = tmp_path / "here"
     project = tmp_path / "project"
-    in_here = _exe(here / "bin" / "comfy")
-    in_project = _exe(project / "bin" / "comfy")
+    in_here = _exe(here / "bin" / name)
+    in_project = _exe(project / "bin" / name)
     monkeypatch.chdir(here)
     monkeypatch.setenv("COMFY_PROJECT", str(project))
     monkeypatch.setattr(server, "_project_root_env", server._PROJECT_ENV_UNREAD)
-    monkeypatch.setattr(server, "COMFY_BIN", os.path.join("bin", "comfy"))
+    monkeypatch.setattr(server, "COMFY_BIN", os.path.join("bin", name))
     want = in_here if os.name == "nt" else in_project
     assert os.path.samefile(server._spawned_comfy_bin(), want)
 

@@ -1561,6 +1561,10 @@ def _timeout_failure(
     return ComfyCliError(message, timed_out=True)
 
 
+class _SpawnFailure(ComfyCliError):
+    """The CLI never started. Its rendered argv is not output from a child."""
+
+
 def _spawn_failure(
     cmd: list[str],
     args: tuple[str, ...],
@@ -1644,7 +1648,14 @@ def _spawn_failure(
     # subcommand and its flags, scrubbed by `_log_failure`) so a reader can tell
     # WHICH call could not be started.
     failure_log._log_failure("spawn_failed", args, message=message)
-    return ComfyCliError(message)
+    return _SpawnFailure(message)
+
+
+def _check_windows_argv(cmd: list[str]) -> None:
+    """Check free-form arguments too, before any Windows child can start."""
+    if os.name == "nt":
+        for value in cmd:
+            argv._native_argv_bytes(value)
 
 
 def _run_comfy_raw(
@@ -1693,6 +1704,7 @@ def _run_comfy_raw(
     # has the timeout and BaseException handlers below, and a spawn that raised
     # has no child to reap. See `_spawn_failure`.
     try:
+        _check_windows_argv(cmd)
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -2828,6 +2840,7 @@ async def _run_comfy_async(
     # already reaps everything a STARTED child needs reaped, and a spawn that
     # raised produced none. See `_spawn_failure`.
     try:
+        _check_windows_argv(cmd)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -3214,6 +3227,7 @@ async def _run_comfy_streaming(
     # Only the spawn — the pump, the drain and the timeout below all belong to a
     # child that actually started. See `_spawn_failure`.
     try:
+        _check_windows_argv(cmd)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -4371,6 +4385,7 @@ async def _start_login() -> tuple[_LoginChild | None, dict]:
     # an environment that pushes the total over `ARG_MAX`, and the binary
     # vanishing between `_require_comfy_bin` and the spawn. See `_spawn_failure`.
     try:
+        _check_windows_argv(cmd)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -9499,6 +9514,10 @@ def _restart_comfyui_locked(
         nothing_to_stop = True
     try:
         return _launch_comfyui_sync(extra_args)
+    except _SpawnFailure:
+        # An argument in the rendered command can look like a port clash.
+        # No child ran, so there is no bind failure to recover from.
+        raise
     except ComfyCliError as exc:
         # Only when BOTH halves happened — nothing recorded to stop, then the
         # port was taken anyway. A port clash after a stop that genuinely killed
