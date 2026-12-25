@@ -767,17 +767,16 @@ def _reject_remote_restart() -> None:
     No loopback carve-out: ``COMFYUI_URL=http://127.0.0.1:<p>`` is as often an
     SSH tunnel to a remote GPU box as a second local server, and this server
     cannot tell which — the exact wrong-machine guess this guard exists to stop.
+
+    ``COMFY_LOCAL_URL`` is refused too, through :func:`_unplaceable_target`
+    like :func:`_reject_remote_node_install`: it repoints the run tools, but
+    ``comfy launch`` ignores it, so the relaunched server is not the one runs
+    go to.
     """
-    if not (
-        os.environ.get("COMFYUI_URL", "").strip()
-        or os.environ.get("COMFYUI_HOST", "").strip()
-    ):
+    placed = _unplaceable_target()
+    if placed is None:
         return
-    target = _comfy_target()
-    if target is None:
-        return
-    host, port, source = target
-    endpoint = _format_target_endpoint(_redact_target_host(host), port)
+    source, endpoint = placed
     raise ComfyCliError(
         "restart_comfyui is LOCAL-ONLY, but a remote ComfyUI is configured "
         f"({source} -> {endpoint}). It composes `comfy stop` + `comfy "
@@ -789,7 +788,8 @@ def _reject_remote_restart() -> None:
         "too. To restart that remote, do it on the remote host "
         "itself (its own comfy-cli / MCP server, or however that ComfyUI is "
         "managed). To manage a local server from here, unset "
-        "COMFYUI_URL/COMFYUI_HOST."
+        "COMFYUI_URL, COMFYUI_HOST and COMFY_LOCAL_URL (a lone COMFYUI_PORT "
+        "may stay)."
     )
 
 
@@ -912,17 +912,24 @@ def _local_launch_refusal_for_remote_target() -> dict[str, Any] | None:
     message's "unset COMFYUI_URL / COMFYUI_HOST" advice sufficient when a
     ``COMFYUI_PORT`` was set alongside the host.
     """
-    if not (
+    if (
         os.environ.get("COMFYUI_URL", "").strip()
         or os.environ.get("COMFYUI_HOST", "").strip()
     ):
+        target = _comfy_target()
+        if target is None:
+            return None
+        host, port, source = target
+        masked_host: str | None = _redact_target_host(host)
+        endpoint = _format_target_endpoint(masked_host, port)
+    elif _comfy_local_url_is_set():
+        # comfy-cli's variable steers the run tools, but `comfy launch` does not
+        # read it, so a launch here may start a server runs never reach. Presence
+        # only, as in _unplaceable_target: the value is never parsed or echoed.
+        masked_host, port, source = None, None, "COMFY_LOCAL_URL"
+        endpoint = "the address it names"
+    else:
         return None
-    target = _comfy_target()
-    if target is None:
-        return None
-    host, port, source = target
-    masked_host = _redact_target_host(host)
-    endpoint = _format_target_endpoint(masked_host, port)
     return {
         "ok": False,
         "launched": False,
@@ -935,7 +942,8 @@ def _local_launch_refusal_for_remote_target() -> dict[str, Any] | None:
             "not launch, (re)start, or otherwise touch that remote. No local "
             "process was spawned by this call. To (re)start the remote, do so on "
             "the remote host itself (its own comfy-cli / MCP server); to launch a "
-            "LOCAL ComfyUI instead, unset COMFYUI_URL / COMFYUI_HOST first."
+            "LOCAL ComfyUI instead, unset COMFYUI_URL, COMFYUI_HOST and "
+            "COMFY_LOCAL_URL first (a lone COMFYUI_PORT may stay)."
         ),
     }
 

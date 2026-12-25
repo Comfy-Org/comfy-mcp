@@ -8753,8 +8753,8 @@ async def launch_comfyui(
     say which you got. Stop the server with ``stop_comfyui``, never by killing
     a reported pid.
 
-    **LOCAL-ONLY.** With ``COMFYUI_URL``/``COMFYUI_HOST`` set this cannot touch
-    that remote, so it launches nothing and returns a refusal with ``ok`` and
+    **LOCAL-ONLY.** With ``COMFYUI_URL``/``COMFYUI_HOST``/``COMFY_LOCAL_URL``
+    set this cannot touch that remote, so it launches nothing and returns a refusal with ``ok`` and
     ``launched`` both ``False`` (and ``reason: remote_target_configured``, plus
     ``remote_target``); test ``launched is False`` — a success omits it, a
     failure raises. A malformed value raises. Unset those to launch locally.
@@ -9613,7 +9613,7 @@ async def restart_comfyui(
     Composes ``stop_comfyui`` + ``launch_comfyui`` (no ``comfy restart`` verb);
     ``extra_args`` forward to the new server. Returns the new server's status.
 
-    **LOCAL-ONLY: RAISES if ``COMFYUI_URL``/``COMFYUI_HOST`` names a remote**
+    **LOCAL-ONLY: RAISES if ``COMFYUI_URL``/``COMFYUI_HOST``/``COMFY_LOCAL_URL`` is set**
     (``comfy stop``/``launch`` take no ``--host``/``--port``); restart a remote
     on its own host.
 
