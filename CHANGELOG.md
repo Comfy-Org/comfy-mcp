@@ -23,6 +23,31 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   comfy-cli's working directory, `~` expanded, no normalization) and rejects an
   empty `out_path`.
 
+### Fixed
+
+- **`launch_comfyui` and `restart_comfyui` refuse when `COMFY_LOCAL_URL` is
+  set, like `install_node`, `update_comfyui` and `install_comfyui` already do.**
+  That variable points the run tools at another ComfyUI, but `comfy launch`
+  ignores it. So a launch or restart started a server on this machine that runs
+  never reached, and reported success. `launch_comfyui` now returns
+  `reason: remote_target_configured` with `remote_target.source:
+  COMFY_LOCAL_URL` (host and port `null`: the value is never read or echoed).
+  `restart_comfyui` raises before any stop. `download_model` is unchanged: with
+  `COMFY_LOCAL_URL` set it still downloads here, and `workflow_models` says
+  where the file lands.
+
+- **`update_comfyui` and `switch_comfyui_version` no longer change the wrong
+  machine when a remote ComfyUI is configured.** Both wrap `comfy update`,
+  which takes no `--host`/`--port`, so with `COMFYUI_URL` / `COMFYUI_HOST` set
+  they updated or switched the ComfyUI install on the machine running this
+  server, while the remote the run tools submit to kept its old code. They now
+  refuse up front, before the consent prompt and before anything spawns
+  (including `switch_comfyui_version`'s running-server check), the same way
+  `install_node` does: same rules, so a set `COMFY_LOCAL_URL` and a loopback
+  target are refused too, and a lone `COMFYUI_PORT` or no target config behaves
+  as before. `update_comfyui(target="cli")` is unchanged: it upgrades the local
+  comfy-cli package, which is correct whichever ComfyUI runs go to.
+
 ## 0.14.0
 
 The inline output viewer plays audio, and an install can no longer land on a

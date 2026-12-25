@@ -171,12 +171,20 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # finds it; the `server_info` paragraph now routes to it instead of saying no tool
 # installs ComfyUI. It measures 17,184; same ~25-token step above that.
 #
-# 17,210 -> 17,370 when `list_saved_workflows` / `get_saved_workflow` were added: two
+# 17,210 -> 17,330 for review of the remote-workspace refusal: `update_comfyui` and
+# `switch_comfyui_version` now refuse with a remote configured, and the CHANGELOG
+# alone does not reach a client. The switch's stop -> switch flow, in its docstring
+# and in INSTRUCTIONS, now says to check for a remote BEFORE stopping, so an agent
+# does not stop a local ComfyUI and only then learn the switch cannot run (and
+# `launch_comfyui` refuses a `COMFYUI_URL` / `COMFYUI_HOST` remote too; a
+# `COMFY_LOCAL_URL` alone sets no remote, so it refuses nothing). It measures 17,322.
+#
+# 17,330 -> 17,520 when `list_saved_workflows` / `get_saved_workflow` were added: two
 # whole new TOOLS, each docstring cut to its agent contract (what it wraps, that it
-# follows `COMFYUI_URL`, the hand-off to `run_workflow`). Main measured 17,184 of
-# 17,210, so no version of two tools fit the slack. It measures 17,344; same
-# ~25-token step above that.
-_BUDGET_TOKENS = 17_370
+# follows `COMFYUI_URL`, the hand-off to `run_workflow`). On their own they measured
+# 17,344 against a 17,184 main; merged with the remote-workspace refusal above, the
+# tree measures 17,492. Same ~25-token step above that.
+_BUDGET_TOKENS = 17_520
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
