@@ -33,6 +33,7 @@ import subprocess
 
 import pytest
 from conftest import _OK_STREAM, CliReply, envelope
+from test_update_consent import _FakeCtx
 
 from comfy_mcp import errors, server, target
 
@@ -2496,3 +2497,197 @@ def test_a_loopback_url_target_refusal_says_it_may_be_a_tunnel(
     message = str(excinfo.value)
     assert "tunnel" in message
     assert "unset COMFYUI_URL" in message
+
+
+# --- update_comfyui / switch_comfyui_version: LOCAL-ONLY with a remote set ---
+
+
+def _update(**kwargs):
+    """Drive the async ``update_comfyui`` tool from these synchronous tests."""
+    return asyncio.run(server.update_comfyui(**kwargs))
+
+
+def _switch(**kwargs):
+    """Drive the async ``switch_comfyui_version`` tool from these synchronous tests."""
+    return asyncio.run(server.switch_comfyui_version(**kwargs))
+
+
+@pytest.mark.parametrize("update_target", ["comfy", "all"])
+def test_update_comfyui_refuses_configured_url_target(
+    patched_plain_run, monkeypatch, update_target
+):
+    """`comfy update comfy|all` would update THIS machine, not the remote."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_plain_run(0, stderr="updated")
+    ctx = _FakeCtx(action="accept", approve=True)
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _update(target=update_target, confirm_update_all=True, ctx=ctx)
+
+    message = str(excinfo.value)
+    assert "update_comfyui is LOCAL-ONLY" in message
+    assert "gpu.example:9001" in message
+    assert "Nothing was changed" in message
+    assert "unset COMFYUI_URL, COMFYUI_HOST and COMFY_LOCAL_URL" in message
+    assert ctx.elicitations == []  # refused before the prompt
+    assert calls == []
+
+
+def test_update_comfyui_refuses_a_set_comfy_local_url(patched_plain_run, monkeypatch):
+    """Presence only: the value is never parsed or echoed."""
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://gpu.example:8188/?token=s3cret")
+    calls = patched_plain_run(0, stderr="updated")
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _update(target="comfy")
+
+    message = str(excinfo.value)
+    assert "COMFY_LOCAL_URL" in message
+    assert "gpu.example" not in message and "s3cret" not in message
+    assert calls == []
+
+
+def test_update_comfyui_raises_on_malformed_url_target(patched_plain_run, monkeypatch):
+    """A malformed remote config fails loudly rather than updating locally."""
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")  # scheme rejected
+    calls = patched_plain_run(0, stderr="updated")
+
+    with pytest.raises(server.ComfyCliError, match="scheme"):
+        _update(target="comfy")
+
+    assert calls == []
+
+
+def test_update_comfyui_cli_is_not_refused_with_a_remote(
+    patched_plain_run, monkeypatch
+):
+    """`comfy update cli` upgrades the local comfy-cli package, not a workspace."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_plain_run(0, stderr="Updating comfy-cli...")
+
+    result = _update(target="cli")
+
+    assert result["ok"] is True
+    assert calls[0]["cmd"][4:] == ["update", "cli"]
+
+
+@pytest.mark.parametrize("env", [{}, {"COMFYUI_PORT": "8189"}])
+def test_update_comfyui_still_runs_locally_without_a_target(
+    patched_plain_run, monkeypatch, env
+):
+    """Local control: nothing set (or a lone port) -> the update spawns."""
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    calls = patched_plain_run(0, stderr="updated")
+
+    _update(target="comfy")
+
+    assert calls[0]["cmd"][4:] == ["update", "comfy"]
+
+
+def test_switch_comfyui_version_refuses_configured_url_target(
+    patched_plain_run, monkeypatch
+):
+    """Refused before the `comfy env` pre-flight, the prompt and the switch."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_plain_run(0, stderr="switched")
+    ctx = _FakeCtx(action="accept", approve=True)
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _switch(version="0.24.0", confirm_switch=True, ctx=ctx)
+
+    message = str(excinfo.value)
+    assert "switch_comfyui_version is LOCAL-ONLY" in message
+    assert "gpu.example:9001" in message
+    assert "Nothing was changed" in message
+    assert ctx.elicitations == []  # refused before the prompt
+    assert calls == []  # not even the running-server pre-flight
+
+
+def test_switch_comfyui_version_refuses_a_set_comfy_local_url(
+    patched_plain_run, monkeypatch
+):
+    """Presence only, same as install_node."""
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://127.0.0.1:8190")
+    calls = patched_plain_run(0, stderr="switched")
+
+    with pytest.raises(server.ComfyCliError, match="COMFY_LOCAL_URL"):
+        _switch(version="0.24.0", confirm_switch=True)
+
+    assert calls == []
+
+
+def test_switch_comfyui_version_still_runs_locally_without_a_target(
+    patched_plain_run, monkeypatch
+):
+    """Local control: nothing set -> pre-flight passes and the switch spawns."""
+    monkeypatch.setattr(server, "_local_comfyui_running", lambda: False)
+    calls = patched_plain_run(0, stderr="switched")
+
+    result = _switch(version="0.24.0", confirm_switch=True)
+
+    assert calls[0]["cmd"][4:] == ["update", "comfy", "--version", "0.24.0"]
+    assert result["switched_to"] == "0.24.0"
+
+
+# --- launch_comfyui / restart_comfyui refuse a set COMFY_LOCAL_URL -----------
+#
+# COMFY_LOCAL_URL steers comfy-cli's run tools, but `comfy launch` never reads
+# it, so a launch or restart here may start a server the runs never reach. Same
+# rule as install_node / update_comfyui / install_comfyui: presence only, never
+# parsed or echoed, no loopback carve-out.
+
+
+@pytest.mark.parametrize(
+    "value", ["http://gpu.example:8188/?token=s3cret", "http://127.0.0.1:8189"]
+)
+def test_launch_refuses_a_set_comfy_local_url(patched_run, monkeypatch, value):
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", value)
+    calls = patched_run(envelope(data={"pid": 42}))
+
+    result = _launch()
+
+    assert result["ok"] is False
+    assert result["launched"] is False
+    assert result["reason"] == "remote_target_configured"
+    assert result["remote_target"] == {
+        "host": None,
+        "port": None,
+        "source": "COMFY_LOCAL_URL",
+    }
+    message = result["message"]
+    assert "COMFY_LOCAL_URL" in message
+    assert "No local process was spawned" in message
+    assert "gpu.example" not in message and "s3cret" not in message
+    assert "8189" not in message
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "value", ["http://gpu.example:8188/?token=s3cret", "http://127.0.0.1:8189"]
+)
+def test_restart_comfyui_refuses_a_set_comfy_local_url(patched_run, monkeypatch, value):
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", value)
+    calls = patched_run(envelope(data={"pid": 99, "port": 8188}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _restart()
+
+    message = str(excinfo.value)
+    assert "LOCAL-ONLY" in message
+    assert "COMFY_LOCAL_URL" in message
+    assert "gpu.example" not in message and "s3cret" not in message
+    assert calls == []  # before the stop: a killed server is not undoable
+
+
+def test_launch_and_restart_guards_ignore_an_empty_comfy_local_url(monkeypatch):
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", "  ")
+
+    assert target._local_launch_refusal_for_remote_target() is None
+    assert target._reject_remote_restart() is None

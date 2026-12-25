@@ -64,6 +64,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import errno
 import functools
 import hashlib
@@ -418,8 +419,11 @@ def _in_generate_pool(func, *args, **kwargs):
 
     Mirrors :func:`asyncio.to_thread` but targets :data:`_GENERATE_EXECUTOR`.
     ``run_in_executor`` takes no keyword arguments, so they are bound here.
+    Unlike ``to_thread`` it does not copy the caller's context either, so the
+    copy is made here: without it the worker reads no client name and the
+    spawned comfy-cli loses its ``COMFY_MCP_CLIENT`` attribution.
     """
-    call = functools.partial(func, *args, **kwargs)
+    call = functools.partial(contextvars.copy_context().run, func, *args, **kwargs)
     return asyncio.get_running_loop().run_in_executor(_GENERATE_EXECUTOR, call)
 
 
@@ -677,6 +681,78 @@ _project_root_env: str | None = _PROJECT_ENV_UNREAD  # type: ignore[assignment]
 _MCP_USER_AGENT = "comfy-mcp"
 
 
+# Which assistant is driving this server, taken from the client's `initialize`
+# handshake (`clientInfo.name`: "claude-ai", "cursor-vscode", ...) and forwarded
+# to comfy-cli as `COMFY_MCP_CLIENT`, which comfy-cli records as the `mcp_client`
+# telemetry property. `COMFY_USER_AGENT` above answers "did this server make the
+# call"; this answers "which assistant asked it to", so local MCP usage can be
+# split by assistant the way hosted MCP usage already is.
+#
+# A ContextVar rather than a module global: middleware sets it per inbound
+# message from that message's own session, so a multi-client transport cannot
+# attribute one client's call to another. `asyncio.to_thread` and task creation
+# copy the context, so the spawn sites see the value without a `ctx` argument.
+_mcp_client_name: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "comfy_mcp_client_name", default=None
+)
+
+# The name is client-supplied free text. Keep it to the characters real client
+# names use and bound it, so it can only ever be an identifier. comfy-cli scrubs
+# and caps it again on its side.
+_MCP_CLIENT_NAME_MAX_LEN = 64
+_MCP_CLIENT_NAME_DISALLOWED = re.compile(r"[^a-z0-9._/+-]")
+# Real client names ("claude-ai", "cursor-vscode", "Visual Studio Code") never
+# carry these. A name that does is URL-shaped and may hold a credential or a
+# token, and no scrub can be trusted to cut it out (each split order leaves a
+# different piece behind), so such a name is dropped whole.
+_MCP_CLIENT_NAME_URL_MARKS = frozenset("@:?#")
+
+
+def _sanitize_mcp_client_name(name: object) -> str | None:
+    """Lowercased, character-restricted, length-capped client name, or None.
+
+    A name holding any of ``@ : ? #`` is URL-shaped and is dropped, not
+    scrubbed. The test runs over the whole string before anything is cut, so a
+    delimiter past any length bound still counts. The cap is taken after the
+    dashes are stripped so leading junk cannot spend the whole budget.
+    """
+    if not isinstance(name, str) or not _MCP_CLIENT_NAME_URL_MARKS.isdisjoint(name):
+        return None
+    raw = name[: _MCP_CLIENT_NAME_MAX_LEN * 4].strip().lower()
+    cleaned = _MCP_CLIENT_NAME_DISALLOWED.sub("-", raw).strip("-")
+    return cleaned[:_MCP_CLIENT_NAME_MAX_LEN].strip("-") or None
+
+
+async def _record_mcp_client(ctx: Any, call_next: Any) -> Any:
+    """Server middleware: bind this message's `clientInfo.name` for the spawn sites.
+
+    Never raises on its own account. A session without client params (the
+    `initialize` request itself, or a stateless request that declared none)
+    leaves the name unset, which means "unknown" downstream.
+    """
+    try:
+        params = ctx.session.client_params
+        name = (
+            _sanitize_mcp_client_name(params.client_info.name)
+            if params is not None
+            else None
+        )
+    # Fail open on anything: this wraps every inbound message, and a telemetry
+    # label must never break message handling (AttributeError for a shape
+    # without the field, ValueError for the SDK's "no live request" signal, or
+    # whatever a later SDK release in the pinned range raises).
+    except Exception:  # noqa: BLE001 - fail open, see above
+        name = None
+    token = _mcp_client_name.set(name)
+    try:
+        return await call_next(ctx)
+    finally:
+        _mcp_client_name.reset(token)
+
+
+mcp.middleware.append(_record_mcp_client)
+
+
 def _comfy_env() -> dict[str, str]:
     """Child-process environment for every comfy-cli spawn.
 
@@ -700,6 +776,11 @@ def _comfy_env() -> dict[str, str]:
       client's own label) would silently mis-attribute calls this server made,
       which is the one thing the label exists to answer. A caller wanting to
       record *which host drove the MCP* wants a second field, not this one.
+    - ``COMFY_MCP_CLIENT=<clientInfo.name>`` — that second field: which
+      assistant drove this server, from the ``initialize`` handshake. Set when
+      the client named itself; otherwise REMOVED, so an inherited value cannot
+      attribute this server's calls to an assistant that did not make them. See
+      :data:`_mcp_client_name`.
     - ``PYTHONUTF8=1`` / ``PYTHONIOENCODING=utf-8`` — force UTF-8 on the child's
       console. Without them a default Windows (cp1252) console raises
       ``UnicodeEncodeError`` printing the UTF-8 catalog output and wedges, so the
@@ -760,6 +841,11 @@ def _comfy_env() -> dict[str, str]:
         "GIT_TERMINAL_PROMPT": "0",
         "PIP_NO_INPUT": "1",
     }
+    client = _mcp_client_name.get()
+    if client:
+        env["COMFY_MCP_CLIENT"] = client
+    else:
+        env.pop("COMFY_MCP_CLIENT", None)
     # `shutil.which` handles both shapes of COMFY_BIN: a value carrying a
     # directory separator is checked as that exact file, a bare name is resolved
     # against PATH. None means we could not locate the binary at all — skip
@@ -8319,6 +8405,39 @@ def _render_output_media(
     return blocks, records
 
 
+def _viewer_items(
+    records: list[dict[str, Any]], prompt_id: str | None
+) -> list[dict[str, Any]]:
+    """The shared output-viewer ``items`` (contract version 1) for ``records``.
+
+    One item per manifest record, in the same order, so the viewer can pair
+    content blocks with items by walking both lists. The bytes are NOT copied
+    here: an inlined image is marked ``image_block`` (its bytes ride the paired
+    ``ImageContent`` block, as the contract specifies) and an inlined audio clip
+    ``audio_block`` (an additive local field for the paired ``AudioContent``
+    block, which the contract's version 1 allows). No ``url`` is ever set, so no
+    base64 lands in ``structuredContent`` (which reaches the model as text). A
+    file that was not inlined carries neither flag and is shown as a row.
+    """
+    items: list[dict[str, Any]] = []
+    for record in records:
+        kind = _media_kind(record["path"]) or "file"
+        item: dict[str, Any] = {
+            "mime_type": record["media_type"],
+            "kind": kind,
+            "filename": os.path.basename(record["path"]),
+            "size_bytes": record["bytes"],
+        }
+        if prompt_id:
+            item["prompt_id"] = prompt_id
+        if record.get("inline") and kind == "image":
+            item["image_block"] = True
+        elif record.get("inline") and kind == "audio":
+            item["audio_block"] = True
+        items.append(item)
+    return items
+
+
 # The docstring below says "not in _TARGET_AWARE_SUBCOMMANDS" without a module
 # qualifier deliberately: tool docstrings are protocol-visible (the `tools/list`
 # `description` field), so this stays reader prose rather than an internal
@@ -8409,6 +8528,7 @@ def fetch_outputs(
         # itself succeeded, so return its metadata rather than failing the call.
         return data
     blocks, records = _render_output_media(_collect_output_media(data, preview_dir))
+    items = _viewer_items(records, prompt_id)
     # A `CallToolResult` is how this verb carries BOTH content blocks and a
     # `structuredContent` payload — a bare list return produces only the former.
     # The SDK passes a returned `CallToolResult` through unchanged (see
@@ -8425,7 +8545,13 @@ def fetch_outputs(
         *blocks,
     ]
     return types.CallToolResult(
-        content=content, structured_content={**metadata, "media": records}
+        content=content,
+        structured_content={
+            **metadata,
+            output_viewer.MEDIA_MANIFEST_KEY: records,
+            output_viewer.CONTRACT_VERSION_KEY: output_viewer.CONTRACT_VERSION,
+            output_viewer.ITEMS_KEY: items,
+        },
     )
 
 
@@ -8983,8 +9109,8 @@ async def launch_comfyui(
     say which you got. Stop the server with ``stop_comfyui``, never by killing
     a reported pid.
 
-    **LOCAL-ONLY.** With ``COMFYUI_URL``/``COMFYUI_HOST`` set this cannot touch
-    that remote, so it launches nothing and returns a refusal with ``ok`` and
+    **LOCAL-ONLY.** With ``COMFYUI_URL``/``COMFYUI_HOST``/``COMFY_LOCAL_URL``
+    set this cannot touch that remote, so it launches nothing and returns a refusal with ``ok`` and
     ``launched`` both ``False`` (and ``reason: remote_target_configured``, plus
     ``remote_target``); test ``launched is False`` — a success omits it, a
     failure raises. A malformed value raises. Unset those to launch locally.
@@ -9843,7 +9969,7 @@ async def restart_comfyui(
     Composes ``stop_comfyui`` + ``launch_comfyui`` (no ``comfy restart`` verb);
     ``extra_args`` forward to the new server. Returns the new server's status.
 
-    **LOCAL-ONLY: RAISES if ``COMFYUI_URL``/``COMFYUI_HOST`` names a remote**
+    **LOCAL-ONLY: RAISES if ``COMFYUI_URL``/``COMFYUI_HOST``/``COMFY_LOCAL_URL`` is set**
     (``comfy stop``/``launch`` take no ``--host``/``--port``); restart a remote
     on its own host.
 
@@ -10103,6 +10229,9 @@ async def update_comfyui(
           boot (``target="cli"`` needs no restart).
         - One update at a time: refused immediately while another update (or
           ``switch_comfyui_version``) is in flight.
+        - ``"comfy"``/``"all"`` REFUSE with ``COMFYUI_URL``/``COMFYUI_HOST``/
+          ``COMFY_LOCAL_URL`` set (even loopback): they would change this
+          machine, not that server. ``"cli"`` still runs.
     """
     normalized = target.strip().lower() if isinstance(target, str) else ""
     if normalized not in _UPDATE_TARGETS:
@@ -10111,6 +10240,20 @@ async def update_comfyui(
             f"{', '.join(repr(name) for name in _UPDATE_TARGETS)} "
             "('comfy' = ComfyUI core, 'all' = installed custom node packs, "
             "'cli' = comfy-cli itself)."
+        )
+    # `comfy update comfy|all` takes no --host/--port and rewrites THIS machine's
+    # workspace, so a configured remote would never get the update. Refused
+    # before the prompt and before any spawn; see
+    # `target._reject_remote_workspace_change`. `cli` is left alone: comfy-cli
+    # handles it before resolving any workspace and only upgrades its own local
+    # package, which is correct whichever ComfyUI the run tools target.
+    if normalized != "cli":
+        # Local alias: this tool's `target` ARGUMENT (public schema, cannot be
+        # renamed) shadows the module import here, as `params` does elsewhere.
+        from . import target as _target
+
+        _target._reject_remote_workspace_change(
+            "update_comfyui", f"comfy update {normalized}"
         )
     if normalized == _UPDATE_ALL_TARGET:
         # An advisory peek before the prompt, the way `switch_comfyui_version`
@@ -10136,7 +10279,12 @@ async def update_comfyui(
         # Forward `normalized` (a member of `_UPDATE_TARGETS`), not `target`: the
         # caller's raw string never reaches argv.
         job = _UPDATE_EXECUTOR.submit(
-            _run_comfy, "update", normalized, timeout=_UPDATE_TIMEOUT, plain_ok=True
+            contextvars.copy_context().run,
+            _run_comfy,
+            "update",
+            normalized,
+            timeout=_UPDATE_TIMEOUT,
+            plain_ok=True,
         )
     except BaseException:
         _UPDATE_LOCK.release()
@@ -10382,6 +10530,21 @@ async def install_comfyui(
             "failed part-way, ask the user to remove that directory or pass "
             "another empty workspace. Nothing was installed."
         )
+    if target._comfy_local_url_is_set():
+        # After the existing-workspace check, so a user whose COMFY_LOCAL_URL
+        # names this machine's own install hears "already installed" rather
+        # than advice to unset a working config. Same rule as install_node
+        # (target._reject_remote_node_install):
+        # COMFY_LOCAL_URL repoints the run tools without configuring a target
+        # here and can name another machine, so a local install could land on
+        # this box while runs go elsewhere. Presence only; the value is never
+        # parsed or echoed.
+        raise ComfyCliError(
+            "install_comfyui is local-only and this session's run tools follow "
+            "COMFY_LOCAL_URL, which can name another machine, so a ComfyUI "
+            "installed here might not be the one runs go to. Unset "
+            "COMFY_LOCAL_URL to install on this machine. Nothing was installed."
+        )
     if _UPDATE_LOCK.locked():
         raise ComfyCliError(_UPDATE_BUSY)
     # Before the lock, for the reason `update_comfyui` gives: a prompt can sit
@@ -10407,7 +10570,11 @@ async def install_comfyui(
     args = _install_comfyui_argv(resolved, workspace)
     try:
         job = _UPDATE_EXECUTOR.submit(
-            _run_comfy, *args, timeout=_COMFYUI_INSTALL_TIMEOUT, plain_ok=True
+            contextvars.copy_context().run,
+            _run_comfy,
+            *args,
+            timeout=_COMFYUI_INSTALL_TIMEOUT,
+            plain_ok=True,
         )
     except BaseException:
         _UPDATE_LOCK.release()
@@ -10690,12 +10857,16 @@ async def switch_comfyui_version(
             without the leading ``v`` (``"0.24.0"``/``"v0.24.0"``); anything
             else is refused before any subprocess runs.
 
-    **Canonical flow — this tool does not restart anything**::
+    **Check first:** with ``COMFYUI_URL``/``COMFYUI_HOST``/``COMFY_LOCAL_URL``
+    set (even loopback) this REFUSES, so stop nothing. Otherwise, as this tool
+    restarts nothing::
 
         stop_comfyui -> switch_comfyui_version -> launch_comfyui -> server_info
 
     Gotchas:
     - REFUSES while a local ComfyUI is running — stop it first.
+    - A refusal changes and rolls back nothing; restarting a ComfyUI you
+      stopped is a separate step.
     - Consent is per call, from the USER: an MCP client prompts even with
       ``confirm_switch=True``; that flag is the no-prompt fallback — set it
       ONLY when the user has actually agreed.
@@ -10704,7 +10875,14 @@ async def switch_comfyui_version(
     Returns ``{"switched_to", "result", "restart_required": True}`` — always
     True.
     """
-    target = argv._guard_version(version)
+    version_target = argv._guard_version(version)
+    # `comfy update comfy --version` takes no --host/--port: with a remote
+    # configured it would switch THIS machine's install. Refused before the
+    # `comfy env` pre-flight, the prompt and any spawn; see
+    # `target._reject_remote_workspace_change`.
+    target._reject_remote_workspace_change(
+        "switch_comfyui_version", "comfy update comfy --version"
+    )
     # Everything before the prompt answers one question: could this switch
     # proceed at all? A user should not be asked to approve something that is
     # then refused. This peek is advisory — the authoritative, race-free acquire
@@ -10714,14 +10892,16 @@ async def switch_comfyui_version(
         raise ComfyCliError(_SWITCH_UPDATE_BUSY)
     # `server_info` is sync and spawns children, so it runs off the event loop.
     await asyncio.to_thread(_refuse_if_local_comfyui_running)
-    await _resolve_switch_consent(target, confirm_switch, ctx)
+    await _resolve_switch_consent(version_target, confirm_switch, ctx)
     # Refuse rather than queue, exactly as `update_comfyui` does and for the same
     # reason — see its comment. Acquired AFTER consent so a declined call never
     # blocks an update that is legitimately in flight.
     if not _UPDATE_LOCK.acquire(blocking=False):
         raise ComfyCliError(_SWITCH_UPDATE_BUSY)
     try:
-        job = _SWITCH_EXECUTOR.submit(_run_version_switch, target)
+        job = _SWITCH_EXECUTOR.submit(
+            contextvars.copy_context().run, _run_version_switch, version_target
+        )
     except BaseException:
         _UPDATE_LOCK.release()
         raise
@@ -10737,7 +10917,7 @@ async def switch_comfyui_version(
     # cancelled before it ever starts, so the lock cannot leak either way.
     job.add_done_callback(lambda _job: _UPDATE_LOCK.release())
     result = await asyncio.wrap_future(job)
-    return {"switched_to": target, "result": result, "restart_required": True}
+    return {"switched_to": version_target, "result": result, "restart_required": True}
 
 
 # `comfy node install` clones each pack and pip-installs its requirements into the
@@ -11288,7 +11468,9 @@ async def install_node(
     if not _UPDATE_LOCK.acquire(blocking=False):
         raise ComfyCliError(_INSTALL_UPDATE_BUSY)
     try:
-        job = _INSTALL_EXECUTOR.submit(_run_node_install, guarded)
+        job = _INSTALL_EXECUTOR.submit(
+            contextvars.copy_context().run, _run_node_install, guarded
+        )
     except BaseException:
         _UPDATE_LOCK.release()
         raise
@@ -14606,7 +14788,8 @@ async def download_model(
                     raise ComfyCliError(
                         "download_model: timeout_seconds ran out before the "
                         "models/<type> retry for an older comfy-cli; nothing was "
-                        "downloaded, call again"
+                        "downloaded, call again",
+                        timed_out=True,
                     ) from exc
             submitted = await asyncio.to_thread(
                 _run_comfy, *args, "--background", timeout=submit_timeout
@@ -15822,12 +16005,15 @@ def _apply_startup_instructions() -> None:
     ``server_info`` first.
     """
     result: list[str | None] = []
+    # A bare Thread starts with an empty context; copy ours so the probe's
+    # comfy-cli children carry the same COMFY_MCP_CLIENT as every other spawn.
+    ctx = contextvars.copy_context()
     probe = threading.Thread(
         # Resolved at call time so the test suite's monkeypatched probe is the
         # one that runs; the list-append keeps "no result yet" (timed out)
         # distinct from "returned None" (probe failed) without sharing more
         # state than one append.
-        target=lambda: result.append(_machine_snapshot_block()),
+        target=lambda: result.append(ctx.run(_machine_snapshot_block)),
         name="comfy-mcp-machine-snapshot",
         daemon=True,
     )
@@ -16342,7 +16528,9 @@ def main(args: list[str] | None = None) -> None:
         # synchronous fetch, plus a redundant background one.
         try:
             threading.Thread(
-                target=_warm_template_gallery,
+                target=functools.partial(
+                    contextvars.copy_context().run, _warm_template_gallery
+                ),
                 name="comfy-mcp-gallery-warm",
                 daemon=True,
             ).start()

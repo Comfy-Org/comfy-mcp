@@ -127,8 +127,8 @@ def test_fetch_outputs_inline_images_call_keeps_structured_metadata_and_images(
 
     The ``inline_images`` branch hands back a hand-built ``CallToolResult`` so an
     object schema can coexist with image content blocks — ``structuredContent`` is
-    the metadata plus the ``media`` manifest, the PNG is an ``image`` block
-    alongside the metadata's JSON text.
+    the metadata plus the ``media`` manifest and the viewer-contract ``items``,
+    the PNG is an ``image`` block alongside the metadata's JSON text.
     """
     png = b"\x89PNG\r\n\x1a\nfake"
     (tmp_path / "gen.png").write_bytes(png)
@@ -144,6 +144,8 @@ def test_fetch_outputs_inline_images_call_keeps_structured_metadata_and_images(
 
     assert not result.is_error
     media = result.structured_content.pop("media")
+    assert result.structured_content.pop("contract_version") == 1
+    assert [i["image_block"] for i in result.structured_content.pop("items")] == [True]
     assert result.structured_content == data
     assert [r["inline"] for r in media] == [True]
     text_blocks = [c for c in result.content if c.type == "text"]
@@ -196,4 +198,9 @@ def test_fetch_outputs_inline_images_wraps_a_non_object_payload(patched_run, tmp
     )
 
     assert not result.is_error
-    assert result.structured_content == {"data": None, "media": []}
+    assert result.structured_content == {
+        "data": None,
+        "media": [],
+        "contract_version": 1,
+        "items": [],
+    }

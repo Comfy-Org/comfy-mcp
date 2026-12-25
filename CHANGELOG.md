@@ -9,6 +9,75 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ## Unreleased
 
+### Fixed
+
+- **`launch_comfyui` and `restart_comfyui` refuse when `COMFY_LOCAL_URL` is
+  set, like `install_node`, `update_comfyui` and `install_comfyui` already do.**
+  That variable points the run tools at another ComfyUI, but `comfy launch`
+  ignores it. So a launch or restart started a server on this machine that runs
+  never reached, and reported success. `launch_comfyui` now returns
+  `reason: remote_target_configured` with `remote_target.source:
+  COMFY_LOCAL_URL` (host and port `null`: the value is never read or echoed).
+  `restart_comfyui` raises before any stop. `download_model` is unchanged: with
+  `COMFY_LOCAL_URL` set it still downloads here, and `workflow_models` says
+  where the file lands.
+
+- **`update_comfyui` and `switch_comfyui_version` no longer change the wrong
+  machine when a remote ComfyUI is configured.** Both wrap `comfy update`,
+  which takes no `--host`/`--port`, so with `COMFYUI_URL` / `COMFYUI_HOST` set
+  they updated or switched the ComfyUI install on the machine running this
+  server, while the remote the run tools submit to kept its old code. They now
+  refuse up front, before the consent prompt and before anything spawns
+  (including `switch_comfyui_version`'s running-server check), the same way
+  `install_node` does: same rules, so a set `COMFY_LOCAL_URL` and a loopback
+  target are refused too, and a lone `COMFYUI_PORT` or no target config behaves
+  as before. `update_comfyui(target="cli")` is unchanged: it upgrades the local
+  comfy-cli package, which is correct whichever ComfyUI runs go to.
+
+## 0.14.0
+
+The inline output viewer plays audio, and an install can no longer land on a
+different machine from the one runs go to. Minor rather than patch:
+`fetch_outputs(inline_images=True)` adds the shared output-viewer contract
+(`contract_version`, `items`) to its structured result.
+
+### Added
+
+- The server passes the name your assistant gives itself (`clientInfo.name`,
+  e.g. `claude-ai`, `cursor-vscode`) to comfy-cli as `COMFY_MCP_CLIENT`, so
+  local MCP usage can be split by assistant the way hosted usage already is.
+  Lowercased, limited to `[a-z0-9._/+-]`, capped at 64 characters; a
+  URL-shaped name is dropped whole. comfy-cli records it only in a release
+  that reads the variable, and subject to its consent settings.
+
+### Changed
+
+- `fetch_outputs(inline_images=True)` now also sends the shared output-viewer
+  contract (`contract_version: 1` and `items`, one per file) in its structured
+  result, and the inline viewer draws from `items`. The `media` manifest is
+  unchanged. Items carry no bytes: an inlined image or audio clip is flagged
+  `image_block` / `audio_block` and its bytes stay on the content block.
+
+### Fixed
+
+- `install_comfyui` now refuses when `COMFY_LOCAL_URL` is set, as `install_node`
+  already does: that variable can point the run tools at another machine, so
+  a local install might not be the ComfyUI runs go to. Nothing is installed
+  and the user is not asked.
+- The inline output viewer now plays audio. It read a `files` manifest the
+  server never sent (the server sends `media`), so only images showed and
+  inline audio from `fetch_outputs(inline_images=True)` was dropped. Files
+  that were not inlined (a video, or one past the inline budget) now show
+  their path and size.
+
+## 0.13.0
+
+An agent can now install ComfyUI where there is none, and a workflow's missing
+model downloads into the folder Comfy Desktop reads. Minor rather than patch:
+`workflow_models`' `missing[].download` changes shape (`model_type` replaces
+`relative_path` for a models-folder row), and a `COMFYUI_URL` with credentials
+or a loopback target for `install_node` is now refused.
+
 ### Added
 
 - **`install_comfyui`: an assistant can now install ComfyUI on a machine that has
@@ -20,6 +89,29 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 - `server_info` now reports `comfy_bin`, the absolute path of the `comfy`
   binary this server runs, so an assistant debugging its setup can see which
   comfy-cli install is in use instead of searching for it.
+
+- `server_info`'s `freshness` block carries `"timed_out": true` when this
+  server stopped the `comfy outdated` probe at its time limit, beside the raw
+  `error`, so an agent can tell a slow probe from a comfy-cli failure.
+
+- **A Streamable HTTP transport, off by default.** `comfy-mcp` has only ever
+  served stdio, which requires each client to spawn its own copy — so a server
+  already running next to ComfyUI, in the same container or on another machine,
+  had nothing to connect to. Set `COMFY_MCP_TRANSPORT=http` (or
+  `streamable-http`) to serve Streamable HTTP instead, with `COMFY_MCP_HOST` and
+  `COMFY_MCP_PORT` for the listener (default `127.0.0.1:8765`, clear of
+  ComfyUI Desktop's 8000 and ComfyUI's 8188). It serves one session at a
+  time; a second client gets 503 until the first ends or idles out (10 min). Unset, everything behaves exactly as
+  before. **The bind is loopback by default and a non-loopback address is
+  refused** unless `COMFY_MCP_ALLOW_REMOTE_BIND=1` is also set: this server has
+  no authentication and neither does the ComfyUI it drives, so binding it wide
+  publishes arbitrary workflow execution and file access under ComfyUI's
+  directories to anything that can reach the host. An unrecognized transport, a
+  bad port, or a non-loopback bind without the opt-in each fail at startup with
+  a message naming the variable, rather than falling back to stdio and leaving
+  nothing listening on the port you expected.
+  Every loopback bind also validates the `Host` and `Origin` headers, so a
+  web page cannot reach the listener through DNS rebinding.
 
 ### Changed
 
@@ -174,24 +266,9 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   same widening is still reachable through them; closing that needs a second
   `templates ls` call per search and is not done. Found by @skishore23 in #221.
 
-- **A Streamable HTTP transport, off by default.** `comfy-mcp` has only ever
-  served stdio, which requires each client to spawn its own copy — so a server
-  already running next to ComfyUI, in the same container or on another machine,
-  had nothing to connect to. Set `COMFY_MCP_TRANSPORT=http` (or
-  `streamable-http`) to serve Streamable HTTP instead, with `COMFY_MCP_HOST` and
-  `COMFY_MCP_PORT` for the listener (default `127.0.0.1:8765`, clear of
-  ComfyUI Desktop's 8000 and ComfyUI's 8188). It serves one session at a
-  time; a second client gets 503 until the first ends or idles out (10 min). Unset, everything behaves exactly as
-  before. **The bind is loopback by default and a non-loopback address is
-  refused** unless `COMFY_MCP_ALLOW_REMOTE_BIND=1` is also set: this server has
-  no authentication and neither does the ComfyUI it drives, so binding it wide
-  publishes arbitrary workflow execution and file access under ComfyUI's
-  directories to anything that can reach the host. An unrecognized transport, a
-  bad port, or a non-loopback bind without the opt-in each fail at startup with
-  a message naming the variable, rather than falling back to stdio and leaving
-  nothing listening on the port you expected.
-  Every loopback bind also validates the `Host` and `Origin` headers, so a
-  web page cannot reach the listener through DNS rebinding.
+- **A `COMFYUI_URL` carrying a user name or password is refused with a
+  redacted error** instead of quietly sending every request to
+  that host without them. **Behaviour change:** such a URL used to be accepted.
 
 - **The "upgrade comfy-cli" messages work again on comfy-cli 1.25.0 and newer.**
   From 1.25.0 comfy-cli reports an unknown verb or option as a `usage_error`

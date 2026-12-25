@@ -208,6 +208,11 @@ the rename is **not** something `pip install .` finishes on its own, because `co
 All three clients speak the same MCP stdio contract: run the `comfy-mcp` command as a
 server. Pick your client.
 
+> **Client only takes a URL?** Some clients (AnythingLLM, for one) connect to an MCP server
+> over HTTP instead of launching it. `comfy-mcp` serves Streamable HTTP too: see
+> [Serving over HTTP instead of stdio](#serving-over-http-instead-of-stdio), which includes a
+> Windows PowerShell start command and an AnythingLLM config entry.
+
 > The **server key** (`comfy-mcp` in every snippet below) is just the label your client files
 > these tools under — it is yours to choose, and the `"command"` (`comfy-mcp`) is the only part
 > that has to match the installed console script. Earlier versions of this README used
@@ -456,7 +461,7 @@ full cloud tool list, and the slash-command/prompt tables live.
 
 <a id="optional-environment-variables"></a>
 <details>
-<summary><strong>Optional environment variables</strong> (<code>COMFY_BIN</code>, <code>COMFY_API_KEY</code>, <code>COMFYUI_URL</code>, <code>COMFY_MCP_REMOTE_SHARED_MODELS</code>, <code>COMFY_LOCAL_URL</code>, <code>COMFY_T2I_TEMPLATE</code>; plus <code>COMFY_USER_AGENT</code>, which the server sets itself)</summary>
+<summary><strong>Optional environment variables</strong> (<code>COMFY_BIN</code>, <code>COMFY_API_KEY</code>, <code>COMFYUI_URL</code>, <code>COMFY_MCP_REMOTE_SHARED_MODELS</code>, <code>COMFY_LOCAL_URL</code>, <code>COMFY_T2I_TEMPLATE</code>; plus <code>COMFY_USER_AGENT</code> and <code>COMFY_MCP_CLIENT</code>, which the server sets itself)</summary>
 
 <br>
 
@@ -518,6 +523,12 @@ full cloud tool list, and the slash-command/prompt tables live.
   your prompts, workflows, or outputs travels with it, and comfy-cli's own telemetry stays subject
   to comfy-cli's consent settings (`comfy tracking disable`, or the `DO_NOT_TRACK` /
   `COMFY_NO_TELEMETRY` environment variables, both of which this server passes straight through).
+- **`COMFY_MCP_CLIENT` (set by the server — not yours to configure).** The name your assistant
+  gives itself when it connects (`clientInfo.name`, e.g. `claude-ai` or `cursor-vscode`), passed to
+  each comfy-cli call so usage can be counted per assistant. It is lowercased and limited to a short
+  plain name; a name that looks like a URL is dropped, and an inherited value is removed when the
+  assistant sent no name. Like `COMFY_USER_AGENT`, it carries no prompt, workflow or output content
+  and stays subject to comfy-cli's consent settings.
 - **`COMFY_T2I_TEMPLATE` / `COMFY_T2I_PROMPT_SLOT` / `COMFY_T2I_CHECKPOINT_SLOT` (optional — retarget
   `generate_image`).** `generate_image(prompt)` runs the gallery's `default` template (ComfyUI's own
   basic SD1.5 text-to-image graph), filling its positive-prompt slot `6.text` and, when you pass
@@ -1319,6 +1330,57 @@ and `COMFY_MCP_ASSUME_CONSENT` pre-answers those prompts for every client that
 reaches the listener, so the server prints a warning on stderr when both are set.
 On a machine other people can log in to, keep `COMFY_MCP_ASSUME_CONSENT` unset or
 stay on stdio.
+
+### Windows, and a client that takes a URL
+
+In PowerShell, with `comfy` and `comfy-mcp` on `PATH` (or `COMFY_BIN` set to the full path of
+`comfy.exe`), start the server and leave the window open:
+
+```powershell
+$env:COMFY_MCP_TRANSPORT = 'http'
+comfy-mcp
+```
+
+Then point the client at `http://127.0.0.1:8765/mcp` as a **Streamable HTTP** server. In
+AnythingLLM that is an entry in `anythingllm_mcp_servers.json` with `"type": "streamable"`
+(leaving `type` out makes AnythingLLM try legacy SSE, which this server does not speak):
+
+```json
+{
+  "mcpServers": {
+    "comfy-mcp": {
+      "type": "streamable",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+If the client itself runs in a container (AnythingLLM's Docker image, say), `127.0.0.1`
+there is the container, not your machine. `http://host.docker.internal:8765/mcp` does not
+work against the default bind either: a loopback listener only answers requests addressed to a
+loopback name (DNS-rebinding protection), so it refuses that hostname with `421 Invalid Host
+header`. Two routes work:
+
+- **Run the client outside the container** (AnythingLLM Desktop, for one) and keep the
+  loopback bind. This is the safer choice.
+- **Bind to the address the container reaches the host on** (Linux). **Prerequisite:** every
+  container on that bridge, and anything else that can route to that address, can then reach
+  a server with **no authentication** and no Host check. Do this only behind a firewall rule
+  that admits the client container alone to that port; an empty host today is not a control. A proxy
+  that authenticates only helps if comfy-mcp itself stays on loopback and the proxy is what
+  listens on the bridge; otherwise the server stays reachable around it. The bridge address is in
+  `docker network inspect bridge` (usually `172.17.0.1`):
+
+  ```bash
+  COMFY_MCP_TRANSPORT=http COMFY_MCP_HOST=172.17.0.1 COMFY_MCP_ALLOW_REMOTE_BIND=1 comfy-mcp
+  ```
+
+  Start the client container with `--add-host=host.docker.internal:172.17.0.1` (the same
+  address you bound; `host-gateway` can resolve to a different one) and give it
+  `http://host.docker.internal:8765/mcp`.
+
+A server running *inside* a container is the next section.
 
 ### Inside a Docker container
 

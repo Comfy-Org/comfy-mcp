@@ -68,6 +68,23 @@ _UI_PROTOCOL_VERSION = "2026-01-26"
 # reports as `serverInfo.version`.
 _APP_INFO = {"name": "comfy-mcp-output-viewer", "version": cli._version()}
 
+# The ``structuredContent`` key the result tools carry their file manifest under,
+# and the key the viewer reads. ONE constant for both sides: the viewer used to
+# read ``files`` while ``fetch_outputs`` emits ``media``, so that branch was dead
+# and inline audio was dropped silently. ``server`` imports this for
+# the payload it builds; the viewer test pins the two to each other.
+MEDIA_MANIFEST_KEY = "media"
+
+# The shared output-viewer contract (``docs/research/mcp-apps-output-viewer-contract.md``,
+# version 1) that both this server and the cloud server's viewer read. A result
+# opts in with ``contract_version: 1`` plus an ``items`` array; the viewer then
+# renders ``items`` and ignores the legacy manifest. The ``media`` manifest stays
+# beside it because agents read its on-disk paths. ``server`` imports these for
+# the payload it builds and the viewer embeds them, so the two cannot drift.
+CONTRACT_VERSION_KEY = "contract_version"
+CONTRACT_VERSION = 1
+ITEMS_KEY = "items"
+
 # The self-contained document. It speaks the ext-apps postMessage bridge:
 # announces `ui/initialize` at the protocol version above, then sends
 # `ui/notifications/initialized` only once the id-matched response arrives;
@@ -79,13 +96,17 @@ _APP_INFO = {"name": "comfy-mcp-output-viewer", "version": cli._version()}
 # fetches, and never touches `innerHTML` — DOM text goes through `textContent`
 # and media through `data:` URLs, so the default CSP is all it needs.
 #
-# Rendering model: a `content[]` block of `type: "image"` carries base64 the
-# host already delivered (what `fetch_outputs(inline_images=True)` and
-# `preview_media` produce today), rendered as a `data:` URL. Once structured
-# file records land, a `structuredContent.files[]` entry
-# `{name, path, media_type, bytes, data_url?}` renders its `data_url` only when
-# it is a `data:` URL, with the path and size shown as text; a record with no
-# inlinable bytes shows the on-disk path and says the file was not inlined.
+# Rendering model: a result that opts into the shared contract
+# (`contract_version: 1` plus an `items` array, which `fetch_outputs` sends) is
+# drawn from `items` alone; see `renderItems`. Any other contract version shows
+# text only. Without the opt-in (`preview_media`), the legacy model applies:
+# a `content[]` block of `type: "image"` or `type: "audio"`
+# carries base64 the host already delivered (what
+# `fetch_outputs(inline_images=True)` and `preview_media` produce), rendered as a
+# `data:` URL in an <img> / <audio>. The `structuredContent` manifest
+# (MEDIA_MANIFEST_KEY: `{path, media_type, bytes, inline}` per file) adds a
+# path-and-size row for every file that was NOT inlined (a video, or one past
+# the inline budget); an inlined file is already shown from its content block.
 OUTPUT_VIEWER_HTML = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -117,6 +138,10 @@ OUTPUT_VIEWER_HTML = f"""<!doctype html>
   "use strict";
   var PROTOCOL_VERSION = {_UI_PROTOCOL_VERSION!r};
   var APP_INFO = {json.dumps(_APP_INFO)};
+  var MEDIA_MANIFEST_KEY = {json.dumps(MEDIA_MANIFEST_KEY)};
+  var CONTRACT_VERSION_KEY = {json.dumps(CONTRACT_VERSION_KEY)};
+  var CONTRACT_VERSION = {CONTRACT_VERSION};
+  var ITEMS_KEY = {json.dumps(ITEMS_KEY)};
   var root = document.getElementById("root");
   var reqId = 0;
   var initialized = false;
@@ -172,12 +197,16 @@ OUTPUT_VIEWER_HTML = f"""<!doctype html>
     return typeof value === "string" && value.indexOf("data:") === 0;
   }}
 
-  // Build a `data:` URL from an image `content[]` block. The host delivers the
-  // base64 the tool already produced; mirror it back into an <img>.
-  function imageDataUrl(block) {{
+  // Default MIME per inline `content[]` block type. MCP carries images and
+  // audio as content blocks; there is no video block type.
+  var BLOCK_MIME = {{ image: "image/png", audio: "audio/wav" }};
+
+  // Build a `data:` URL from an image/audio `content[]` block. The host
+  // delivers the base64 the tool already produced; mirror it back into media.
+  function blockDataUrl(block) {{
     if (!block || isDataUrl(block.data)) {{ return block ? block.data : null; }}
     if (typeof block.data !== "string") {{ return null; }}
-    var mime = block.mimeType || "image/png";
+    var mime = block.mimeType || BLOCK_MIME[block.type];
     return "data:" + mime + ";base64," + block.data;
   }}
 
@@ -196,10 +225,11 @@ OUTPUT_VIEWER_HTML = f"""<!doctype html>
     return true;
   }}
 
-  function renderImageBlock(block) {{
+  function renderContentBlock(block) {{
     var item = document.createElement("div");
     item.className = "item";
-    if (!renderMedia(item, block.mimeType || "image/png", imageDataUrl(block))) {{
+    var mime = block.mimeType || BLOCK_MIME[block.type];
+    if (!renderMedia(item, mime, blockDataUrl(block))) {{
       return false;
     }}
     root.appendChild(item);
@@ -209,15 +239,10 @@ OUTPUT_VIEWER_HTML = f"""<!doctype html>
   function renderFileRecord(file) {{
     var item = document.createElement("div");
     item.className = "item";
-    var shown = file && isDataUrl(file.data_url)
-      ? renderMedia(item, file.media_type, file.data_url)
-      : false;
-    if (!shown) {{
-      addText(item, "empty", "File on disk — not inlined.");
-    }}
+    addText(item, "empty", "File on disk — not inlined.");
     var meta = [];
-    if (file && file.name) {{ meta.push(String(file.name)); }}
     if (file && file.path) {{ meta.push(String(file.path)); }}
+    if (file && file.media_type) {{ meta.push(String(file.media_type)); }}
     if (file && typeof file.bytes === "number") {{
       meta.push(file.bytes + " bytes");
     }}
@@ -225,22 +250,118 @@ OUTPUT_VIEWER_HTML = f"""<!doctype html>
     root.appendChild(item);
   }}
 
-  function render(result) {{
-    clear();
-    var rendered = 0;
-    var content = (result && result.content) || [];
+  // One `items` entry that is not shown as media: filename, type and size.
+  function renderItemRow(entry) {{
+    var item = document.createElement("div");
+    item.className = "item";
+    addText(item, "empty", "File on disk — not inlined.");
+    var meta = [];
+    if (entry && entry.filename) {{ meta.push(String(entry.filename)); }}
+    if (entry && entry.mime_type) {{ meta.push(String(entry.mime_type)); }}
+    if (entry && typeof entry.size_bytes === "number") {{
+      meta.push(entry.size_bytes + " bytes");
+    }}
+    if (meta.length) {{ addText(item, "meta", meta.join(" \u00b7 ")); }}
+    root.appendChild(item);
+  }}
+
+  // Shared contract, version 1: walk `items` in order. An item flagged
+  // `image_block` takes the next image `content[]` block and one flagged
+  // `audio_block` the next audio block; every other item takes none, so a
+  // video or an over-budget file cannot shift a block onto the wrong card. If
+  // the flag count and the block count differ, pair nothing (text only).
+  function renderItems(entries, content) {{
+    var blocks = {{ image: [], audio: [] }};
+    var wanted = {{ image: 0, audio: 0 }};
     var i;
     for (i = 0; i < content.length; i++) {{
-      if (content[i] && content[i].type === "image" &&
-          renderImageBlock(content[i])) {{
+      if (content[i] && blocks.hasOwnProperty(content[i].type)) {{
+        blocks[content[i].type].push(content[i]);
+      }}
+    }}
+    for (i = 0; i < entries.length; i++) {{
+      if (entries[i] && entries[i].image_block === true) {{ wanted.image++; }}
+      else if (entries[i] && entries[i].audio_block === true) {{ wanted.audio++; }}
+    }}
+    if (wanted.image !== blocks.image.length || wanted.audio !== blocks.audio.length) {{
+      return 0;
+    }}
+    var next = {{ image: 0, audio: 0 }};
+    var rendered = 0;
+    for (i = 0; i < entries.length; i++) {{
+      var entry = entries[i];
+      if (!entry || typeof entry !== "object") {{ continue; }}
+      var type = entry.image_block === true ? "image"
+        : entry.audio_block === true ? "audio" : null;
+      var shown = false;
+      if (type !== null) {{
+        var block = blocks[type][next[type]++];
+        // The block's media type must match the item's, and the item's kind
+        // (never the filename) picks the element.
+        if (entry.kind === type && block.mimeType === entry.mime_type) {{
+          var card = document.createElement("div");
+          card.className = "item";
+          if (renderMedia(card, type + "/", blockDataUrl(block))) {{
+            root.appendChild(card);
+            shown = true;
+          }}
+        }}
+      }}
+      if (!shown) {{ renderItemRow(entry); }}
+      rendered++;
+    }}
+    return rendered;
+  }}
+
+  // The contract's fallback: show the result's own `content[]` text (through
+  // `textContent`), never media, when the viewer cannot draw it.
+  function renderTextFallback(content, notice) {{
+    addText(root, "empty", notice);
+    for (var t = 0; t < content.length; t++) {{
+      if (content[t] && content[t].type === "text" &&
+          typeof content[t].text === "string") {{
+        addText(root, "meta", content[t].text);
+      }}
+    }}
+  }}
+
+  function render(result) {{
+    clear();
+    var content = (result && result.content) || [];
+    var structured = result && result.structuredContent;
+    var version = structured ? structured[CONTRACT_VERSION_KEY] : undefined;
+    if (result && result.isError === true) {{
+      renderTextFallback(content, "No inline preview available.");
+      reportSize();
+      return;
+    }}
+    if (typeof version === "number" && version !== CONTRACT_VERSION) {{
+      // A future contract version: draw no media from version-1 names.
+      renderTextFallback(content, "This result needs a newer viewer.");
+      reportSize();
+      return;
+    }}
+    if (version === CONTRACT_VERSION && Array.isArray(structured[ITEMS_KEY])) {{
+      if (!renderItems(structured[ITEMS_KEY], content)) {{
+        renderTextFallback(content, "No inline preview available.");
+      }}
+      reportSize();
+      return;
+    }}
+    var rendered = 0;
+    var i;
+    for (i = 0; i < content.length; i++) {{
+      if (content[i] && BLOCK_MIME.hasOwnProperty(content[i].type) &&
+          renderContentBlock(content[i])) {{
         rendered++;
       }}
     }}
-    var structured = result && result.structuredContent;
-    var files = structured && structured.files;
-    if (Array.isArray(files)) {{
-      for (i = 0; i < files.length; i++) {{
-        renderFileRecord(files[i]);
+    var media = structured && structured[MEDIA_MANIFEST_KEY];
+    if (Array.isArray(media)) {{
+      for (i = 0; i < media.length; i++) {{
+        // An inlined file was already rendered from its content block.
+        if (!media[i] || media[i].inline === true) {{ continue; }}
+        renderFileRecord(media[i]);
         rendered++;
       }}
     }}
