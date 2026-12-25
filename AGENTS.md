@@ -70,10 +70,8 @@ by walking up from its own process cwd, assuming a persistent shell session an M
 arbitrary per-call cwd can't provide, so this server passes `cwd=` on its own spawns instead
 — the `status`/`init` verdicts stay entirely comfy-cli's own. `search_models`' retry is the
 same kind: a `comfy models` predating `--host` gets the configured target through comfy-cli's
-own `COMFY_LOCAL_URL`, set in that child's env only (`_run_comfy(local_url=…)`). The
-saved-workflow tools (`list_saved_workflows`, `get_saved_workflow`) use the same route on
-their first call, because `comfy workflow` has no `--host`/`--port`; a host that cannot
-ride in a URL is refused rather than answered from this machine's library.
+own `COMFY_LOCAL_URL`, set in that child's env only (`_run_comfy(local_url=…)`). The saved-workflow
+tools take the same route (`comfy workflow` has no `--host`); a host no URL can carry is refused.
 
 The second MCP-surface capability is the startup **machine snapshot**
 (`_machine_snapshot_block`): comfy-cli's own `hardware` payload, quoted verbatim into the
