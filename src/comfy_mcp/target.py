@@ -20,6 +20,7 @@ public name in this module.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -571,6 +572,32 @@ def _format_target_endpoint(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
+def _host_fits_local_url(host: str) -> bool:
+    """Can ``host`` ride inside a ``COMFY_LOCAL_URL`` that comfy-cli will parse?
+
+    comfy-cli IGNORES a ``COMFY_LOCAL_URL`` it cannot parse (a stderr warning,
+    then its 127.0.0.1:8188 default), so handing it an empty host, or one with
+    whitespace or URL-special characters, would silently answer for THIS
+    machine instead of the configured target. Callers refuse such a host rather
+    than forward it.
+    """
+    if not host or any(
+        c.isspace() or not c.isprintable() or c in "/@?#[]\\" for c in host
+    ):
+        return False
+    # A colon means an IPv6 literal, which `_format_target_endpoint` brackets.
+    # Anything else (`gpu:8189`) would become `http://[gpu:8189]:8188`, a URL
+    # comfy-cli cannot parse, so it would fall back to THIS machine. A zone id
+    # (`%eth0`) is refused too: it needs `%25` escaping inside a URL.
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        return "%" not in host
+    return True
+
+
 def _malformed_target_note(exc: ComfyCliError) -> dict[str, str]:
     """The error-shaped remote-target block for a malformed ``COMFYUI_URL``/``_HOST``.
 
@@ -589,7 +616,8 @@ def _malformed_target_note(exc: ComfyCliError) -> dict[str, str]:
             "COMFYUI_URL/COMFYUI_HOST is set but malformed, so no remote is "
             "resolved; the submit/poll tools (run_workflow, generate_image, "
             "run_template, the jobs/queue tools, upload_file and search_models) "
-            "will raise this same error until it is fixed."
+            "and the saved-workflow tools (list_saved_workflows, "
+            "get_saved_workflow) will raise this same error until it is fixed."
         ),
     }
 
