@@ -122,8 +122,8 @@ registry slugs, refusing a URL, since the prompt promises a REGISTRY pack.
 `restart_comfyui`'s kill gate is STATE-scoped instead, firing mid-sequence once a launch
 loses the port. Mirror the engine's contract per tool; never generalize one gate to another.
 
-Local differentiators: discovery (`nodes`, `search_models`) reads the **live install**, custom nodes
-included (`nodes` can take a saved `object_info`); `preview_media` returns comfy-cli's PNG inline.
+Discovery reads the explicit or discovered Desktop **loopback** install (including custom nodes); non-loopback targets keep comfy-cli's local catalog and are not fetched.
+`nodes` and `validate_workflow` also accept a saved `object_info` catalog. `search_models` reads the target's model files; `preview_media` returns comfy-cli's PNG inline.
 
 ## Module layout
 
