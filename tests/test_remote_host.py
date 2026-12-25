@@ -2628,3 +2628,66 @@ def test_switch_comfyui_version_still_runs_locally_without_a_target(
 
     assert calls[0]["cmd"][4:] == ["update", "comfy", "--version", "0.24.0"]
     assert result["switched_to"] == "0.24.0"
+
+
+# --- launch_comfyui / restart_comfyui refuse a set COMFY_LOCAL_URL -----------
+#
+# COMFY_LOCAL_URL steers comfy-cli's run tools, but `comfy launch` never reads
+# it, so a launch or restart here may start a server the runs never reach. Same
+# rule as install_node / update_comfyui / install_comfyui: presence only, never
+# parsed or echoed, no loopback carve-out.
+
+
+@pytest.mark.parametrize(
+    "value", ["http://gpu.example:8188/?token=s3cret", "http://127.0.0.1:8189"]
+)
+def test_launch_refuses_a_set_comfy_local_url(patched_run, monkeypatch, value):
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", value)
+    calls = patched_run(envelope(data={"pid": 42}))
+
+    result = _launch()
+
+    assert result["ok"] is False
+    assert result["launched"] is False
+    assert result["reason"] == "remote_target_configured"
+    assert result["remote_target"] == {
+        "host": None,
+        "port": None,
+        "source": "COMFY_LOCAL_URL",
+    }
+    message = result["message"]
+    assert "COMFY_LOCAL_URL" in message
+    assert "No local process was spawned" in message
+    assert "gpu.example" not in message and "s3cret" not in message
+    assert "8189" not in message
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "value", ["http://gpu.example:8188/?token=s3cret", "http://127.0.0.1:8189"]
+)
+def test_restart_comfyui_refuses_a_set_comfy_local_url(patched_run, monkeypatch, value):
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", value)
+    calls = patched_run(envelope(data={"pid": 99, "port": 8188}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _restart()
+
+    message = str(excinfo.value)
+    assert "LOCAL-ONLY" in message
+    assert "COMFY_LOCAL_URL" in message
+    assert "gpu.example" not in message and "s3cret" not in message
+    assert calls == []  # before the stop: a killed server is not undoable
+
+
+def test_launch_and_restart_guards_ignore_an_empty_comfy_local_url(monkeypatch):
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", "  ")
+
+    assert target._local_launch_refusal_for_remote_target() is None
+    assert target._reject_remote_restart() is None
