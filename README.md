@@ -1415,6 +1415,11 @@ rather than fails. The e2e tests are deselected by default from plain `pytest`
 runs, so it's safe to run anywhere — and the `pytest` gate stays green on CI
 runners that have neither.
 
+## Optional inline media acceleration
+
+An [opt-in Rust encoder](native/media/README.md) is available for large inline
+images and audio. The standard installation continues to use Python.
+
 ## Contributing
 
 Contributions are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for dev
