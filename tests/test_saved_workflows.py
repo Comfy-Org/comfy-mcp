@@ -17,6 +17,7 @@ instead. These lock in:
 
 from __future__ import annotations
 
+import ntpath
 import os
 
 import pytest
@@ -309,3 +310,38 @@ def test_list_offset_on_old_comfy_cli_names_the_upgrade(patched_run):
 
     with pytest.raises(errors.ComfyCliError, match="1.24.0"):
         server.list_saved_workflows(offset=20)
+
+
+@pytest.mark.parametrize("out_path", ["flux.json/", "out/", "~/", "dir" + os.sep])
+def test_get_rejects_directory_shaped_out_path(patched_run, out_path):
+    """comfy-cli writes `Path(out)`, dropping the slash, so the returned string
+    would not name the file that was written."""
+    calls = patched_run(envelope(data={"bytes": 1}))
+
+    with pytest.raises(errors.ComfyCliError, match="separator"):
+        server.get_saved_workflow("flux.json", out_path)
+    assert calls == []
+
+
+@pytest.mark.parametrize("out_path", ["D:flux.json", "D:sub/flux.json"])
+def test_get_rejects_drive_relative_out_path(monkeypatch, patched_run, out_path):
+    """`D:flux.json` is not anchored by a join on Windows. ntpath's splitdrive
+    stands in for it so the check is exercised on every OS."""
+    monkeypatch.setattr(os.path, "splitdrive", ntpath.splitdrive)
+    calls = patched_run(envelope(data={"bytes": 1}))
+
+    with pytest.raises(errors.ComfyCliError, match="drive"):
+        server.get_saved_workflow("flux.json", out_path)
+    assert calls == []
+
+
+@pytest.mark.parametrize("out_path", ["D:/flux.json", "D:" + os.sep + "flux.json"])
+def test_get_accepts_drive_absolute_out_path(monkeypatch, patched_run, out_path):
+    monkeypatch.setattr(os.path, "splitdrive", ntpath.splitdrive)
+    monkeypatch.setattr(os.path, "join", lambda base, p: p)
+    calls = patched_run(envelope(data={"bytes": 1}))
+
+    result = server.get_saved_workflow("flux.json", out_path)
+
+    assert result["path"] == out_path
+    assert calls[0]["cmd"][-1] == out_path

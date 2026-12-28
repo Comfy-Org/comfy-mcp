@@ -15638,7 +15638,26 @@ def get_saved_workflow(workflow_id: str, out_path: str) -> Any:
     # that same string, so the returned `path` is the file actually written.
     # Joined, never normalized: `abspath` would collapse `link/..` as text before
     # the filesystem follows `link`. Same shape as `fetch_template`.
-    path = os.path.join(_project_root() or os.getcwd(), _expand_home(out_path))
+    dest = _expand_home(out_path)
+    seps = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    # comfy-cli writes `Path(out)`, which drops a trailing separator, so the
+    # returned string would not name the file; a directory-shaped value is a
+    # caller mistake either way.
+    if dest.endswith(seps):
+        raise errors.ComfyCliError(
+            f"invalid out_path: {out_path!r} ends with a path separator; give a "
+            "file name."
+        )
+    # A drive-relative path (`D:flux.json`) is not anchored by a join: on Windows
+    # it keeps its own drive's current directory, so the returned `path` would
+    # not be under the project root. Refuse it rather than guess. No-op on POSIX.
+    drive, rest = os.path.splitdrive(dest)
+    if drive and not rest.startswith(seps):
+        raise errors.ComfyCliError(
+            f"invalid out_path: {out_path!r} is relative to a drive's current "
+            "directory; use a full path (e.g. 'D:/flux.json') or a plain relative name."
+        )
+    path = os.path.join(_project_root() or os.getcwd(), dest)
     argv._guard_arg_len("out_path", path)
     data = _run_comfy(
         "workflow",

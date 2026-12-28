@@ -21,7 +21,7 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   a URL is refused rather than answered from this machine's library.
   `get_saved_workflow` returns the path comfy-cli actually wrote (anchored to
   comfy-cli's working directory, `~` expanded, no normalization) and rejects an
-  empty `out_path`.
+  empty, separator-terminated or (on Windows) drive-relative `out_path`.
 
 ### Fixed
 
