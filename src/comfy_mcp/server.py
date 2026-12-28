@@ -11664,8 +11664,7 @@ def search_templates(
 ) -> Any:
     """Search the built-in ComfyUI workflow-template gallery.
 
-    Wraps ``comfy templates ls`` (~558 rows, narrows/pages it). Returns
-    ``{"total", "shown", "offset", "rows"}`` — rows projected to
+    Wraps ``comfy templates ls`` (narrows/pages it). Returns ``{"total", "shown", "offset", "rows"}`` — rows projected to
     ``name/title/description/output_type/tags/category_title`` plus a derived
     ``api`` boolean. ``API`` in ``tags`` means paid hosted — it spends the
     signed-in account's credits, so ``run_template`` fails it CLOSED unless
@@ -11861,11 +11860,34 @@ def search_templates(
         )
     if unmatched:
         result["unmatched_query_words"] = unmatched
-        result["hint"] = (
-            f"No template matched every word. These matched nothing in the gallery: "
-            f"{', '.join(unmatched)}. Drop or reword them and search again — all "
-            "query words must match, so each extra word only narrows the result."
-        )
+        # `tag`/`type`/`model`/`provider` filter inside comfy-cli, so `rows` was
+        # already narrowed when the vocabulary was read. With any of them set,
+        # "matched nothing in the gallery" is false: `kontext` + `type=video`
+        # named `kontext` dead while it matched 4 image templates. Scope the
+        # claim to what was actually searched.
+        active = [
+            f"{name}={json.dumps(value)}"
+            for name, value in (
+                ("tag", tag),
+                ("type", type),
+                ("model", model),
+                ("provider", provider),
+            )
+            if value
+        ]
+        if active:
+            result["hint"] = (
+                "No template matched every word. These matched nothing among "
+                f"templates with {', '.join(active)}: {', '.join(unmatched)}. They "
+                "may match without that filter; drop or loosen the filter, or "
+                "reword the words, and search again."
+            )
+        else:
+            result["hint"] = (
+                f"No template matched every word. These matched nothing in the gallery: "
+                f"{', '.join(unmatched)}. Drop or reword them and search again — all "
+                "query words must match, so each extra word only narrows the result."
+            )
     if runnable_only:
         return target._annotate_comfy_target(result, target._TEMPLATE_TARGET_NOTE)
     return result
