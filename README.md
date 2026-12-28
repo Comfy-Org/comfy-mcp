@@ -867,13 +867,11 @@ machine's catalog as the remote's.
   never submitted). `run_workflow(wait=True)` / `job(action="status")` return those same URLs if you
   would rather hand them off than copy bytes.
 - **Discovery / validation** (`nodes`, `validate_workflow`, and the
-  `local_check` block on `fetch_template` / `get_template`) — their comfy-cli verbs *do* accept
-  `--host`/`--port`, but this version forwards only to the submit/poll tools, so they still
-  describe the **local** install by default. `nodes` and `validate_workflow` can instead read a
-  saved catalog through `object_info_path`; this is an offline snapshot override, not a remote
-  fetch. The template `local_check` remains local-only. A workflow or template can still pass a
-  local check and fail on a remote whose node set differs, so validate against a local ComfyUI or
-  saved catalog matching the remote's.
+  `local_check` block on `fetch_template` / `get_template`) follow the same target as the
+  submit/poll tools, so a check reads the node set of the server the run lands on. (The
+  `local_check` name predates this; it describes the configured target.) `nodes` and
+  `validate_workflow` can instead read a saved catalog through `object_info_path`; an explicit
+  catalog wins over the target.
 - The remote ComfyUI must be reachable and **unauthenticated** on that network (the private network
   is the boundary); the server does not authenticate to it. `server_info` does not live-probe the
   remote — reachability surfaces on the first run/job call.

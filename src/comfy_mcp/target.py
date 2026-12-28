@@ -138,6 +138,20 @@ _REMOTE_SHARED_MODELS_TRUE = frozenset({"1", "true", "yes", "on"})
 # ``_comfy_run_takes_allow_spend`` shape) is the fix if that ever stops being
 # hypothetical — for ALL THREE verbs, not just this one.
 #
+# ``validate`` and ``nodes`` are here for the same reason as ``models``: a CHECK
+# must read the server the RUN lands on. Unforwarded, ``validate_workflow``, the
+# template ``local_check`` and every ``nodes`` action read 127.0.0.1:8188 (or
+# Comfy Desktop's port) while ``run_workflow`` submitted to ``COMFYUI_URL`` — so a
+# node class present only on the remote was reported missing, and one present only
+# here was reported fine and then failed the run. Both verbs carry ``--host`` /
+# ``--port`` at ``_MIN_COMFY_CLI`` (1.14.0): ``validate`` and every ``nodes``
+# subcommand this server calls (``ls`` / ``show`` / ``search`` / ``upstream`` /
+# ``downstream`` / ``path`` / ``types`` / ``categories``), so no version probe is
+# needed. ``nodes refresh`` has no such options at that floor, and nothing here
+# calls it. A saved catalog (``object_info_path`` -> ``--input``) still wins:
+# comfy-cli's loader reads an explicit dump before any host, so the forwarded
+# flags are inert on that path.
+#
 # Deliberately NOT forwarded:
 #   * ``env`` / ``download`` / ``templates`` /
 #     ``generate`` / the lifecycle verbs take NO ``--host`` / ``--port`` at all,
@@ -146,15 +160,10 @@ _REMOTE_SHARED_MODELS_TRUE = frozenset({"1", "true", "yes", "on"})
 #     files, because it resolves the ``prompt_id`` from the state file this
 #     machine wrote at submit (which records absolute ``/view`` URLs on the
 #     remote) instead of asking a server — see ``fetch_outputs``.
-#   * ``nodes`` / ``validate`` DO accept ``--host`` / ``--port`` in current
-#     comfy-cli, but remoting live discovery/validation is out of scope here;
-#     forwarding them is a clean follow-up. Their local answers are advisory —
-#     ``run_workflow`` and ``run_template`` already submit to a remote whose node
-#     set a local check cannot see.
 # Forwarding is a no-op for the local default regardless, so unconfigured
 # behavior is unchanged for every tool.
 _TARGET_AWARE_SUBCOMMANDS = frozenset(
-    {"run", "run-template", "jobs", "upload", "models"}
+    {"run", "run-template", "jobs", "upload", "models", "validate", "nodes"}
 )
 
 
@@ -637,7 +646,8 @@ def _with_target(args: tuple[str, ...]) -> tuple[str, ...]:
     """Append ``--host`` / ``--port`` to a target-aware subcommand, if configured.
 
     The flags are injected into the SUBCOMMAND args (after the ``run`` /
-    ``run-template`` / ``jobs`` / ``upload`` / ``models`` verb), never into the global
+    ``run-template`` / ``jobs`` / ``upload`` / ``models`` / ``validate`` /
+    ``nodes`` verb), never into the global
     ``--json`` / ``--where`` prefix, since ``--host`` / ``--port`` are
     subcommand options. A no-op for the local default (:func:`_forward_target`
     is None — note that is the FORWARDING resolver, which includes Comfy

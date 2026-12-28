@@ -11,6 +11,14 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- **`validate_workflow`, `nodes` and the template `local_check` now check the
+  configured remote (`COMFYUI_URL` / `COMFYUI_HOST`), not this machine.** Runs
+  already went to the remote, so a node class installed only there was reported
+  missing, and one installed only here passed the check and then failed the
+  run. `--host` / `--port` are forwarded the same way as for `run`; comfy-cli
+  1.14.0 accepts them on both verbs. A saved catalog (`object_info_path`) still
+  wins. With no remote configured nothing changes.
+
 - **`launch_comfyui` and `restart_comfyui` refuse when `COMFY_LOCAL_URL` is
   set, like `install_node`, `update_comfyui` and `install_comfyui` already do.**
   That variable points the run tools at another ComfyUI, but `comfy launch`
