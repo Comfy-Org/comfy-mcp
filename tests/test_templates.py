@@ -1192,6 +1192,23 @@ def test_search_templates_rejects_mid_word_fragments(monkeypatch):
     assert "ext" in result["hint"]
 
 
+def test_search_templates_filtered_miss_does_not_blame_the_word(monkeypatch):
+    """`kontext` + `type=video` must not say `kontext` matched nothing in the gallery.
+
+    comfy-cli applies `type` before the rows reach the word check, so the
+    vocabulary is the filtered subset. The word exists in the gallery; the
+    filter removed its rows. The hint names the filter instead.
+    """
+    _patch_ls(monkeypatch, [r for r in _QA_ROWS if r["output_type"] == "video"])
+
+    result = server.search_templates("flux2", type="video")
+
+    assert result["total"] == 0
+    assert result["unmatched_query_words"] == ["flux2"]
+    assert "in the gallery" not in result["hint"]
+    assert 'type="video"' in result["hint"]
+
+
 def test_search_templates_phrase_beats_all_words(monkeypatch):
     """A query that matches as a phrase is not diluted by the all-words fallback."""
     _patch_ls(monkeypatch, _QA_ROWS)
