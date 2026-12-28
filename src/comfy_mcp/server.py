@@ -11664,8 +11664,7 @@ def search_templates(
 ) -> Any:
     """Search the built-in ComfyUI workflow-template gallery.
 
-    Wraps ``comfy templates ls`` (the whole gallery, several hundred rows;
-    narrows/pages it). Returns ``{"total", "shown", "offset", "rows"}`` — rows projected to
+    Wraps ``comfy templates ls`` (narrows/pages it). Returns ``{"total", "shown", "offset", "rows"}`` — rows projected to
     ``name/title/description/output_type/tags/category_title`` plus a derived
     ``api`` boolean. ``API`` in ``tags`` means paid hosted — it spends the
     signed-in account's credits, so ``run_template`` fails it CLOSED unless
