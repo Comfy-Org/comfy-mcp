@@ -178,7 +178,12 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # does not stop a local ComfyUI and only then learn the switch cannot run (and
 # `launch_comfyui` refuses a `COMFYUI_URL` / `COMFYUI_HOST` remote too; a
 # `COMFY_LOCAL_URL` alone sets no remote, so it refuses nothing). It measures 17,322.
-_BUDGET_TOKENS = 17_330
+#
+# 17,330 -> 17,400 for `search_models(source=...)`: an agent can now find a public
+# model by style on Civitai / Hugging Face and install it with `download_model`.
+# The docstring is the only place a client learns the mode, the `download_url`
+# handoff and what `needs_token` means. It measures 17,391.
+_BUDGET_TOKENS = 17_400
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

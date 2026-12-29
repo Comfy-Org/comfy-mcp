@@ -84,7 +84,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 from urllib.parse import urlparse
 
 import anyio.to_thread
@@ -13517,10 +13517,19 @@ _MIN_MODELS_TOKEN_SEARCH_COMFY_CLI_STR = "1.16.0"
         readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
-        openWorldHint=False,
+        # True since `source`: an external search reads civitai.com /
+        # huggingface.co. The default (installed) mode is still local-only.
+        openWorldHint=True,
     )
 )
-def search_models(query: str = "", folder: str = "") -> Any:
+def search_models(
+    query: str = "",
+    folder: str = "",
+    source: Literal["installed", "civitai", "hf", "external"] = "installed",
+    base: str = "",
+    model_type: str = "",
+    check_access: bool = False,
+) -> Any:
     """Search / list model files available to the targeted ComfyUI install.
 
     FOLLOWS ``COMFYUI_URL`` / ``COMFYUI_HOST`` like ``run`` / ``jobs`` — reads
@@ -13548,7 +13557,19 @@ def search_models(query: str = "", folder: str = "") -> Any:
     multi-GB download), or (b) genuinely not downloaded — use
     ``download_model``, which refuses on a remote target rather than write to
     a disk it can't read.
+
+    ``source`` civitai / hf / external (both) searches public models by
+    ``query`` (opt. ``base`` e.g. sdxl, ``model_type`` e.g. lora); rows carry
+    ``download_url`` for ``download_model``. ``check_access`` sets
+    ``needs_token`` (true: a site token is needed).
     """
+    if source != "installed":
+        return _search_models_external(query, source, base, model_type, check_access)
+    if base or model_type or check_access:
+        raise ComfyCliError(
+            "base, model_type and check_access apply only to an external search: "
+            'set source="civitai", "hf" or "external".'
+        )
     # The guards sit INSIDE their branch so an empty value keeps meaning "mode
     # not selected" (the precedence above) rather than becoming an error.
     if query:
@@ -13669,6 +13690,65 @@ def search_models(query: str = "", folder: str = "") -> Any:
             timeout=60.0,
             local_url=f"http://{target._format_target_endpoint(host, port)}",
         )
+
+
+_EXTERNAL_MODEL_SOURCES = frozenset({"civitai", "hf", "external"})
+
+
+def _search_models_external(
+    query: str, source: str, base: str, model_type: str, check_access: bool
+) -> Any:
+    """``search_models(source=...)``: public models via ``comfy models search --source``.
+
+    Not target-aware in substance (it reads the public sites, not an install), but
+    it rides the same verb, so ``_run_comfy`` may still forward ``--host``; comfy-cli
+    ignores it on this path. A comfy-cli without ``--source`` rejects the flag with
+    Click's usage dump, which is turned into an upgrade message rather than a
+    silent fallback to the installed search (that would answer a different question).
+    """
+    if source not in _EXTERNAL_MODEL_SOURCES:
+        raise ComfyCliError(
+            f"unknown source {source!r}: use installed, civitai, hf or external."
+        )
+    if not query.strip():
+        raise ComfyCliError(
+            f'source="{source}" needs a query naming a style or subject, '
+            'e.g. query="pixel art", model_type="lora".'
+        )
+    argv._reject_nul("query", query)
+    args: list[str] = ["models", "search", "--source", source, "--text", query]
+    for name, flag, value in (
+        ("base", "--base", base),
+        ("model_type", "--type", model_type),
+    ):
+        if value:
+            argv._reject_option_like(
+                name, value, expected=f"a {name} such as 'sdxl' or 'lora'"
+            )
+            argv._reject_nul(name, value)
+            args += [flag, value]
+    if check_access:
+        args.append("--check-access")
+    try:
+        # One HEAD per row when probing, bounded by comfy-cli's own 30s deadline.
+        return _run_comfy(*args, timeout=90.0)
+    except ComfyCliError as exc:
+        if clitext._is_missing_option_error(
+            exc, "--source"
+        ) and not clitext._phrase_is_only_the_caller_s(
+            exc,
+            clitext._MISSING_OPTION_RE_TEMPLATE.format(option=re.escape("--source")),
+            query,
+            base,
+            model_type,
+        ):
+            raise ComfyCliError(
+                "the installed comfy-cli cannot search Civitai or Hugging Face: its "
+                "`comfy models search` has no `--source` option. Nothing was searched. "
+                "Upgrade comfy-cli (`pip install --upgrade comfy-cli`), or search the "
+                'installed models with source="installed".'
+            ) from exc
+        raise
 
 
 # comfy-cli's own terminal set for a background download

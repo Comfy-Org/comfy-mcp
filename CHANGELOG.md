@@ -9,6 +9,18 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ## Unreleased
 
+### Added
+
+- **`search_models` can search Civitai and Hugging Face.** `source="civitai"`,
+  `"hf"` or `"external"` (both) finds public models by `query`, optionally
+  narrowed by `base` (e.g. `sdxl`) and `model_type` (e.g. `lora`). Each row
+  carries a `download_url` that `download_model` installs. `check_access=True`
+  sets `needs_token`, so an agent can tell which files need a Civitai or Hugging
+  Face token before offering an install. The default `source="installed"` is
+  unchanged. Needs a comfy-cli whose `comfy models search` takes `--source`; an
+  older one gets an upgrade message and nothing is searched. `openWorldHint` on
+  `search_models` is now `true`.
+
 ### Fixed
 
 - **`launch_comfyui` and `restart_comfyui` refuse when `COMFY_LOCAL_URL` is

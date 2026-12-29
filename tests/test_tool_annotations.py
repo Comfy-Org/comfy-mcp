@@ -11,8 +11,8 @@ assertions pin the classification so a careless edit to one tool's hints is
 caught here rather than by a confused host. ``openWorldHint`` is set from what
 comfy-cli actually reaches: the open internet / Comfy Cloud / a partner API / a
 registry, NOT the local ComfyUI process or the local filesystem — so
-``search_models``, which reads the LOCAL install's model files, is closed-world
-while ``download_model`` (fetches an arbitrary URL) is open-world.
+``search_models`` is open-world because ``source`` can search Civitai / Hugging
+Face (its default mode still reads only the install's model files), as ``download_model`` (fetches an arbitrary URL) is open-world.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ _EXPECTED = {
     "nodes": (True, False, True, False, "Search the local node catalog"),
     "node_dependencies": (True, False, True, True, None),
     "workflow_deps": (True, False, True, True, None),
-    "search_models": (True, False, True, False, None),
+    "search_models": (True, False, True, True, None),
     "download_model": (False, True, False, True, None),
     "download": (False, True, False, False, None),
     "upload_file": (False, True, False, False, None),
