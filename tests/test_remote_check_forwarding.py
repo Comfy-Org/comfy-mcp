@@ -1,50 +1,90 @@
 """Checks read the server the run lands on: ``validate`` / ``nodes`` follow the target.
 
 While these two verbs were off ``target._TARGET_AWARE_SUBCOMMANDS``, a session
-with ``COMFYUI_URL`` pointing at a remote GPU box validated workflows and
-discovered node classes against 127.0.0.1:8188 while ``run_workflow`` submitted
-to the remote. A class installed only on the remote was reported missing, and
-one installed only here passed the check and then failed the run. Both verbs
-take ``--host`` / ``--port`` at the ``_MIN_COMFY_CLI`` floor (1.14.0), so the
-forward needs no version probe.
+with ``COMFYUI_URL`` set validated workflows and discovered node classes against
+127.0.0.1:8188 while ``run_workflow`` submitted to the configured server. A
+class installed only there was reported missing, and one installed only here
+passed the check and then failed the run.
+
+comfy-cli fetches a LIVE catalog from loopback hosts only (its local-mode SSRF
+guard answers ``cql_no_graph`` for any other host). So a loopback target (a
+Desktop port, an SSH tunnel) is forwarded; a non-loopback one is refused up
+front with the ``object_info_path`` route; a saved catalog is never forwarded.
 """
 
 from __future__ import annotations
 
+import pytest
 from conftest import envelope
 
-from comfy_mcp import server
+from comfy_mcp import server, target
+from comfy_mcp.errors import ComfyCliError
 
-_REMOTE = ["--host", "gpu.example", "--port", "9001"]
+_TUNNEL = ["--host", "127.0.0.1", "--port", "9001"]
+_VALID = {"valid": True, "errors": [], "warnings": []}
 
 
-def test_validate_forwards_host_port_into_subcommand(patched_run, monkeypatch):
-    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
-    calls = patched_run(envelope(data={"valid": True, "errors": [], "warnings": []}))
+def test_validate_forwards_a_loopback_target(patched_run, monkeypatch):
+    monkeypatch.setenv("COMFYUI_URL", "http://127.0.0.1:9001")
+    calls = patched_run(envelope(data=_VALID))
 
     server._run_comfy("validate", "--workflow", "wf.json")
 
     cmd = calls[0]["cmd"]
     assert cmd[1:4] == ["--json", "--where", "local"]  # global prefix unchanged
-    assert cmd[4:] == ["validate", "--workflow", "wf.json", *_REMOTE]
+    assert cmd[4:] == ["validate", "--workflow", "wf.json", *_TUNNEL]
 
 
-def test_validate_workflow_tool_checks_the_remote(patched_run, monkeypatch):
-    monkeypatch.setenv("COMFYUI_HOST", "gpu.example")
+def test_nodes_tool_forwards_a_loopback_target(patched_run, monkeypatch):
+    monkeypatch.setenv("COMFYUI_HOST", "localhost")
     monkeypatch.setenv("COMFYUI_PORT", "9001")
-    calls = patched_run(envelope(data={"valid": True, "errors": [], "warnings": []}))
+    calls = patched_run(envelope(data=[]))
 
-    server.validate_workflow("wf.json")
+    server.nodes(action="search", query="KSampler")
 
-    assert calls[0]["cmd"][4:] == ["validate", "--workflow", "wf.json", *_REMOTE]
+    cmd = calls[0]["cmd"][4:]
+    assert cmd[:2] == ["nodes", "search"]
+    assert cmd[-4:] == ["--host", "localhost", "--port", "9001"]
 
 
-def test_validate_workflow_saved_catalog_still_passed(patched_run, monkeypatch):
-    """``--input`` rides alongside; comfy-cli reads an explicit dump before any host."""
+@pytest.mark.parametrize(
+    "args",
+    [("validate", "--workflow", "wf.json"), ("nodes", "search", "KSampler")],
+)
+def test_non_loopback_live_check_refused_before_spawn(patched_run, monkeypatch, args):
+    """comfy-cli would refuse this host; reading 127.0.0.1 would answer wrongly."""
     monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
-    calls = patched_run(envelope(data={"valid": True, "errors": [], "warnings": []}))
+    calls = patched_run(envelope(data=_VALID))
+
+    with pytest.raises(ComfyCliError, match="object_info_path"):
+        server._run_comfy(*args)
+
+    assert calls == []
+
+
+def test_validate_workflow_tool_names_the_route(patched_run, monkeypatch):
+    monkeypatch.setenv("COMFYUI_HOST", "10.0.0.7")
+    monkeypatch.setenv("COMFYUI_PORT", "9001")
+    calls = patched_run(envelope(data=_VALID))
+
+    with pytest.raises(ComfyCliError) as exc:
+        server.validate_workflow("wf.json")
+
+    assert "validate_workflow" in str(exc.value)
+    assert "object_info_path" in str(exc.value)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "url", ["http://gpu.example:9001", "http://gpu.example:notaport"]
+)
+def test_saved_catalog_is_not_forwarded(patched_run, monkeypatch, url):
+    """``--input`` is read before any host; even a malformed target must not block it."""
+    monkeypatch.setenv("COMFYUI_URL", url)
+    calls = patched_run(envelope(data=_VALID))
 
     server.validate_workflow("wf.json", object_info_path="oi.json")
+    server.nodes(action="search", query="KSampler", object_info_path="oi.json")
 
     assert calls[0]["cmd"][4:] == [
         "validate",
@@ -52,43 +92,55 @@ def test_validate_workflow_saved_catalog_still_passed(patched_run, monkeypatch):
         "wf.json",
         "--input",
         "oi.json",
-        *_REMOTE,
     ]
+    assert "--host" not in calls[1]["cmd"]
 
 
-def test_template_local_check_reads_the_remote(patched_run, monkeypatch):
+def test_template_local_check_reads_a_loopback_target(patched_run, monkeypatch):
     """``fetch_template`` / ``get_template``'s check must match where the run goes."""
-    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
-    calls = patched_run(envelope(data={"valid": True, "errors": [], "warnings": []}))
+    monkeypatch.setenv("COMFYUI_URL", "http://127.0.0.1:9001")
+    calls = patched_run(envelope(data=_VALID))
 
     server._local_template_check("wf.json")
 
-    assert calls[0]["cmd"][4:] == ["validate", "--workflow", "wf.json", *_REMOTE]
+    assert calls[0]["cmd"][4:] == ["validate", "--workflow", "wf.json", *_TUNNEL]
 
 
-def test_nodes_search_forwards_host_port(patched_run, monkeypatch):
+def test_template_local_check_unchecked_for_a_non_loopback_target(
+    patched_run, monkeypatch
+):
+    """The refusal degrades the template check to ``checked: False``, never a denial."""
     monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
-    calls = patched_run(envelope(data=[]))
+    calls = patched_run(envelope(data=_VALID))
 
-    server._run_comfy("nodes", "search", "KSampler")
+    result = server._local_template_check("wf.json")
 
-    assert calls[0]["cmd"][4:] == ["nodes", "search", "KSampler", *_REMOTE]
+    assert result["checked"] is False
+    assert calls == []
 
 
-def test_nodes_tool_discovers_on_the_remote(patched_run, monkeypatch):
-    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
-    calls = patched_run(envelope(data=[]))
-
-    server.nodes(action="search", query="KSampler")
-
-    cmd = calls[0]["cmd"][4:]
-    assert cmd[:2] == ["nodes", "search"]
-    assert cmd[-4:] == _REMOTE
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("127.0.0.1", True),
+        ("127.8.9.10", True),
+        ("localhost", True),
+        ("LOCALHOST", True),
+        ("::1", True),
+        ("[::1]", True),
+        ("gpu.example", False),
+        ("10.0.0.7", False),
+        ("0.0.0.0", False),
+        ("", False),
+    ],
+)
+def test_loopback_rule_matches_comfy_cli(host, expected):
+    assert target._host_is_loopback(host) is expected
 
 
 def test_checks_unchanged_without_a_target(patched_run):
     """No remote configured: argv byte-identical to before."""
-    calls = patched_run(envelope(data={"valid": True, "errors": [], "warnings": []}))
+    calls = patched_run(envelope(data=_VALID))
 
     server._run_comfy("validate", "--workflow", "wf.json")
     server._run_comfy("nodes", "search", "KSampler")

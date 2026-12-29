@@ -868,10 +868,11 @@ machine's catalog as the remote's.
   would rather hand them off than copy bytes.
 - **Discovery / validation** (`nodes`, `validate_workflow`, and the
   `local_check` block on `fetch_template` / `get_template`) follow the same target as the
-  submit/poll tools, so a check reads the node set of the server the run lands on. (The
-  `local_check` name predates this; it describes the configured target.) `nodes` and
-  `validate_workflow` can instead read a saved catalog through `object_info_path`; an explicit
-  catalog wins over the target.
+  submit/poll tools when that target is a loopback address (a Desktop port, an SSH tunnel), so
+  a check reads the node set of the server the run lands on. comfy-cli reads a live catalog from
+  loopback hosts only, so for any other host they refuse and name `object_info_path`: save the
+  remote's `/object_info` to a file and pass it (the template `local_check` reports
+  `checked: false`). An explicit catalog wins over the target.
 - The remote ComfyUI must be reachable and **unauthenticated** on that network (the private network
   is the boundary); the server does not authenticate to it. `server_info` does not live-probe the
   remote — reachability surfaces on the first run/job call.

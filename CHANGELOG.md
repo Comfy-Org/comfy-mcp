@@ -15,9 +15,13 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   configured remote (`COMFYUI_URL` / `COMFYUI_HOST`), not this machine.** Runs
   already went to the remote, so a node class installed only there was reported
   missing, and one installed only here passed the check and then failed the
-  run. `--host` / `--port` are forwarded the same way as for `run`; comfy-cli
-  1.14.0 accepts them on both verbs. A saved catalog (`object_info_path`) still
-  wins. With no remote configured nothing changes.
+  run. A loopback target (a Desktop port, an SSH tunnel) gets `--host` /
+  `--port` the same way as `run`. comfy-cli reads a live catalog from loopback
+  hosts only, so for any other host these checks now refuse up front and name
+  `object_info_path` (a saved copy of the remote's `/object_info`); the template
+  `local_check` reports `checked: false`. A saved catalog is never forwarded, and
+  a malformed `COMFYUI_URL` no longer blocks it. With no remote configured
+  nothing changes.
 
 - **`launch_comfyui` and `restart_comfyui` refuse when `COMFY_LOCAL_URL` is
   set, like `install_node`, `update_comfyui` and `install_comfyui` already do.**

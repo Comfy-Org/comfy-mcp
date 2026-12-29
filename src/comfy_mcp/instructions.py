@@ -195,8 +195,8 @@ through these steps IN ORDER — a later step never overrides an earlier one:
 - STEP 1, is the work even local? `hardware` describes THIS machine, where
   most tools execute. A `comfy_target` block carrying a `host` diverts every
   job-SUBMITTING tool — `run_workflow`, `generate_image`, `run_template` —
-  plus `job` (`fetch_outputs` reaches it too), and `nodes` /
-  `validate_workflow` check it too, so the thresholds
+  plus `job`; `nodes` / `validate_workflow` need `object_info_path` for
+  a non-loopback one. So the thresholds
   below govern generation only while the target is THIS machine. Count the target as another machine only
   when its `host` is neither a loopback address (`127.0.0.0/8`, `localhost`,
   IPv6 `::1`) nor this host's own name or address; an ERROR-shaped
