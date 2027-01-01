@@ -36,8 +36,9 @@ in configurations where they used to run.
   `--port` the same way as `run`. comfy-cli reads a live catalog from loopback
   hosts only, so for any other host these checks now refuse up front and name
   `object_info_path` (a saved copy of the remote's `/object_info`); the template
-  `local_check` reports `checked: false`. A saved catalog is never forwarded, and
-  a malformed `COMFYUI_URL` no longer blocks it. With no remote configured,
+  `local_check` reports `checked: false`. A saved catalog is never forwarded, so
+  it works even if `COMFYUI_URL` is malformed; live checks now reject a
+  malformed value, as runs do. With no remote configured,
   the only change is that a single live Comfy Desktop port is now passed to
   these checks, as it already was to runs.
 
