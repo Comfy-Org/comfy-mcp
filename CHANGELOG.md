@@ -17,6 +17,18 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   names the missing custom node came back as "Error running workflow (HTTP
   400)" and nothing else. The body is now rendered as `body: …`, scrubbed and
   capped like the other detail fields.
+- **`validate_workflow`, `nodes` and the template `local_check` now check the
+  configured remote (`COMFYUI_URL` / `COMFYUI_HOST`), not this machine.** Runs
+  already went to the remote, so a node class installed only there was reported
+  missing, and one installed only here passed the check and then failed the
+  run. A loopback target (a Desktop port, an SSH tunnel) gets `--host` /
+  `--port` the same way as `run`. comfy-cli reads a live catalog from loopback
+  hosts only, so for any other host these checks now refuse up front and name
+  `object_info_path` (a saved copy of the remote's `/object_info`); the template
+  `local_check` reports `checked: false`. A saved catalog is never forwarded, and
+  a malformed `COMFYUI_URL` no longer blocks it. With no remote configured
+  nothing changes.
+
 - **`launch_comfyui` and `restart_comfyui` refuse when `COMFY_LOCAL_URL` is
   set, like `install_node`, `update_comfyui` and `install_comfyui` already do.**
   That variable points the run tools at another ComfyUI, but `comfy launch`

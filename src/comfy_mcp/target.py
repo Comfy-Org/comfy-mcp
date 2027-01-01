@@ -20,6 +20,7 @@ public name in this module.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -138,6 +139,31 @@ _REMOTE_SHARED_MODELS_TRUE = frozenset({"1", "true", "yes", "on"})
 # ``_comfy_run_takes_allow_spend`` shape) is the fix if that ever stops being
 # hypothetical — for ALL THREE verbs, not just this one.
 #
+# ``validate`` and ``nodes`` are here for the same reason as ``models``: a CHECK
+# must read the server the RUN lands on. Unforwarded, ``validate_workflow``, the
+# template ``local_check`` and every ``nodes`` action read 127.0.0.1:8188 (or
+# Comfy Desktop's port) while ``run_workflow`` submitted to ``COMFYUI_URL`` — so a
+# node class present only on the remote was reported missing, and one present only
+# here was reported fine and then failed the run. Both verbs carry ``--host`` /
+# ``--port`` at ``_MIN_COMFY_CLI`` (1.14.0): ``validate`` and every ``nodes``
+# subcommand this server calls (``ls`` / ``show`` / ``search`` / ``upstream`` /
+# ``downstream`` / ``path`` / ``types`` / ``categories``), so no version probe is
+# needed. ``nodes refresh`` has no such options at that floor, and nothing here
+# calls it.
+#
+# Two limits, both in comfy-cli and both handled in :func:`_with_target`:
+#   * comfy-cli fetches a LIVE catalog from loopback hosts only in local mode
+#     (``cql.engine._load_from_target`` refuses any other host as a potential
+#     SSRF). So forwarding helps a loopback target (a Desktop port, an SSH
+#     tunnel); a non-loopback one is refused HERE, up front, with a route this
+#     server's caller can take (``object_info_path``) — not forwarded into a
+#     guaranteed comfy-cli refusal whose hint names flags the caller cannot pass,
+#     and not left reading 127.0.0.1 and answering for the wrong server.
+#   * A saved catalog (``object_info_path`` -> ``--input``) is read before any
+#     host, so with ``--input`` on the argv nothing is forwarded and the target is
+#     not even resolved: a malformed ``COMFYUI_URL`` must not break an offline
+#     check.
+#
 # Deliberately NOT forwarded:
 #   * ``env`` / ``download`` / ``templates`` /
 #     ``generate`` / the lifecycle verbs take NO ``--host`` / ``--port`` at all,
@@ -146,16 +172,30 @@ _REMOTE_SHARED_MODELS_TRUE = frozenset({"1", "true", "yes", "on"})
 #     files, because it resolves the ``prompt_id`` from the state file this
 #     machine wrote at submit (which records absolute ``/view`` URLs on the
 #     remote) instead of asking a server — see ``fetch_outputs``.
-#   * ``nodes`` / ``validate`` DO accept ``--host`` / ``--port`` in current
-#     comfy-cli, but remoting live discovery/validation is out of scope here;
-#     forwarding them is a clean follow-up. Their local answers are advisory —
-#     ``run_workflow`` and ``run_template`` already submit to a remote whose node
-#     set a local check cannot see.
 # Forwarding is a no-op for the local default regardless, so unconfigured
 # behavior is unchanged for every tool.
 _TARGET_AWARE_SUBCOMMANDS = frozenset(
-    {"run", "run-template", "jobs", "upload", "models"}
+    {"run", "run-template", "jobs", "upload", "models", "validate", "nodes"}
 )
+
+# Verbs whose live answer is a catalog read (see the limits above).
+_CATALOG_SUBCOMMANDS = frozenset({"validate", "nodes"})
+
+
+def _host_is_loopback(host: str) -> bool:
+    """Mirror of comfy-cli's ``cql._net.is_loopback_host`` (same rule, same inputs).
+
+    ``localhost`` or any address :mod:`ipaddress` calls loopback (127.0.0.0/8,
+    ``::1``). Anything else, a DNS name included, is not loopback — which is the
+    answer comfy-cli's catalog guard reaches for it.
+    """
+    h = _strip_brackets(host.strip()).lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
 
 
 def _strip_brackets(host: str) -> str:
@@ -637,7 +677,8 @@ def _with_target(args: tuple[str, ...]) -> tuple[str, ...]:
     """Append ``--host`` / ``--port`` to a target-aware subcommand, if configured.
 
     The flags are injected into the SUBCOMMAND args (after the ``run`` /
-    ``run-template`` / ``jobs`` / ``upload`` / ``models`` verb), never into the global
+    ``run-template`` / ``jobs`` / ``upload`` / ``models`` / ``validate`` /
+    ``nodes`` verb), never into the global
     ``--json`` / ``--where`` prefix, since ``--host`` / ``--port`` are
     subcommand options. A no-op for the local default (:func:`_forward_target`
     is None — note that is the FORWARDING resolver, which includes Comfy
@@ -664,11 +705,37 @@ def _with_target(args: tuple[str, ...]) -> tuple[str, ...]:
     # breaking the "local behavior unchanged" contract.
     if not args or args[0] not in _TARGET_AWARE_SUBCOMMANDS:
         return args
+    catalog_verb = args[0] in _CATALOG_SUBCOMMANDS
+    if catalog_verb and "--input" in args:
+        return args
     target = _forward_target()
     if target is None:
         return args
-    host, port, _source = target
+    host, port, source = target
+    if catalog_verb and not _host_is_loopback(host):
+        _reject_remote_live_catalog(args[0], host, port, source)
     return (*args, "--host", host, "--port", str(port))
+
+
+def _reject_remote_live_catalog(verb: str, host: str, port: int, source: str) -> None:
+    """Refuse a live catalog check against a non-loopback ComfyUI target.
+
+    comfy-cli will not fetch ``/object_info`` from a non-loopback host in local
+    mode, and reading 127.0.0.1 instead would answer for a server the run never
+    reaches. The saved-catalog route works for any target, so name it in this
+    server's own terms (``object_info_path``), not comfy-cli's flags.
+    """
+    endpoint = _format_target_endpoint(_redact_target_host(host), port)
+    tool = "validate_workflow" if verb == "validate" else "nodes"
+    raise ComfyCliError(
+        f"{tool} cannot read the configured remote ComfyUI's live node catalog "
+        f"({source} -> {endpoint}): comfy-cli fetches a live catalog only from "
+        "this machine (a loopback address), and checking this machine instead "
+        "would answer for a server the run never reaches. Save the remote's "
+        "catalog once — fetch http://<that host>:<port>/object_info into a JSON "
+        f"file on this machine — and pass it as `object_info_path` to {tool}. "
+        "A loopback address (an SSH tunnel to the remote) also works live."
+    )
 
 
 def _remote_shared_models_optin() -> bool:
