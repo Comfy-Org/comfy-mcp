@@ -21,7 +21,38 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   older one gets an upgrade message and nothing is searched. `openWorldHint` on
   `search_models` is now `true`.
 
+## 0.15.0
+
+Node checks and several machine-changing tools now respect the ComfyUI your
+runs go to. Live node checks read a configured target only on a loopback
+address (a Desktop port, an SSH tunnel); for other hosts they refuse and ask for
+a saved `object_info_path`. `launch_comfyui`, `restart_comfyui`,
+`update_comfyui` (except `target="cli"`) and `switch_comfyui_version` refuse in
+the remote-target configurations described below. Failed CLI calls show the
+server's own error text. Minor rather than patch: those four tools now refuse
+in configurations where they used to run.
+
 ### Fixed
+
+- **A failed CLI call now carries the server's own reply.** comfy-cli's
+  `client_error` and Cloud HTTP failures say "check `details.body` for the
+  server's message", but this server dropped `details.body`. A ComfyUI 400 that
+  names the missing custom node came back as "Error running workflow (HTTP
+  400)" and nothing else. The body is now rendered as `body: …`, scrubbed and
+  capped like the other detail fields.
+- **`validate_workflow`, `nodes` and the template `local_check` now check the
+  configured remote (`COMFYUI_URL` / `COMFYUI_HOST`), not this machine.** Runs
+  already went to the remote, so a node class installed only there was reported
+  missing, and one installed only here passed the check and then failed the
+  run. A loopback target (a Desktop port, an SSH tunnel) gets `--host` /
+  `--port` the same way as `run`. comfy-cli reads a live catalog from loopback
+  hosts only, so for any other host these checks now refuse up front and name
+  `object_info_path` (a saved copy of the remote's `/object_info`); the template
+  `local_check` reports `checked: false`. A saved catalog is never forwarded, so
+  it works even if `COMFYUI_URL` is malformed; live checks now reject a
+  malformed value, as runs do. With no remote configured,
+  the only change is that a single live Comfy Desktop port is now passed to
+  these checks, as it already was to runs.
 
 - **`launch_comfyui` and `restart_comfyui` refuse when `COMFY_LOCAL_URL` is
   set, like `install_node`, `update_comfyui` and `install_comfyui` already do.**
@@ -45,6 +76,13 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   target are refused too, and a lone `COMFYUI_PORT` or no target config behaves
   as before. `update_comfyui(target="cli")` is unchanged: it upgrades the local
   comfy-cli package, which is correct whichever ComfyUI runs go to.
+
+- **An empty filtered `search_templates` no longer blames the query word.**
+  With a `type`, `tag`, `model` or `provider` filter set, the hint said the
+  word "matched nothing in the gallery", though it was only checked against the
+  filtered rows (`kontext` with `type="video"` matches nothing, but matches 4
+  image templates). The hint now names the filter and says the word may match
+  without it. With no filter the wording is unchanged.
 
 ## 0.14.0
 
