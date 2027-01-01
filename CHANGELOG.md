@@ -37,8 +37,9 @@ in configurations where they used to run.
   hosts only, so for any other host these checks now refuse up front and name
   `object_info_path` (a saved copy of the remote's `/object_info`); the template
   `local_check` reports `checked: false`. A saved catalog is never forwarded, and
-  a malformed `COMFYUI_URL` no longer blocks it. With no remote configured
-  nothing changes.
+  a malformed `COMFYUI_URL` no longer blocks it. With no remote configured,
+  the only change is that a single live Comfy Desktop port is now passed to
+  these checks, as it already was to runs.
 
 - **`launch_comfyui` and `restart_comfyui` refuse when `COMFY_LOCAL_URL` is
   set, like `install_node`, `update_comfyui` and `install_comfyui` already do.**
