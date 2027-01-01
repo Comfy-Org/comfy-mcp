@@ -11,6 +11,12 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- **A failed CLI call now carries the server's own reply.** comfy-cli's
+  `client_error` and Cloud HTTP failures say "check `details.body` for the
+  server's message", but this server dropped `details.body`. A ComfyUI 400 that
+  names the missing custom node came back as "Error running workflow (HTTP
+  400)" and nothing else. The body is now rendered as `body: …`, scrubbed and
+  capped like the other detail fields.
 - **`validate_workflow`, `nodes` and the template `local_check` now check the
   configured remote (`COMFYUI_URL` / `COMFYUI_HOST`), not this machine.** Runs
   already went to the remote, so a node class installed only there was reported
