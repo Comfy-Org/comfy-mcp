@@ -9,6 +9,15 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ## Unreleased
 
+## 0.15.0
+
+Tools that act on ComfyUI now act on the one your runs go to. With a remote
+ComfyUI configured, node checks read that remote, and tools that would change
+or start a ComfyUI on this machine refuse instead of reporting a success runs
+never see. Failed CLI calls show the server's own error text. Minor rather than
+patch: `launch_comfyui`, `restart_comfyui`, `update_comfyui` and
+`switch_comfyui_version` now refuse in configurations where they used to run.
+
 ### Fixed
 
 - **A failed CLI call now carries the server's own reply.** comfy-cli's
@@ -51,6 +60,13 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   target are refused too, and a lone `COMFYUI_PORT` or no target config behaves
   as before. `update_comfyui(target="cli")` is unchanged: it upgrades the local
   comfy-cli package, which is correct whichever ComfyUI runs go to.
+
+- **An empty filtered `search_templates` no longer blames the query word.**
+  With a `type`, `tag`, `model` or `provider` filter set, the hint said the
+  word "matched nothing in the gallery", though it was only checked against the
+  filtered rows (`kontext` with `type="video"` matches nothing, but matches 4
+  image templates). The hint now names the filter and says the word may match
+  without it. With no filter the wording is unchanged.
 
 ## 0.14.0
 
