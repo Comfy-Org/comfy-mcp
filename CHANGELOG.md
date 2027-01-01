@@ -11,12 +11,14 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ## 0.15.0
 
-Tools that act on ComfyUI now act on the one your runs go to. With a remote
-ComfyUI configured, node checks read that remote, and tools that would change
-or start a ComfyUI on this machine refuse instead of reporting a success runs
-never see. Failed CLI calls show the server's own error text. Minor rather than
-patch: `launch_comfyui`, `restart_comfyui`, `update_comfyui` and
-`switch_comfyui_version` now refuse in configurations where they used to run.
+Node checks and several machine-changing tools now respect the ComfyUI your
+runs go to. Live node checks read a configured target only on a loopback
+address (a Desktop port, an SSH tunnel); for other hosts they refuse and ask for
+a saved `object_info_path`. `launch_comfyui`, `restart_comfyui`,
+`update_comfyui` (except `target="cli"`) and `switch_comfyui_version` refuse in
+the remote-target configurations described below. Failed CLI calls show the
+server's own error text. Minor rather than patch: those four tools now refuse
+in configurations where they used to run.
 
 ### Fixed
 
