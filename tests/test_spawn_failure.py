@@ -106,7 +106,9 @@ def test_oversized_argv_records_a_spawn_failed_entry(patched_run, log_path):
         server.search_models(query=_OVERSIZED)
 
     (entry,) = [
-        json.loads(line) for line in log_path.read_text().splitlines() if line.strip()
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
     ]
     assert entry["kind"] == "spawn_failed"
     assert entry["exit_code"] is None  # there is no child to have reported one
@@ -156,6 +158,17 @@ def test_unencodable_argument_is_converted_not_raised(patched_run):
     message = str(excinfo.value)
     assert "cannot be encoded with this system's filesystem encoding" in message
     assert "embedded NUL" not in message
+
+
+def test_unencodable_argument_is_logged_as_valid_json(patched_run, log_path):
+    """A refused argv value must not prevent writing the failure itself."""
+    patched_run()
+    with pytest.raises(server.ComfyCliError, match="cannot be encoded"):
+        server.search_models(query=_UNENCODABLE)
+
+    entry = json.loads(log_path.read_text(encoding="utf-8"))
+    assert entry["kind"] == "spawn_failed"
+    assert _UNENCODABLE in entry["args"]
 
 
 def test_unencodable_argument_message_stays_bounded(patched_run):

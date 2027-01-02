@@ -460,7 +460,12 @@ def _log_failure(
             "stderr_tail": _scrubbed_stream_tail(stderr, _FAILURE_LOG_TAIL_CHARS),
             "streaming": streaming,
         }
-        _failure_logger(path).info(json.dumps(entry, ensure_ascii=False))
+        # Keep valid Unicode readable. A rejected argv can contain lone
+        # surrogates, which must be JSON-escaped before the UTF-8 handler.
+        line = json.dumps(entry, ensure_ascii=False)
+        if re.search(r"[\ud800-\udfff]", line):
+            line = json.dumps(entry, ensure_ascii=True)
+        _failure_logger(path).info(line)
     except Exception:  # a diagnostic aid must never mask the real error
         # Swallowed by design (see the contract in this function's docstring):
         # this runs while a REAL error is being reported, so letting a logging
