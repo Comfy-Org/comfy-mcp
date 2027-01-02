@@ -106,9 +106,14 @@ def test_first_party_targets_are_never_prompted(patched_plain_run, target):
 
 
 @pytest.mark.parametrize("target", ["comfy", "cli"])
-def test_first_party_targets_ignore_the_confirm_flag(patched_plain_run, target):
+def test_first_party_targets_ignore_the_confirm_flag(
+    patched_plain_run, monkeypatch, target
+):
     """`confirm_update_all` is inert off the `"all"` path, in both positions."""
     calls = patched_plain_run(0, stderr="done")
+    # `update cli` drops the version memo, so the second call would re-probe
+    # `comfy --version` through this fake; keep the memo for this test.
+    monkeypatch.setattr(server, "_invalidate_version_cache", lambda **_: None)
 
     _update(target, confirm_update_all=False, ctx=_FakeCtx(action="decline"))
     _update(target, confirm_update_all=True, ctx=_FakeCtx(action="decline"))
@@ -140,7 +145,7 @@ def test_approved_pack_update_runs_the_command(patched_plain_run):
     assert len(calls) == 1
     cmd = calls[0]["cmd"]
     assert cmd[1:4] == ["--json", "--where", "local"]  # global flags still first
-    assert cmd[4:] == ["update", "all"]
+    assert cmd[4:] == ["update", "all"]  # version unreadable: no flag
     assert result["ok"] is True
 
 
