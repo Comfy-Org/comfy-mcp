@@ -154,10 +154,22 @@ def test_template_local_check_unreachable_configured_target_no_launch_hint(
     result = server._local_template_check("wf.json", written=written)
 
     assert result["checked"] is False
-    assert result["reason"] == "configured_target_unreachable"
-    assert "`launch_comfyui` cannot start it" in result["summary"]
+    assert result["reason"] == "configured_target_unchecked"
+    assert "`launch_comfyui` cannot" in result["summary"]
     assert "Start ComfyUI with `launch_comfyui`" not in result["summary"]
     assert var in result["summary"]
+
+
+def test_template_local_check_malformed_target_stays_advisory(patched_run, monkeypatch):
+    """A malformed COMFYUI_URL never raises out of the advisory template check."""
+    monkeypatch.setenv("COMFYUI_URL", "http://127.0.0.1:notaport")
+    patched_run(
+        envelope(ok=False, error={"code": "comfyui_unreachable", "message": "down"})
+    )
+
+    result = server._local_template_check("wf.json")
+
+    assert result["checked"] is False
 
 
 def test_template_local_check_unreachable_local_still_says_launch(

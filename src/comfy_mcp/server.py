@@ -12217,22 +12217,27 @@ def _local_template_check(workflow_path: str, *, written: bool = True) -> dict:
                 "check_timed_out",
             )
         if _validation_report(result) is None:
-            refusal = target._local_launch_refusal_for_remote_target()
+            try:
+                refusal = target._local_launch_refusal_for_remote_target()
+            except ComfyCliError:
+                # A malformed target already failed the check above; keep the
+                # advisory result rather than raising out of fetch/get_template.
+                refusal = None
             if refusal is not None:
                 # A loopback COMFYUI_URL (an SSH tunnel) or COMFY_LOCAL_URL passes
-                # the remote refusal above, so the check did run and got no
-                # answer. launch_comfyui refuses while that variable is set, so
-                # sending the user there is a dead end.
+                # the remote refusal above, so the check ran and failed.
+                # launch_comfyui refuses while that variable is set, so sending
+                # the user there is a dead end.
                 source = refusal["remote_target"]["source"]
                 return _unchecked(
-                    "could not check this template: the ComfyUI this server is "
-                    f"configured to use ({source}) did not answer. {kept} "
-                    "`launch_comfyui` cannot start it (it only starts a local "
-                    f"ComfyUI, and refuses while {source} is set). Start that "
-                    "ComfyUI, or the SSH tunnel to it, then re-check with "
+                    "could not check this template against the ComfyUI this "
+                    f"server is configured to use ({source}). {kept} If it is "
+                    "not answering, start that ComfyUI or the SSH tunnel to it "
+                    "(`launch_comfyui` cannot: it only starts a local ComfyUI, "
+                    f"and refuses while {source} is set), then re-check with "
                     f"{recheck}. "
                     f"Details: {str(exc)[: errors._MAX_ERROR_FIELD_CHARS]}",
-                    "configured_target_unreachable",
+                    "configured_target_unchecked",
                 )
             return _unchecked(
                 "could not check this template against your ComfyUI install "
