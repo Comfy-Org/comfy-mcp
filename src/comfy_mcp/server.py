@@ -12151,7 +12151,7 @@ def _unchecked(summary: str, reason: str) -> dict:
     return {"checked": False, "reason": reason, "summary": summary}
 
 
-def _local_template_check(workflow_path: str) -> dict:
+def _local_template_check(workflow_path: str, *, written: bool = True) -> dict:
     """Cross-check a fetched template against the LOCAL install's ``object_info``.
 
     The gallery is served fresh from ``Comfy-Org/workflow_templates`` while the
@@ -12169,7 +12169,21 @@ def _local_template_check(workflow_path: str) -> dict:
     (never a hardcoded list of "unsupported" things here), and anything that
     stops the comparison from happening — no ComfyUI running, so no
     ``object_info`` — comes back ``checked: False`` rather than a denial.
+
+    ``written=False`` is ``get_template``'s scratch copy, which is deleted
+    afterwards: the "could not check" summaries then say nothing was kept and
+    route the retry through ``fetch_template`` rather than a path that is gone.
     """
+    kept = (
+        "The template was still written."
+        if written
+        else "Nothing was kept (get_template only reads)."
+    )
+    recheck = (
+        "`validate_workflow(workflow_path=...)`"
+        if written
+        else "`fetch_template`, then `validate_workflow(workflow_path=...)`"
+    )
     try:
         result = _run_comfy("validate", "--workflow", workflow_path, timeout=60.0)
     except ComfyCliError as exc:
@@ -12185,7 +12199,7 @@ def _local_template_check(workflow_path: str) -> dict:
             return _unchecked(
                 "did not check this template against the configured remote "
                 "ComfyUI: its live node catalog cannot be read from this "
-                "machine. The template was still written. To check it, save "
+                f"machine. {kept} To check it, save "
                 "the remote's catalog (http://<that host>:<port>/object_info) "
                 "to a JSON file here and pass it as `object_info_path` to "
                 "`validate_workflow`, or point COMFYUI_URL at an SSH tunnel "
@@ -12198,17 +12212,16 @@ def _local_template_check(workflow_path: str) -> dict:
             return _unchecked(
                 "could not check this template against your ComfyUI install: "
                 "`comfy validate` did not finish in time (ComfyUI may be busy "
-                "or not responding). The template was still written. Re-check "
-                "with `validate_workflow(workflow_path=...)` once it responds.",
+                f"or not responding). {kept} Re-check with {recheck} once it "
+                "responds.",
                 "check_timed_out",
             )
         if _validation_report(result) is None:
             return _unchecked(
                 "could not check this template against your ComfyUI install "
                 "(the live node catalog was unreachable — the server may not be "
-                "running). The template was still written. Start ComfyUI with "
-                "`launch_comfyui`, then re-check with "
-                "`validate_workflow(workflow_path=...)`. "
+                f"running). {kept} Start ComfyUI with `launch_comfyui`, then "
+                f"re-check with {recheck}. "
                 f"Details: {str(exc)[: errors._MAX_ERROR_FIELD_CHARS]}",
                 "check_unavailable",
             )
@@ -12218,7 +12231,7 @@ def _local_template_check(workflow_path: str) -> dict:
         return _unchecked(
             "could not check this template against your ComfyUI install: "
             "`comfy validate` returned an unexpected payload, so its output "
-            "shape may have drifted. The template was still written.",
+            f"shape may have drifted. {kept}",
             "unexpected_payload",
         )
 
@@ -12300,7 +12313,7 @@ def _check_template_by_name(name: str) -> dict:
                 f"Details: {str(exc)[: errors._MAX_ERROR_FIELD_CHARS]}",
                 "template_fetch_failed",
             )
-        return _local_template_check(path)
+        return _local_template_check(path, written=False)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

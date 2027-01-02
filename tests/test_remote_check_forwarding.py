@@ -14,6 +14,8 @@ front with the ``object_info_path`` route; a saved catalog is never forwarded.
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 from conftest import envelope
 
@@ -173,17 +175,24 @@ def test_checks_unchanged_without_a_target(patched_run):
     assert calls[1]["cmd"][4:] == ["nodes", "search", "KSampler"]
 
 
-def test_template_local_check_timeout_does_not_say_launch(monkeypatch):
+def test_template_local_check_timeout_does_not_say_launch(patched_run):
     """A validate that ran out of time must not tell the user to start ComfyUI."""
-
-    def _timeout(*_a, **_k):
-        raise ComfyCliError("comfy validate timed out", timed_out=True)
-
-    monkeypatch.setattr(server, "_run_comfy", _timeout)
+    patched_run(raises=subprocess.TimeoutExpired(cmd="comfy", timeout=60))
 
     result = server._local_template_check("wf.json")
 
     assert result["checked"] is False
     assert result["reason"] == "check_timed_out"
     assert "launch_comfyui" not in result["summary"]
+    assert "still written" in result["summary"]
     assert "validate_workflow" in result["summary"]
+
+
+def test_get_template_timeout_routes_retry_through_fetch_template(patched_run):
+    """get_template's scratch copy is deleted, so the retry cannot name its path."""
+    patched_run(raises=subprocess.TimeoutExpired(cmd="comfy", timeout=60))
+
+    result = server._local_template_check("wf.json", written=False)
+
+    assert "still written" not in result["summary"]
+    assert "fetch_template" in result["summary"]
