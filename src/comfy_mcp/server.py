@@ -15466,11 +15466,19 @@ def _workflow_catalog_args() -> tuple[str, ...]:
     write's pairing come from a catalog that is not the one the run uses. Same
     resolver ``workflow_models`` forwards through; empty when nothing is
     configured or discovered, so comfy-cli (and ``COMFY_LOCAL_URL``) decide.
+
+    LOOPBACK ONLY (Desktop's port, an SSH tunnel). In local mode comfy-cli
+    fetches a live catalog only from a loopback host and refuses any other, so
+    forwarding a non-loopback remote would break all three tools outright. That
+    case keeps today's behaviour; ``validate_workflow`` has the same limit
+    (``target._reject_remote_live_catalog``).
     """
     forward = target._forward_target()
     if forward is None:
         return ()
     host, port, _source = forward
+    if not target._host_is_loopback(host):
+        return ()
     return ("--host", host, "--port", str(port))
 
 

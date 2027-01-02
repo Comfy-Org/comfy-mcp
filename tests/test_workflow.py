@@ -1677,13 +1677,13 @@ def _slot_verb_argvs(calls):
         (lambda: server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"]), "vary"),
     ],
 )
-def test_slot_verbs_forward_a_configured_remote(monkeypatch, patched_run, tool, verb):
-    """A configured remote reaches every catalog read, the guard's probe included.
+def test_slot_verbs_forward_a_loopback_target(monkeypatch, patched_run, tool, verb):
+    """A loopback target (SSH tunnel) reaches every catalog read, probe included.
 
-    Without `--host/--port` comfy-cli pairs slot names against this machine's
-    default address (or its cached dump) while `run_workflow` runs on the remote.
+    Without `--host/--port` comfy-cli pairs slot names against its default
+    address (or its cached dump) while `run_workflow` runs on the tunnel.
     """
-    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    monkeypatch.setenv("COMFYUI_URL", "http://127.0.0.1:9001")
     calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
 
     tool()
@@ -1691,7 +1691,7 @@ def test_slot_verbs_forward_a_configured_remote(monkeypatch, patched_run, tool, 
     argvs = _slot_verb_argvs(calls)
     assert argvs, calls
     for cmd in argvs:
-        assert cmd[cmd.index("--host") + 1] == "gpu.example", cmd
+        assert cmd[cmd.index("--host") + 1] == "127.0.0.1", cmd
         assert cmd[cmd.index("--port") + 1] == "9001", cmd
     assert any(cmd[1] == verb for cmd in argvs)
 
@@ -1722,4 +1722,21 @@ def test_slot_verbs_forward_nothing_without_a_target(patched_run):
     server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"])
 
     for cmd in _slot_verb_argvs(calls):
+        assert "--host" not in cmd and "--port" not in cmd, cmd
+
+
+def test_slot_verbs_do_not_forward_a_non_loopback_remote(monkeypatch, patched_run):
+    """comfy-cli refuses a live catalog from a non-loopback host in local mode.
+
+    Forwarding it would break all three tools, so that case is left as it was.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    server.list_workflow_slots("/tmp/flux.json")
+    server.set_workflow_slot("/tmp/flux.json", ["3.seed=42"])
+
+    argvs = _slot_verb_argvs(calls)
+    assert argvs
+    for cmd in argvs:
         assert "--host" not in cmd and "--port" not in cmd, cmd
