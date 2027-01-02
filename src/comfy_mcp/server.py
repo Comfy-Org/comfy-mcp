@@ -15395,7 +15395,13 @@ def workflow_models(workflow_path: str, object_info_path: str = "") -> Any:
     if not object_info_path:
         forward = target._forward_target()
         if forward is not None:
-            host, port, _source = forward
+            host, port, source = forward
+            # comfy-cli refuses a live catalog from a non-loopback host in local
+            # mode and tells the user to start ComfyUI or pass `--where cloud`,
+            # neither of which applies here. Refuse up front with the route that
+            # works for any target, as `validate_workflow` does.
+            if not target._host_is_loopback(host):
+                target._reject_remote_live_catalog("models", host, port, source)
             args = (*args, "--host", host, "--port", str(port))
     try:
         # Under the ~120s client budget (`download_model` uses 110s for the same

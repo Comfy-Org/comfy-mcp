@@ -1,7 +1,7 @@
 """``workflow_models``: a thin passthrough to ``comfy workflow models``.
 
 Pins the argv (bare positional, ``--input`` for a saved catalog, the target
-forwarded only when one resolves), that comfy-cli's report comes back untouched
+forwarded only when one resolves, refused up front when it is not loopback), that comfy-cli's report comes back untouched
 (its ``missing[].download`` keys are exactly ``download_model``'s arguments), the
 missing-verb upgrade message, and that a remote answer carries the
 "download_model writes locally" note.
@@ -102,8 +102,9 @@ def test_saved_catalog_is_forwarded_and_no_target(patched_run, monkeypatch):
     assert "comfy_target_note" not in result
 
 
-def test_configured_target_is_forwarded_and_noted(patched_run, monkeypatch):
-    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+def test_configured_loopback_target_is_forwarded_and_noted(patched_run, monkeypatch):
+    # An SSH tunnel to a remote: comfy-cli reads a loopback catalog live.
+    monkeypatch.setenv("COMFYUI_URL", "http://127.0.0.1:9001")
     calls = patched_run(envelope(data=REPORT))
 
     result = server.workflow_models("wf.json")
@@ -113,14 +114,34 @@ def test_configured_target_is_forwarded_and_noted(patched_run, monkeypatch):
         "models",
         "wf.json",
         "--host",
-        "gpu.example",
+        "127.0.0.1",
         "--port",
         "9001",
     ]
     note = result["comfy_target_note"]
-    assert note["host"] == "gpu.example"
+    assert note["host"] == "127.0.0.1"
     assert "download_model" in note["note"]
     assert result["missing"] == TYPED_MISSING
+
+
+def test_non_loopback_target_is_refused_with_the_saved_catalog_route(
+    patched_run, monkeypatch
+):
+    # comfy-cli refuses a live catalog from a non-loopback host in local mode
+    # ("start ComfyUI" / "--where cloud", both wrong here), so the tool refuses
+    # first, names `object_info_path`, and never shells out.
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data=REPORT))
+
+    with pytest.raises(server.ComfyCliError) as info:
+        server.workflow_models("wf.json")
+
+    assert calls == []
+    assert info.value.code == target.REMOTE_LIVE_CATALOG_CODE
+    message = str(info.value)
+    assert "workflow_models" in message
+    assert "object_info_path" in message
+    assert "--where" not in message
 
 
 def test_discovered_desktop_port_is_forwarded_with_a_download_caveat(
