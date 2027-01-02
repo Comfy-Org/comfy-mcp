@@ -13548,10 +13548,10 @@ async def workflow_deps(workflow_path: str) -> Any:
     an embedded workflow. Nothing is installed or changed.
 
     Returns:
-        ComfyUI-Manager's manifest verbatim: ``{"custom_nodes": {"<pack-id-or-
-        repo-url>": {"state": "installed"|"not-installed"|..., ...}},
-        "unknown_nodes": [...]}``. ``not-installed`` keys are the
-        ``install_node`` list; ``unknown_nodes`` need a human.
+        Manager's manifest: ``{"custom_nodes": {"<pack-id-or-repo-url>":
+        {"state": "installed"|"not-installed"|...}}, "unknown_nodes": [...]}``.
+        ``not-installed`` keys are the ``install_node`` list (see
+        ``target_note``); ``unknown_nodes`` need a human.
 
     Gotchas:
         - A key with ``/``, ``:`` or ``@`` is a repo URL, NOT a registry id —
@@ -13679,7 +13679,34 @@ async def workflow_deps(workflow_path: str) -> Any:
             with contextlib.suppress(BaseException):
                 await read_task
             raise
-    return manifest
+    return _with_deps_target_note(manifest)
+
+
+def _with_deps_target_note(manifest: Any) -> Any:
+    """Add ``target_note`` when the pack states may not describe the target.
+
+    ``deps-in-workflow`` runs ``--where local``: its ``state`` values are THIS
+    machine's custom nodes, and ``install_node`` (the documented next step for
+    ``not-installed``) refuses whenever :func:`target._unplaceable_target` names
+    a target. Without the note an agent installs nothing and keeps looping, or
+    tells the user packs are missing that the target may already have.
+    """
+    try:
+        unplaced = target._unplaceable_target()
+    except ComfyCliError:
+        unplaced = None  # a malformed value is reported by the tools that use it
+    if unplaced is None or not isinstance(manifest, dict):
+        return manifest
+    source, endpoint = unplaced
+    return {
+        **manifest,
+        "target_note": (
+            "these install states are THIS machine's custom nodes, possibly not "
+            f"those of the ComfyUI {source} points at ({endpoint}). install_node "
+            "refuses this configuration, so install a missing pack on that "
+            "ComfyUI's own host (its Manager or comfy-cli)."
+        ),
+    }
 
 
 # `--host` / `--port` landed on `comfy models` in comfy-cli 1.27.0 (`5f381e57`,

@@ -1596,6 +1596,40 @@ def test_workflow_deps_argv_and_manifest(patched_async_run):
     assert "comfy-mcp-deps-" in cmd[9]
 
 
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"COMFYUI_URL": "http://10.0.0.7:8188"},
+        {"COMFYUI_HOST": "10.0.0.7"},
+        {"COMFY_LOCAL_URL": "http://127.0.0.1:8189"},
+    ],
+)
+def test_workflow_deps_notes_local_states_under_a_target(
+    patched_async_run, monkeypatch, env
+):
+    """`not-installed` is this machine's, and install_node refuses here."""
+    for var in ("COMFYUI_URL", "COMFYUI_HOST", "COMFY_LOCAL_URL"):
+        monkeypatch.delenv(var, raising=False)
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    patched_async_run("saved", on_spawn=_writes(_DEPS_MANIFEST))
+
+    out = _workflow_deps("/tmp/flux.json")
+
+    assert out["custom_nodes"] == _DEPS_MANIFEST["custom_nodes"]
+    assert out["unknown_nodes"] == _DEPS_MANIFEST["unknown_nodes"]
+    note = out["target_note"]
+    assert "THIS machine's" in note and "install_node refuses" in note
+
+
+def test_workflow_deps_has_no_target_note_locally(patched_async_run, monkeypatch):
+    for var in ("COMFYUI_URL", "COMFYUI_HOST", "COMFY_LOCAL_URL"):
+        monkeypatch.delenv(var, raising=False)
+    patched_async_run("saved", on_spawn=_writes(_DEPS_MANIFEST))
+
+    assert _workflow_deps("/tmp/flux.json") == _DEPS_MANIFEST
+
+
 def test_workflow_deps_removes_its_temp_file(patched_async_run):
     """The round-trip through disk leaves nothing behind — file AND directory."""
     procs = patched_async_run("saved", on_spawn=_writes(_DEPS_MANIFEST))
