@@ -1024,20 +1024,29 @@ def test_run_template_guard_skipped_under_a_remote_target(patched_run, monkeypat
     assert _verbs(calls) == [["run-template", "api_minimax"]]
 
 
-def test_run_template_guard_is_charged_to_the_call_budget(patched_run):
-    """One deadline: each guard child gets at most its share of the budget, and
-    the run is handed only what is left of it."""
+def test_run_template_guard_is_charged_to_the_call_budget(patched_run, monkeypatch):
+    """One deadline: a slow fetch shrinks the probe's timeout, the run's budget
+    and the engine's --timeout by the time it took."""
     calls = patched_run(replies=_guarded_replies())
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(server.time, "monotonic", lambda: clock["t"])
+    real = server._run_comfy
+
+    def slow_fetch(*args, **kwargs):
+        if args[:2] == ("templates", "fetch"):
+            clock["t"] += 10.0
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_run_comfy", slow_fetch)
 
     _run_template("api_minimax", params={"prompt": "a cat"}, wait=False)
 
     share = server._RUN_TEMPLATE_ASYNC_TIMEOUT * server._RUN_TEMPLATE_GUARD_SHARE
-    assert calls[0]["timeout"] <= share
-    assert calls[1]["timeout"] <= share
-    assert (
-        calls[-1]["timeout"]
-        <= server._RUN_TEMPLATE_ASYNC_TIMEOUT + server._RUN_TEMPLATE_TIMEOUT_GRACE
-    )
+    assert calls[0]["timeout"] == share
+    assert calls[1]["timeout"] == share - 10.0
+    left = server._RUN_TEMPLATE_ASYNC_TIMEOUT - 10.0
+    assert calls[-1]["timeout"] == left + server._RUN_TEMPLATE_TIMEOUT_GRACE
+    assert f"--timeout={int(left)}" in calls[-1]["cmd"]
 
 
 def test_run_template_guard_fails_open_on_an_exhausted_share(patched_run, monkeypatch):

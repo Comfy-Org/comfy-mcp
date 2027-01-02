@@ -6766,8 +6766,14 @@ def _run_template_argv(
     """
     budget = timeout_seconds if wait else _RUN_TEMPLATE_ASYNC_TIMEOUT
     args = ["run-template", name, *param_args]
-    args.append(f"--timeout={max(1, int(min(budget, _RUN_TEMPLATE_EVENT_TIMEOUT)))}")
+    args.append(_run_template_engine_timeout(budget))
     return args, budget
+
+
+def _run_template_engine_timeout(budget: float) -> str:
+    """The ``--timeout`` flag for a parent ``budget``: lowered to it, never raised
+    above comfy-cli's 120s default, an int (see :func:`_run_template_argv`)."""
+    return f"--timeout={max(1, int(min(budget, _RUN_TEMPLATE_EVENT_TIMEOUT)))}"
 
 
 async def _run_template_exec(
@@ -6914,7 +6920,14 @@ async def run_template(
             budget * _RUN_TEMPLATE_GUARD_SHARE,
         )
         # Whole seconds: sub-second bookkeeping is noise next to the grace.
-        budget = max(1.0, budget - math.floor(time.monotonic() - started))
+        spent = math.floor(time.monotonic() - started)
+        if spent:
+            # Re-lower the engine's deadline to the reduced budget too, so the
+            # parent keeps its grace over it and comfy-cli still reports its
+            # own timeout instead of being killed mid-write.
+            engine_flag = _run_template_engine_timeout(budget)
+            budget = max(1.0, budget - spent)
+            args[args.index(engine_flag)] = _run_template_engine_timeout(budget)
     if await _resolve_template_spend_consent(name, confirm_spend, ctx):
         # comfy-cli's paid-node consent for run-template; a bare boolean flag.
         args.append("--allow-spend")
