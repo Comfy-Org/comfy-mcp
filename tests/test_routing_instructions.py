@@ -490,6 +490,7 @@ def test_template_fix_advice_says_install_and_update_refuse_under_a_target():
     start = FLAT.find('On `{"checked": true, "runnable": false}`')
     assert start != -1
     clause = FLAT[start : FLAT.find("instead of running it", start)]
+    assert "update ComfyUI/nodes" in clause
     assert "`install_node` a missing pack" in clause
     assert (
         "both refuse if `COMFYUI_URL`/`_HOST`, even loopback, or "
