@@ -469,7 +469,7 @@ def test_vary_workflow_option_value_guards_read_the_first_char_only(patched_run)
         "/tmp/flux.json", ['6.text=["a -b", "c"]'], out_dir="./out-dir"
     )
 
-    assert calls[0]["cmd"][4:] == [
+    assert calls[-1]["cmd"][4:] == [
         "workflow",
         "vary",
         "/tmp/flux.json",
@@ -505,7 +505,7 @@ def test_vary_workflow_argv_repeats_slot_flag(patched_run):
     )
     assert result == {"variants": 3}
 
-    cmd = calls[0]["cmd"]
+    cmd = calls[-1]["cmd"]
     assert cmd[4:] == [
         "workflow",
         "vary",
@@ -525,7 +525,7 @@ def test_vary_workflow_forwards_out_dir(patched_run, tmp_path):
     out = tmp_path / "variants"
     server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"], out_dir=str(out))
 
-    assert calls[0]["cmd"][4:] == [
+    assert calls[-1]["cmd"][4:] == [
         "workflow",
         "vary",
         "/tmp/flux.json",
@@ -583,7 +583,7 @@ def test_vary_workflow_allows_an_out_dir_at_the_ceiling(patched_run):
 
     server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"], out_dir=at_ceiling)
 
-    assert calls[0]["cmd"][-2:] == ["--out-dir", at_ceiling]
+    assert calls[-1]["cmd"][-2:] == ["--out-dir", at_ceiling]
 
 
 def test_vary_workflow_accepts_json_quoted_comma_bearing_prompt(patched_run):
@@ -601,7 +601,7 @@ def test_vary_workflow_accepts_json_quoted_comma_bearing_prompt(patched_run):
     )
     server.vary_workflow("/tmp/flux.json", [slot, "3.seed=[1,2]"])
 
-    assert calls[0]["cmd"][4:] == [
+    assert calls[-1]["cmd"][4:] == [
         "workflow",
         "vary",
         "/tmp/flux.json",
@@ -726,7 +726,7 @@ def test_vary_workflow_defers_unparseably_nested_slot_to_the_engine(
 
     server.vary_workflow("/tmp/flux.json", [slot])
 
-    assert calls[0]["cmd"][4:] == [
+    assert calls[-1]["cmd"][4:] == [
         "workflow",
         "vary",
         "/tmp/flux.json",
@@ -737,7 +737,7 @@ def test_vary_workflow_defers_unparseably_nested_slot_to_the_engine(
     # No sticky state: the injected failure is scoped to `nested`, so a normal
     # entry right behind it still goes through the guard and out to the engine.
     server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"])
-    assert calls[1]["cmd"][4:][-2:] == ["--slot", "3.seed=[1,2]"]
+    assert calls[-1]["cmd"][4:][-2:] == ["--slot", "3.seed=[1,2]"]
 
 
 def test_vary_workflow_survives_a_real_recursion_error(patched_run):
@@ -777,8 +777,12 @@ def test_vary_workflow_survives_a_real_recursion_error(patched_run):
     server.vary_workflow("/tmp/flux.json", [slot])
     server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"])
 
-    assert len(calls) == 2
-    assert calls[1]["cmd"][4:][-2:] == ["--slot", "3.seed=[1,2]"]
+    # Each call is a mis-pairing probe (`workflow slots`) then the `vary`.
+    assert [c["cmd"][4:][:2] for c in calls] == [
+        ["workflow", "slots"],
+        ["workflow", "vary"],
+    ] * 2
+    assert calls[-1]["cmd"][4:][-2:] == ["--slot", "3.seed=[1,2]"]
 
 
 def test_vary_workflow_defers_oversized_int_literal_to_the_engine(patched_run):
@@ -797,7 +801,13 @@ def test_vary_workflow_defers_oversized_int_literal_to_the_engine(patched_run):
     slot = "3.seed=[" + "9" * 5_000 + "]"
     server.vary_workflow("/tmp/flux.json", [slot])
 
-    assert calls[0]["cmd"][4:] == ["workflow", "vary", "/tmp/flux.json", "--slot", slot]
+    assert calls[-1]["cmd"][4:] == [
+        "workflow",
+        "vary",
+        "/tmp/flux.json",
+        "--slot",
+        slot,
+    ]
 
 
 def test_vary_workflow_slot_error_bound_survives_repr_escaping(no_spawn):
@@ -883,7 +893,13 @@ def test_vary_workflow_defers_unspawnably_long_slot_to_the_engine(patched_run):
     slot = f"3.seed={oversized}"
     server.vary_workflow("/tmp/flux.json", [slot])
 
-    assert calls[0]["cmd"][4:] == ["workflow", "vary", "/tmp/flux.json", "--slot", slot]
+    assert calls[-1]["cmd"][4:] == [
+        "workflow",
+        "vary",
+        "/tmp/flux.json",
+        "--slot",
+        slot,
+    ]
 
 
 def test_vary_workflow_size_gate_counts_bytes_not_characters(patched_run):
@@ -907,7 +923,13 @@ def test_vary_workflow_size_gate_counts_bytes_not_characters(patched_run):
 
     server.vary_workflow("/tmp/flux.json", [slot])
 
-    assert calls[0]["cmd"][4:] == ["workflow", "vary", "/tmp/flux.json", "--slot", slot]
+    assert calls[-1]["cmd"][4:] == [
+        "workflow",
+        "vary",
+        "/tmp/flux.json",
+        "--slot",
+        slot,
+    ]
 
 
 def test_vary_workflow_still_checks_a_slot_just_under_the_spawn_limit(no_spawn):
@@ -1048,7 +1070,7 @@ def test_vary_workflow_structured_slot_serializes_values_as_json_array(patched_r
     )
     assert result == {"count": 2}
 
-    assert calls[0]["cmd"][4:] == [
+    assert calls[-1]["cmd"][4:] == [
         "workflow",
         "vary",
         "/tmp/flux.json",
@@ -1067,7 +1089,7 @@ def test_vary_workflow_structured_slot_preserves_element_types(patched_run):
         "/tmp/flux.json", [{"address": "6.text", "values": ["true", 1]}]
     )
 
-    slot = calls[0]["cmd"][4:][-1]
+    slot = calls[-1]["cmd"][4:][-1]
     assert slot == '6.text=["true", 1]'
     assert json.loads(slot.partition("=")[2]) == ["true", 1]
 
@@ -1081,7 +1103,7 @@ def test_vary_workflow_mixes_string_and_structured_slots(patched_run):
         ["3.seed=[1,2]", {"address": "6.text", "values": ["a cat", "a dog"]}],
     )
 
-    assert calls[0]["cmd"][4:] == [
+    assert calls[-1]["cmd"][4:] == [
         "workflow",
         "vary",
         "/tmp/flux.json",
@@ -1280,7 +1302,7 @@ def test_vary_workflow_string_form_still_allows_an_empty_array(patched_run):
 
     server.vary_workflow("/tmp/flux.json", ["6.text=[]"])
 
-    assert calls[0]["cmd"][4:] == [
+    assert calls[-1]["cmd"][4:] == [
         "workflow",
         "vary",
         "/tmp/flux.json",
@@ -1418,6 +1440,132 @@ def test_set_workflow_slot_allows_an_unaffected_slot(patched_run):
     server.set_workflow_slot("/tmp/h3.json", ["8.filename_prefix=out"])
 
     assert calls[-1]["cmd"][4:][:2] == ["workflow", "set-slot"]
+
+
+def test_vary_workflow_refuses_a_mispaired_target(patched_run):
+    """vary writes through the same comfy-cli slot pairing as set-slot, so a
+    mis-paired address lands in a different field of EVERY variant while the
+    call reports success. It gets the same refusal, and `vary` never runs."""
+    calls = patched_run(envelope(data=_MISPAIRED))
+
+    with pytest.raises(server.ComfyCliError) as exc:
+        server.vary_workflow("/tmp/h3.json", ["23.seed=[1,2]"])
+
+    assert "refusing to vary 23.seed" in str(exc.value)
+    assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
+
+
+@pytest.mark.parametrize("entry", [" 23.seed=[1,2]", "23.seed =[1,2]"])
+def test_vary_workflow_refuses_a_padded_mispaired_address(patched_run, entry):
+    """comfy-cli strips the address before pairing, so padding must not slip past."""
+    calls = patched_run(envelope(data=_MISPAIRED))
+
+    with pytest.raises(server.ComfyCliError, match="refusing to vary 23.seed"):
+        server.vary_workflow("/tmp/h3.json", [entry])
+
+    assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
+
+
+def test_set_workflow_slot_refuses_a_padded_mispaired_address(patched_run):
+    patched_run(envelope(data=_MISPAIRED))
+
+    with pytest.raises(server.ComfyCliError, match="refusing to set 23.seed"):
+        server.set_workflow_slot("/tmp/h3.json", ["23.seed =42"])
+
+
+def test_vary_workflow_refuses_a_structured_mispaired_target(patched_run):
+    """The structured form renders to the same `ADDR=[...]` and is held to it."""
+    calls = patched_run(envelope(data=_MISPAIRED))
+
+    with pytest.raises(server.ComfyCliError, match="refusing to vary 23.seed"):
+        server.vary_workflow("/tmp/h3.json", [{"address": "23.seed", "values": [1, 2]}])
+
+    assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
+
+
+def test_vary_workflow_refuses_a_sibling_of_a_suspect_slot(patched_run):
+    """A positional shift mis-pairs every later slot on the node, including a
+    sibling whose value happens to fit its type, so the whole node is refused."""
+    data = {
+        **_MISPAIRED,
+        "slots": [
+            *_MISPAIRED["slots"],
+            {
+                "address": "23.prompt",
+                "name": "prompt",
+                "type": "STRING",
+                "current_value": "x",
+            },
+        ],
+    }
+    calls = patched_run(envelope(data=data))
+
+    with pytest.raises(server.ComfyCliError, match="refusing to vary 23.prompt"):
+        server.vary_workflow("/tmp/h3.json", ['23.prompt=["a", "b"]'])
+
+    assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
+
+
+@pytest.mark.parametrize(
+    ("suspect", "target"),
+    [("23.seed", "23.model.width"), ("23.model.width", "23.seed")],
+)
+def test_vary_workflow_groups_dotted_sub_inputs_by_node_id(
+    patched_run, monkeypatch, suspect, target
+):
+    """Dynamic-combo sub-inputs are listed as `23.model.width`; they share node 23
+    with `23.seed`, so a suspect on either refuses a write to the other."""
+    data = {
+        "workflow": "/tmp/h3.json",
+        "count": 2,
+        "slots": [
+            {
+                "address": "23.seed",
+                "name": "seed",
+                "type": "INT",
+                "current_value": "42",
+            },
+            {
+                "address": "23.model.width",
+                "name": "width",
+                "type": "INT",
+                "current_value": "512",
+            },
+        ],
+    }
+    patched_run(envelope(data=data))
+    flagged = {**data, "suspect_slots": [suspect]}
+    monkeypatch.setattr(server, "_flag_mispaired_slots", lambda payload: flagged)
+
+    with pytest.raises(server.ComfyCliError, match=f"refusing to vary {target}"):
+        server.vary_workflow("/tmp/h3.json", [f"{target}=[1,2]"])
+
+
+def test_mispaired_refusal_bounds_the_echoed_targets(patched_run):
+    """A caller-supplied address on a suspect node is echoed clipped and marked."""
+    patched_run(envelope(data=_MISPAIRED))
+    address = "23." + "x" * 10_000
+
+    with pytest.raises(server.ComfyCliError) as exc:
+        server.vary_workflow("/tmp/h3.json", [f"{address}=[1,2]"])
+
+    message = str(exc.value)
+    assert address not in message
+    cap = server.errors._MAX_ERROR_FIELD_CHARS
+    assert f"refusing to vary {address[:cap]}...: comfy-cli reports" in message
+
+
+def test_vary_workflow_allows_an_unaffected_slot(patched_run):
+    """Only the mis-paired addresses are blocked."""
+    calls = patched_run(envelope(data=_MISPAIRED))
+
+    slot = '8.filename_prefix=["a", "b"]'
+    server.vary_workflow("/tmp/h3.json", [slot])
+
+    assert [c["cmd"][4:] for c in calls] == [
+        ["workflow", "slots", "/tmp/h3.json"],
+        ["workflow", "vary", "/tmp/h3.json", "--slot", slot],
+    ]
 
 
 # ---------------------------------------------------------------------------
