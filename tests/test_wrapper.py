@@ -6032,7 +6032,62 @@ def test_update_comfyui_forwards_each_accepted_target(patched_plain_run, target)
     # is gated — so one call shape covers all three.
     _update(target, confirm_update_all=True)
 
-    assert calls[0]["cmd"][4:] == ["update", target]
+    # `all` also carries `--exit-on-fail` (see the next test); the version is
+    # unreadable under this fake, which fails OPEN to the flag.
+    expected = ["update", target] + (["--exit-on-fail"] if target == "all" else [])
+    assert calls[0]["cmd"][4:] == expected
+
+
+def test_update_all_failed_pack_raises_instead_of_ok(patched_run):
+    """A pack that fails to update surfaces as an error, not ``ok: True``.
+
+    Without `--exit-on-fail`, `comfy update all` swallows cm-cli's exit 1 and
+    exits 0, which the plain-text synthesis reported as success. With it,
+    comfy-cli emits `update_custom_nodes_failed`, and that must propagate.
+    """
+    calls = patched_run(
+        {
+            "type": "envelope",
+            "ok": False,
+            "error": {
+                "code": "update_custom_nodes_failed",
+                "message": "`cm-cli update all` failed with exit code 1.",
+            },
+        },
+        returncode=1,
+    )
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _update("all", confirm_update_all=True)
+
+    assert excinfo.value.code == "update_custom_nodes_failed"
+    assert "--exit-on-fail" in calls[0]["cmd"]
+
+
+@pytest.mark.parametrize(
+    ("version", "flagged"),
+    [((1, 14, 9), False), ((1, 15, 0), True), ((1, 33, 0), True)],
+)
+def test_update_all_exit_on_fail_respects_cli_floor(
+    patched_plain_run, monkeypatch, version, flagged
+):
+    """A comfy-cli older than 1.15.0 rejects `--exit-on-fail`, so it is not sent."""
+    monkeypatch.setattr(server, "_checked_comfy_version", lambda: version)
+    calls = patched_plain_run(0, stderr="done")
+
+    _update("all", confirm_update_all=True)
+
+    assert ("--exit-on-fail" in calls[0]["cmd"]) is flagged
+
+
+@pytest.mark.parametrize("target", ["comfy", "cli"])
+def test_update_first_party_targets_carry_no_exit_on_fail(patched_plain_run, target):
+    """`comfy` and `cli` already exit non-zero on failure; argv is unchanged."""
+    calls = patched_plain_run(0, stderr="done")
+
+    _update(target)
+
+    assert "--exit-on-fail" not in calls[0]["cmd"]
 
 
 def test_update_comfyui_nonzero_exit_raises(patched_plain_run):

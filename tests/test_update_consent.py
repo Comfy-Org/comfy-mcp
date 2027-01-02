@@ -140,7 +140,7 @@ def test_approved_pack_update_runs_the_command(patched_plain_run):
     assert len(calls) == 1
     cmd = calls[0]["cmd"]
     assert cmd[1:4] == ["--json", "--where", "local"]  # global flags still first
-    assert cmd[4:] == ["update", "all"]
+    assert cmd[4:] == ["update", "all", "--exit-on-fail"]
     assert result["ok"] is True
 
 
@@ -299,7 +299,7 @@ def test_confirm_update_all_is_the_fallback_when_the_client_cannot_elicit(
     result = _update("all", confirm_update_all=True, ctx=ctx)
 
     assert ctx.elicitations == []
-    assert calls[0]["cmd"][4:] == ["update", "all"]
+    assert calls[0]["cmd"][4:] == ["update", "all", "--exit-on-fail"]
     assert result["ok"] is True
 
 

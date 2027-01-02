@@ -492,6 +492,8 @@ _STREAM_LINE_LIMIT = 1024 * 1024
 # message for a raw Click usage dump.
 _MIN_COMFY_CLI = (1, 14, 0)
 _MIN_COMFY_CLI_STR = "1.14.0"
+# First comfy-cli whose `comfy update` takes `--exit-on-fail` (comfy-cli #676).
+_MIN_UPDATE_EXIT_ON_FAIL_COMFY_CLI = (1, 15, 0)
 
 # comfy-cli's unstamped placeholder, exempted from the floor above.
 #
@@ -9943,9 +9945,8 @@ async def update_comfyui(
         text here, no JSON envelope).
 
     Gotchas:
-        - For ``target="all"``, ``ok: True`` is NOT proof every pack updated —
-          the node manager swallows a per-pack failure and still exits 0. Read
-          ``message`` and re-check ``server_info``'s ``freshness.packs``.
+        - ``target="all"``: a failed pack raises on comfy-cli 1.15+; older
+          ones still say ``ok: True``; re-check ``server_info`` packs.
         - Restart afterward: a running ComfyUI keeps the code it loaded at
           boot (``target="cli"`` needs no restart).
         - One update at a time: refused immediately while another update (or
@@ -9994,6 +9995,18 @@ async def update_comfyui(
     # caller. Acquired AFTER target validation so a bad target is still rejected
     # while an update is running, and after consent so a declined call never
     # blocks an update that is legitimately in flight.
+    # `comfy update all` exits 0 when a pack fails to update unless it is given
+    # `--exit-on-fail`: without the flag comfy-cli swallows cm-cli's exit 1, so
+    # the `plain_ok` synthesis would report `ok: True` for a failed update. With
+    # it, comfy-cli emits `update_custom_nodes_failed` and this raises. The flag
+    # arrived in comfy-cli 1.15.0, above `_MIN_COMFY_CLI`, so an older CLI (which
+    # would reject it as an unknown option) keeps the old argv. Fails OPEN on an
+    # unreadable version, like the other per-verb floors.
+    extra: tuple[str, ...] = ()
+    if normalized == _UPDATE_ALL_TARGET:
+        version = _checked_comfy_version()
+        if version is None or version >= _MIN_UPDATE_EXIT_ON_FAIL_COMFY_CLI:
+            extra = ("--exit-on-fail",)
     if not _UPDATE_LOCK.acquire(blocking=False):
         raise ComfyCliError(_UPDATE_BUSY)
     try:
@@ -10004,6 +10017,7 @@ async def update_comfyui(
             _run_comfy,
             "update",
             normalized,
+            *extra,
             timeout=_UPDATE_TIMEOUT,
             plain_ok=True,
         )
