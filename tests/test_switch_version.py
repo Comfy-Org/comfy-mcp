@@ -335,7 +335,7 @@ def test_refuses_while_a_local_comfyui_is_running(patched_plain_run, monkeypatch
     # `stop_comfyui` cannot stop a ComfyUI comfy-cli did not launch (the desktop
     # app, a terminal), so the refusal must not leave the agent looping between
     # two refusals: it names that case and hands the stop to the user.
-    assert "no recorded server" in str(excinfo.value)
+    assert "No ComfyUI is running in the background" in str(excinfo.value)
     assert "ask the user to close it" in str(excinfo.value)
 
 

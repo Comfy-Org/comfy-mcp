@@ -10455,7 +10455,9 @@ _RUNNING_REFUSAL = (
     "it serving half-replaced code. Call `stop_comfyui` first, then this tool, "
     "then `launch_comfyui` and `server_info` to confirm the new version. "
     "`stop_comfyui` only stops a ComfyUI that `launch_comfyui` started: if it "
-    "says there is no recorded server, this one was started outside comfy-cli "
+    'fails with "No ComfyUI is running in the background" (or '
+    "`no_recorded_server`) while ComfyUI is still up, it was started outside "
+    "comfy-cli "
     "(the desktop app or a terminal), so ask the user to close it there, then "
     "call this tool again. Nothing was changed."
 )
