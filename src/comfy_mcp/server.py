@@ -9791,7 +9791,7 @@ _UPDATE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="comfy-u
 
 
 class UpdateAllApproval(BaseModel):
-    """What the client returns from the custom-node-pack update prompt.
+    """What the client returns from the core-plus-custom-node-pack update prompt.
 
     Same affirmative-answer design as :class:`SpendApproval` and
     :class:`VersionSwitchApproval`, for the same reason: an accept that never
@@ -9802,19 +9802,19 @@ class UpdateAllApproval(BaseModel):
 
     approve: bool = Field(
         default=False,
-        title="Update every custom node pack installed in this ComfyUI?",
+        title="Update ComfyUI core and every custom node pack installed in this ComfyUI?",
         description=(
-            "Yes git-pulls and pip-installs every third-party node pack into "
-            "ComfyUI's Python environment, running code their authors have "
-            "published since you installed them. No cancels it and updates "
-            "nothing."
+            "Yes git-pulls ComfyUI core, then git-pulls and pip-installs every "
+            "third-party node pack into ComfyUI's Python environment, running "
+            "code their authors have published since you installed them. No "
+            "cancels it and updates nothing."
         ),
     )
 
 
 _UPDATE_ALL_APPROVAL_WORDING = _ApprovalWording(
     subject="node pack update",
-    what="updating the installed custom node packs",
+    what="updating ComfyUI core and the installed custom node packs",
     nothing_done="Nothing was updated.",
     # The route out for a client this server cannot prompt. As with the version
     # switch and the launch flags there is no engine-side durable consent to point

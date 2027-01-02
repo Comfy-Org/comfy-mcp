@@ -251,7 +251,10 @@ def test_a_client_that_errors_on_the_prompt_names_the_manual_route(patched_plain
         _update("all", confirm_update_all=True, ctx=_BoomCtx())
 
     message = str(excinfo.value)
-    assert "could not confirm updating the installed custom node packs" in message
+    assert (
+        "could not confirm updating ComfyUI core and the installed custom node packs"
+        in message
+    )
     assert "comfy update all" in message
     assert "Nothing was updated." in message
     assert calls == []
@@ -470,3 +473,18 @@ def test_update_all_consent_names_the_core_update(patched_plain_run):
     (prompt,) = ctx.elicitations
     assert "ComfyUI core" in prompt
     assert "not part of this" not in prompt
+
+
+def test_approval_field_names_the_core_update():
+    """The field a client may render as the question also says core is updated.
+
+    `update all` runs a `git pull` of ComfyUI core before the packs, so a client
+    that shows the schema's title or description instead of the prompt must not
+    present a narrower action than the one being approved.
+    """
+    from comfy_mcp.server import _UPDATE_ALL_APPROVAL_WORDING, UpdateAllApproval
+
+    field = UpdateAllApproval.model_fields["approve"]
+    assert "ComfyUI core" in field.title
+    assert "ComfyUI core" in field.description
+    assert "ComfyUI core" in _UPDATE_ALL_APPROVAL_WORDING.what
