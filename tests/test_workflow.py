@@ -1658,3 +1658,68 @@ def test_list_workflow_slots_node_hygiene(patched_run, bad):
         server.list_workflow_slots("/tmp/f.json", node=bad)
 
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Target forwarding: `workflow slots` / `set-slot` / `vary` read a live catalog
+# ---------------------------------------------------------------------------
+
+
+def _slot_verb_argvs(calls):
+    return [c["cmd"][4:] for c in calls if c["cmd"][4:5] == ["workflow"]]
+
+
+@pytest.mark.parametrize(
+    ("tool", "verb"),
+    [
+        (lambda: server.list_workflow_slots("/tmp/flux.json"), "slots"),
+        (lambda: server.set_workflow_slot("/tmp/flux.json", ["3.seed=42"]), "set-slot"),
+        (lambda: server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"]), "vary"),
+    ],
+)
+def test_slot_verbs_forward_a_configured_remote(monkeypatch, patched_run, tool, verb):
+    """A configured remote reaches every catalog read, the guard's probe included.
+
+    Without `--host/--port` comfy-cli pairs slot names against this machine's
+    default address (or its cached dump) while `run_workflow` runs on the remote.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    tool()
+
+    argvs = _slot_verb_argvs(calls)
+    assert argvs, calls
+    for cmd in argvs:
+        assert cmd[cmd.index("--host") + 1] == "gpu.example", cmd
+        assert cmd[cmd.index("--port") + 1] == "9001", cmd
+    assert any(cmd[1] == verb for cmd in argvs)
+
+
+def test_slot_verbs_forward_discovered_desktop_port(monkeypatch, patched_run):
+    """Comfy Desktop's discovered port is forwarded, as `workflow_models` does."""
+    monkeypatch.setattr(
+        server.target,
+        "_forward_target",
+        lambda: ("127.0.0.1", 8003, server.target._COMFY_DESKTOP_PORT_LOCK_SOURCE),
+    )
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    server.set_workflow_slot("/tmp/flux.json", ["3.seed=42"])
+
+    argvs = _slot_verb_argvs(calls)
+    assert [c[1] for c in argvs] == ["slots", "set-slot"]  # probe, then write
+    for cmd in argvs:
+        assert cmd[2:6] == ["--host", "127.0.0.1", "--port", "8003"] or (
+            cmd[-4:] == ["--host", "127.0.0.1", "--port", "8003"]
+        ), cmd
+
+
+def test_slot_verbs_forward_nothing_without_a_target(patched_run):
+    """Nothing configured or discovered: comfy-cli (and COMFY_LOCAL_URL) decide."""
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"])
+
+    for cmd in _slot_verb_argvs(calls):
+        assert "--host" not in cmd and "--port" not in cmd, cmd
