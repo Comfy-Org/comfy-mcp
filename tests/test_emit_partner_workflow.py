@@ -337,6 +337,50 @@ def test_emit_refuses_when_comfy_cli_lacks_the_emit_workflow_flag(
     assert server._emit_workflow_capability_probed is False  # not latched
 
 
+def test_emit_probe_crash_reports_the_cli_error_not_a_missing_flag(
+    monkeypatch, patched_run
+):
+    """A `generate --help` that crashes is not a comfy-cli without the flag.
+
+    Telling the user to upgrade a comfy-cli that may already carry
+    `--emit-workflow` sends them after the wrong fix and hides the real one,
+    which comfy-cli printed on stderr. Still refuses, still not latched.
+    """
+    monkeypatch.setattr(server, "_emit_workflow_capability_probed", False)
+    calls = patched_run(
+        "",
+        returncode=1,
+        stderr="Traceback (most recent call last):\nRuntimeError: no current event loop",
+    )
+
+    with pytest.raises(server.ComfyCliError) as err:
+        _emit("flux-pro", "/tmp/flux.json", params={"prompt": "a cat"})
+
+    msg = str(err.value)
+    assert "no current event loop" in msg
+    assert "exited 1" in msg
+    assert "does not recognise" not in msg
+    assert len(calls) == 1  # only the probe ran — never the spending call
+    assert server._emit_workflow_capability_probed is False
+
+
+def test_emit_probe_crash_reports_a_stdout_envelope_error(monkeypatch, patched_run):
+    """Under `--json` the failure can be an envelope on stdout, stderr empty."""
+    monkeypatch.setattr(server, "_emit_workflow_capability_probed", False)
+    patched_run(
+        envelope(
+            ok=False, error={"code": "config_error", "message": "workspace is broken"}
+        ),
+        returncode=1,
+    )
+
+    with pytest.raises(server.ComfyCliError) as err:
+        _emit("flux-pro", "/tmp/flux.json")
+
+    assert "workspace is broken" in str(err.value)
+    assert err.value.returncode == 1
+
+
 def test_emit_capability_probe_uses_generate_help_not_a_real_emit_call(
     monkeypatch, patched_run
 ):
