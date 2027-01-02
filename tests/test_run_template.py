@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 
 import pytest
 from conftest import _OK_STREAM, _RecordingCtx, envelope
@@ -146,6 +147,12 @@ def patched_streamed_run(patched_stream, monkeypatch):
         elif isinstance(stdout, dict):
             stdout = json.dumps(stdout) + "\n"
         procs = patched_stream(stdout)
+        # The mis-pairing guard's fetch + probe go through `subprocess.Popen`,
+        # which `patched_stream` does not fake; with a real `comfy` on PATH they
+        # would spawn it. The guard has its own tests on `patched_run`.
+        monkeypatch.setattr(
+            server, "_refuse_mispaired_template_params", lambda *a, **k: None
+        )
         calls: list[dict] = []
         real_streaming = server._run_comfy_streaming
 
@@ -713,9 +720,12 @@ def test_run_template_wait_false_submits_async(patched_run, monkeypatch):
 
     result = _run_template("image_flux2", params={"prompt": "x"}, wait=False)
 
+    # `calls[-1]`: a params run first fetches + probes the template
+    # (`_refuse_mispaired_template_params`); the run itself is the last spawn.
+
     assert result == {"prompt_id": "p9"}
-    assert calls[0]["cmd"][1:4] == ["--json", "--where", "local"]
-    assert calls[0]["cmd"][4:] == [
+    assert calls[-1]["cmd"][1:4] == ["--json", "--where", "local"]
+    assert calls[-1]["cmd"][4:] == [
         "run-template",
         "image_flux2",
         '--param=prompt="x"',
@@ -725,7 +735,7 @@ def test_run_template_wait_false_submits_async(patched_run, monkeypatch):
         "--async",
     ]
     assert (
-        calls[0]["timeout"]
+        calls[-1]["timeout"]
         == server._RUN_TEMPLATE_ASYNC_TIMEOUT + server._RUN_TEMPLATE_TIMEOUT_GRACE
     )
 
@@ -744,7 +754,7 @@ def test_run_template_wait_false_still_forwards_consent(patched_run):
         "api_seedance", params={"prompt": "x"}, confirm_spend=True, wait=False
     )
 
-    assert calls[0]["cmd"][4:] == [
+    assert calls[-1]["cmd"][4:] == [
         "run-template",
         "api_seedance",
         '--param=prompt="x"',
@@ -914,3 +924,244 @@ def test_instructions_mention_run_template(patched_run):
     instructions = server.mcp.instructions
 
     assert "run_template" in instructions
+
+
+# --- mis-paired slot guard ----------------------------------------------------
+
+# A dynamic-combo partner node whose object_info under-reports its inputs: the
+# `seed` name is paired onto a string value (see test_workflow's `_MISPAIRED`).
+_MISPAIRED_TEMPLATE = {
+    "count": 3,
+    "slots": [
+        {
+            "address": "8.format",
+            "name": "format",
+            "type": "COMBO",
+            "current_value": "auto",
+        },
+        {
+            "address": "23.seed",
+            "name": "seed",
+            "type": "INT",
+            "current_value": "MiniMax H3",
+        },
+        {"address": "6.text", "name": "prompt", "type": "STRING", "current_value": "x"},
+    ],
+}
+
+
+def _guarded_replies():
+    """fetch -> slots probe -> the run itself, one reply per spawn."""
+    return [
+        envelope(data={}),
+        envelope(data=_MISPAIRED_TEMPLATE),
+        envelope(data={"prompt_id": "p9"}),
+    ]
+
+
+def _verbs(calls):
+    return [c["cmd"][4:6] for c in calls]
+
+
+@pytest.mark.parametrize("key", ["23.seed", "seed", "SEED"])
+def test_run_template_refuses_a_mispaired_param(patched_run, key):
+    """run-template fills params through the same slot pairing as set-slot, so a
+    param on a mis-paired slot (by address or by unique name) is refused and
+    `run-template` never runs — nothing is spent."""
+    calls = patched_run(replies=_guarded_replies())
+
+    with pytest.raises(server.ComfyCliError, match="refusing to run 23.seed"):
+        _run_template("api_minimax", params={key: 7}, wait=False)
+
+    assert _verbs(calls) == [["templates", "fetch"], ["workflow", "slots"]]
+    fetched = calls[0]["cmd"][4:]
+    assert fetched[:3] == ["templates", "fetch", "api_minimax"]
+    assert fetched[3] == "--out"
+    # The probe reads the very file the fetch wrote, and it is cleaned up.
+    assert calls[1]["cmd"][6:] == [fetched[4]]
+    assert not os.path.exists(os.path.dirname(fetched[4]))
+
+
+def test_run_template_runs_an_unaffected_param(patched_run):
+    calls = patched_run(replies=_guarded_replies())
+
+    result = _run_template("api_minimax", params={"prompt": "a cat"}, wait=False)
+
+    assert result == {"prompt_id": "p9"}
+    assert _verbs(calls) == [
+        ["templates", "fetch"],
+        ["workflow", "slots"],
+        ["run-template", "api_minimax"],
+    ]
+
+
+def test_run_template_without_params_fetches_nothing(patched_run):
+    calls = patched_run(envelope(data={"prompt_id": "p9"}))
+
+    _run_template("api_minimax", wait=False)
+
+    assert _verbs(calls) == [["run-template", "api_minimax"]]
+
+
+def test_run_template_guard_fails_open_when_fetch_fails(patched_run):
+    """Best-effort: a fetch that cannot run must not block the run."""
+    calls = patched_run(
+        replies=[
+            server.ComfyCliError("offline"),
+            envelope(data={"prompt_id": "p9"}),
+        ]
+    )
+
+    assert _run_template("api_minimax", params={"seed": 7}, wait=False) == {
+        "prompt_id": "p9"
+    }
+    assert _verbs(calls)[-1] == ["run-template", "api_minimax"]
+
+
+def test_run_template_guard_skipped_under_a_remote_target(patched_run, monkeypatch):
+    """The probe only has the local catalog; a remote run pairs against the
+    remote's object_info, so a local verdict must not refuse it."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"prompt_id": "p9"}))
+
+    assert _run_template("api_minimax", params={"seed": 7}, wait=False) == {
+        "prompt_id": "p9"
+    }
+    assert _verbs(calls) == [["run-template", "api_minimax"]]
+
+
+def test_run_template_guard_probes_a_discovered_desktop(patched_run, monkeypatch):
+    """With nothing configured, run-template goes to a discovered Desktop port;
+    the slots probe must read that ComfyUI's catalog, not comfy-cli's default."""
+    monkeypatch.setattr(server.target, "_discover_comfy_desktop_port", lambda: 8003)
+    calls = patched_run(replies=_guarded_replies())
+
+    _run_template("api_minimax", params={"prompt": "a cat"}, wait=False)
+
+    assert _verbs(calls)[1] == ["workflow", "slots"]
+    assert calls[1]["env"]["COMFY_LOCAL_URL"] == "http://127.0.0.1:8003"
+    assert "--port" not in calls[1]["cmd"]
+    assert "--port" in calls[-1]["cmd"]
+
+
+def test_run_template_guard_probe_keeps_the_default_without_desktop(patched_run):
+    calls = patched_run(replies=_guarded_replies())
+
+    _run_template("api_minimax", params={"prompt": "a cat"}, wait=False)
+
+    assert "COMFY_LOCAL_URL" not in calls[1]["env"]
+
+
+def test_run_template_guard_survives_a_failed_target_lookup(patched_run, monkeypatch):
+    def boom():
+        raise OSError("lock dir unreadable")
+
+    monkeypatch.setattr(server.target, "_forward_target", boom)
+    calls = patched_run(replies=_guarded_replies())
+
+    with pytest.raises(server.ComfyCliError, match="refusing to run 23.seed"):
+        _run_template("api_minimax", params={"seed": 7}, wait=False)
+
+    assert "COMFY_LOCAL_URL" not in calls[1]["env"]
+
+
+def test_run_template_guard_is_charged_to_the_call_budget(patched_run, monkeypatch):
+    """One deadline: a slow fetch shrinks the probe's timeout, the run's budget
+    and the engine's --timeout by the time it took."""
+    calls = patched_run(replies=_guarded_replies())
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(server.time, "monotonic", lambda: clock["t"])
+    real = server._run_comfy
+
+    def slow_fetch(*args, **kwargs):
+        if args[:2] == ("templates", "fetch"):
+            clock["t"] += 10.0
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_run_comfy", slow_fetch)
+
+    _run_template("api_minimax", params={"prompt": "a cat"}, wait=False)
+
+    share = server._RUN_TEMPLATE_ASYNC_TIMEOUT * server._RUN_TEMPLATE_GUARD_SHARE
+    assert calls[0]["timeout"] == share
+    assert calls[1]["timeout"] == share - 10.0
+    left = server._RUN_TEMPLATE_ASYNC_TIMEOUT - 10.0
+    assert calls[-1]["timeout"] == left + server._RUN_TEMPLATE_TIMEOUT_GRACE
+    assert f"--timeout={int(left)}" in calls[-1]["cmd"]
+
+
+def test_run_template_guard_fails_open_on_an_exhausted_share(patched_run, monkeypatch):
+    calls = patched_run(envelope(data={"prompt_id": "p9"}))
+    monkeypatch.setattr(server, "_RUN_TEMPLATE_GUARD_SHARE", 0.0)
+
+    assert _run_template("api_minimax", params={"seed": 7}, wait=False) == {
+        "prompt_id": "p9"
+    }
+    assert _verbs(calls) == [["run-template", "api_minimax"]]
+
+
+def test_run_template_guard_fails_open_when_scratch_dir_fails(patched_run, monkeypatch):
+    calls = patched_run(envelope(data={"prompt_id": "p9"}))
+
+    def boom(*a, **k):
+        raise OSError("no space")
+
+    monkeypatch.setattr(server.tempfile, "mkdtemp", boom)
+
+    assert _run_template("api_minimax", params={"seed": 7}, wait=False) == {
+        "prompt_id": "p9"
+    }
+    assert _verbs(calls) == [["run-template", "api_minimax"]]
+
+
+def test_run_template_refusal_points_at_fetch_then_run_workflow(patched_run):
+    patched_run(replies=_guarded_replies())
+
+    with pytest.raises(server.ComfyCliError) as err:
+        _run_template("api_minimax", params={"seed": 7}, wait=False)
+
+    assert "fetch_template" in str(err.value)
+    assert "run_workflow" in str(err.value)
+
+
+def test_run_template_guard_runs_on_the_streaming_path(patched_stream, monkeypatch):
+    """`wait=True` is guarded too, with its share of the caller's budget."""
+    seen = []
+    monkeypatch.setattr(
+        server,
+        "_refuse_mispaired_template_params",
+        lambda name, params, budget: seen.append((name, params, budget)),
+    )
+    patched_stream(_OK_STREAM)
+
+    _run_template("api_minimax", params={"seed": 7}, timeout_seconds=200.0)
+
+    assert seen == [
+        ("api_minimax", {"seed": 7}, 200.0 * server._RUN_TEMPLATE_GUARD_SHARE)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("listed", "key"), [("115:75.seed", "115/75.seed"), ("115/75.seed", "115:75.seed")]
+)
+def test_run_template_guard_matches_either_subgraph_separator(patched_run, listed, key):
+    slots = {
+        "count": 1,
+        "slots": [
+            {"address": listed, "name": "seed", "type": "INT", "current_value": "x"}
+        ],
+    }
+    calls = patched_run(
+        replies=[envelope(data={}), envelope(data=slots), envelope(data={})]
+    )
+
+    with pytest.raises(server.ComfyCliError, match="refusing to run 115/75.seed"):
+        _run_template("api_minimax", params={key: 7}, wait=False)
+
+    assert _verbs(calls) == [["templates", "fetch"], ["workflow", "slots"]]
+
+
+def test_resolve_slot_names_ignores_rows_without_an_address():
+    slots = [{"name": "seed"}, {"address": "23.seed", "name": "seed"}]
+
+    assert server._resolve_slot_names({"seed", "None"}, slots) == {"23.seed", "None"}

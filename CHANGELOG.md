@@ -11,6 +11,11 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- `run_template` with `params` now refuses, before any spend, a param aimed at
+  a slot whose name and value comfy-cli paired wrongly (the same refusal
+  `set_workflow_slot` and `vary_workflow` give). Skipped under a remote
+  `COMFYUI_URL` / `COMFYUI_HOST`; best-effort, with at most a quarter of the
+  call's time budget.
 - The server instructions' advice for a template that cannot run (update
   ComfyUI, `install_node` a missing pack) now says both refuse under a remote
   target or `COMFY_LOCAL_URL`, so the fix goes on that ComfyUI's host.
