@@ -15705,16 +15705,25 @@ def _refuse_mispaired_targets(
             # A positional mis-pairing shifts every later slot on the node, and
             # only a type-contradicting value gets flagged, so a sibling holding
             # a type-compatible value is just as mis-paired. Refuse any target
-            # on a node (address up to the last `.`) that owns a suspect slot.
-            suspect_nodes = {a.rpartition(".")[0] for a in suspect}
+            # on a node that owns a suspect slot. The node is the address up to
+            # the FIRST `.`: node ids (subgraph `115/75` included) carry no dot,
+            # while newer comfy-cli lists dynamic-combo sub-inputs under dotted
+            # names (`23.model.width`), which a last-dot split would file under
+            # a node `23.model` and miss.
+            suspect_nodes = {a.partition(".")[0] for a in suspect}
             targeted = sorted(
                 a
                 for a in addresses
-                if a in suspect or a.rpartition(".")[0] in suspect_nodes
+                if a in suspect or a.partition(".")[0] in suspect_nodes
             )
     if targeted:
+        # Targets are caller-supplied and may not exist in the payload, so the
+        # echoed list is bounded and marked like every other error field.
+        named = ", ".join(targeted)
+        if len(named) > errors._MAX_ERROR_FIELD_CHARS:
+            named = named[: errors._MAX_ERROR_FIELD_CHARS] + "..."
         raise ComfyCliError(
-            f"refusing to {verb} {', '.join(targeted)}: comfy-cli reports "
+            f"refusing to {verb} {named}: comfy-cli reports "
             "these slots, or a slot on the same node, "
             "with a value that contradicts its declared type, which "
             "means their names were paired onto the wrong values (positional "

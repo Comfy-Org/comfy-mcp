@@ -1506,6 +1506,55 @@ def test_vary_workflow_refuses_a_sibling_of_a_suspect_slot(patched_run):
     assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
 
 
+@pytest.mark.parametrize(
+    ("suspect", "target"),
+    [("23.seed", "23.model.width"), ("23.model.width", "23.seed")],
+)
+def test_vary_workflow_groups_dotted_sub_inputs_by_node_id(
+    patched_run, monkeypatch, suspect, target
+):
+    """Dynamic-combo sub-inputs are listed as `23.model.width`; they share node 23
+    with `23.seed`, so a suspect on either refuses a write to the other."""
+    data = {
+        "workflow": "/tmp/h3.json",
+        "count": 2,
+        "slots": [
+            {
+                "address": "23.seed",
+                "name": "seed",
+                "type": "INT",
+                "current_value": "42",
+            },
+            {
+                "address": "23.model.width",
+                "name": "width",
+                "type": "INT",
+                "current_value": "512",
+            },
+        ],
+    }
+    patched_run(envelope(data=data))
+    flagged = {**data, "suspect_slots": [suspect]}
+    monkeypatch.setattr(server, "_flag_mispaired_slots", lambda payload: flagged)
+
+    with pytest.raises(server.ComfyCliError, match=f"refusing to vary {target}"):
+        server.vary_workflow("/tmp/h3.json", [f"{target}=[1,2]"])
+
+
+def test_mispaired_refusal_bounds_the_echoed_targets(patched_run):
+    """A caller-supplied address on a suspect node is echoed clipped and marked."""
+    patched_run(envelope(data=_MISPAIRED))
+    address = "23." + "x" * 10_000
+
+    with pytest.raises(server.ComfyCliError) as exc:
+        server.vary_workflow("/tmp/h3.json", [f"{address}=[1,2]"])
+
+    message = str(exc.value)
+    assert address not in message
+    cap = server.errors._MAX_ERROR_FIELD_CHARS
+    assert f"refusing to vary {address[:cap]}...: comfy-cli reports" in message
+
+
 def test_vary_workflow_allows_an_unaffected_slot(patched_run):
     """Only the mis-paired addresses are blocked."""
     calls = patched_run(envelope(data=_MISPAIRED))
