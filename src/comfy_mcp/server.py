@@ -15661,6 +15661,58 @@ def list_workflow_notes(workflow_path: str) -> Any:
         }
 
 
+def _refuse_mispaired_targets(workflow_path: str, rendered: list[str]) -> None:
+    """Raise before a slot write that targets a mis-paired slot.
+
+    Shared by ``set_workflow_slot`` and ``vary_workflow``: both reach comfy-cli's
+    same ``apply_slots`` pairing, so a vary over a mis-paired address writes the
+    value into the wrong field of EVERY variant, exactly as a set-slot would.
+    ``rendered`` entries are ``ADDR=...`` strings in either tool's form.
+    """
+    # REFUSE to write into a slot whose name and value were mis-paired upstream.
+    # This is the half of the mis-pairing bug that actually destroys data: the
+    # write itself "succeeds", `applied` names the address the caller asked for,
+    # and the value silently lands in a DIFFERENT field of the node — with
+    # `validate_workflow` still reporting `valid: true` afterwards. Reading the
+    # slots back (the obvious check) shows the address the caller named, so
+    # nothing looks wrong. Failing closed here is the only point where it can be
+    # caught, and one extra `workflow slots` call is cheap next to a corrupted
+    # workflow. Best-effort: a probe that cannot run must not block a write that
+    # would otherwise be fine, so any failure to inspect falls through.
+    #
+    # COST, accepted deliberately: this doubles the child processes for every
+    # slot write, including the overwhelmingly common clean case. One extra
+    # `workflow slots` is cheap next to silently writing a user's value into the
+    # wrong field of their graph — a corruption that reports success, leaves
+    # `validate_workflow` reporting valid: true, and survives the obvious
+    # read-back check. If the probe ever shows up in a profile, cache it per
+    # (path, mtime) rather than dropping it.
+    # The probe is suppressed; the REFUSAL is raised outside it. Raising inside
+    # the `suppress` would have it swallow its own exception and write anyway —
+    # turning the guard into a no-op that still costs a subprocess.
+    targeted: list[str] = []
+    with contextlib.suppress(Exception):
+        probe = _flag_mispaired_slots(
+            _run_comfy("workflow", "slots", workflow_path, timeout=60.0)
+        )
+        if isinstance(probe, dict):
+            suspect = {str(a) for a in probe.get("suspect_slots") or []}
+            targeted = sorted(
+                a for a in suspect if any(r.startswith(f"{a}=") for r in rendered)
+            )
+    if targeted:
+        raise ComfyCliError(
+            f"refusing to set {', '.join(targeted)}: comfy-cli reports these "
+            "slots with a value that contradicts their declared type, which "
+            "means their names were paired onto the wrong values (positional "
+            "zip against a node whose object_info under-reports its inputs). "
+            "The write would land in a different field and validate_workflow "
+            "would still say valid: true. Edit the workflow JSON directly, or "
+            "use a template without dynamic-combo partner nodes. "
+            "list_workflow_slots names every affected slot."
+        )
+
+
 @mcp.tool(
     annotations=types.ToolAnnotations(
         readOnlyHint=False,
@@ -15713,48 +15765,7 @@ def set_workflow_slot(
         )
         argv._reject_nul("override", o)
         rendered.append(o)
-    # REFUSE to write into a slot whose name and value were mis-paired upstream.
-    # This is the half of the mis-pairing bug that actually destroys data: the
-    # write itself "succeeds", `applied` names the address the caller asked for,
-    # and the value silently lands in a DIFFERENT field of the node — with
-    # `validate_workflow` still reporting `valid: true` afterwards. Reading the
-    # slots back (the obvious check) shows the address the caller named, so
-    # nothing looks wrong. Failing closed here is the only point where it can be
-    # caught, and one extra `workflow slots` call is cheap next to a corrupted
-    # workflow. Best-effort: a probe that cannot run must not block a write that
-    # would otherwise be fine, so any failure to inspect falls through.
-    #
-    # COST, accepted deliberately: this doubles the child processes for every
-    # slot write, including the overwhelmingly common clean case. One extra
-    # `workflow slots` is cheap next to silently writing a user's value into the
-    # wrong field of their graph — a corruption that reports success, leaves
-    # `validate_workflow` reporting valid: true, and survives the obvious
-    # read-back check. If the probe ever shows up in a profile, cache it per
-    # (path, mtime) rather than dropping it.
-    # The probe is suppressed; the REFUSAL is raised outside it. Raising inside
-    # the `suppress` would have it swallow its own exception and write anyway —
-    # turning the guard into a no-op that still costs a subprocess.
-    targeted: list[str] = []
-    with contextlib.suppress(Exception):
-        probe = _flag_mispaired_slots(
-            _run_comfy("workflow", "slots", workflow_path, timeout=60.0)
-        )
-        if isinstance(probe, dict):
-            suspect = {str(a) for a in probe.get("suspect_slots") or []}
-            targeted = sorted(
-                a for a in suspect if any(r.startswith(f"{a}=") for r in rendered)
-            )
-    if targeted:
-        raise ComfyCliError(
-            f"refusing to set {', '.join(targeted)}: comfy-cli reports these "
-            "slots with a value that contradicts their declared type, which "
-            "means their names were paired onto the wrong values (positional "
-            "zip against a node whose object_info under-reports its inputs). "
-            "The write would land in a different field and validate_workflow "
-            "would still say valid: true. Edit the workflow JSON directly, or "
-            "use a template without dynamic-combo partner nodes. "
-            "list_workflow_slots names every affected slot."
-        )
+    _refuse_mispaired_targets(workflow_path, rendered)
     args = ["workflow", "set-slot", workflow_path, *rendered]
     if stdout:
         args.append("--stdout")
@@ -15799,6 +15810,7 @@ def vary_workflow(
     # `search_templates`' filters. See `argv._reject_option_like` for the two cases.
     argv._guard_workflow_path(workflow_path, frontend=True)
     args = ["workflow", "vary", workflow_path]
+    rendered: list[str] = []
     for index, item in enumerate(slots):
         # Rendered first so every guard below reads what actually reaches argv,
         # structured and string entries alike (same order as `set_workflow_slot`).
@@ -15812,6 +15824,7 @@ def vary_workflow(
         # After the argv guards, not before: a dash-leading or NUL-bearing entry
         # is an argv problem first, and its named error is the more useful one.
         params._reject_non_json_array_slot(index, slot)
+        rendered.append(slot)
         args += ["--slot", slot]
     if out_dir:
         # Size first, ahead of both value guards — see `argv._guard_arg_len`.
@@ -15823,6 +15836,10 @@ def vary_workflow(
         )
         argv._reject_nul("out_dir", out_dir)
         args += ["--out-dir", out_dir]
+    # Same guard as `set_workflow_slot`, after every argv guard so a bad entry is
+    # still named first: vary writes through comfy-cli's same slot pairing, so a
+    # mis-paired address would corrupt every variant file and report success.
+    _refuse_mispaired_targets(workflow_path, rendered)
     return _run_comfy(*args, timeout=120.0)
 
 
