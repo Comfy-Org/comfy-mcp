@@ -33,12 +33,13 @@ flows:
   (returned by `fetch_template`/`get_template`) has CLEARED — `run_workflow`
   on `result["path"]`. The gallery catalog is CACHED by comfy-cli,
   independent of the install, so clearing `local_check` is MANDATORY, not
-  advisory — the fetch succeeding is not a substitute. On
+  advisory. On
   `{"checked": true, "runnable": false}` tell the USER what is missing
-  (update ComfyUI/nodes, `install_node` a missing pack — both refuse under a
-  remote or `COMFY_LOCAL_URL`: fix that host — or pick another template)
+  (update ComfyUI/nodes, `install_node` a missing pack — both refuse if
+  `COMFYUI_URL`/`_HOST`, even loopback, or `COMFY_LOCAL_URL` is set: fix that
+  host — or pick another template)
   instead of running it; `{"checked": false}` means "could not compare", not
-  a verdict — run `validate_workflow(result["path"])` yourself first. Read
+  a verdict — run `validate_workflow(result["path"])` first. Read
   with `.get("runnable")` (absent when unchecked).
   To tweak the prompt/seed/steps/model before running, inspect slots with
   `list_workflow_slots` and edit with `set_workflow_slot`: the loop is
