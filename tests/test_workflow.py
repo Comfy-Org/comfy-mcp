@@ -1658,3 +1658,115 @@ def test_list_workflow_slots_node_hygiene(patched_run, bad):
         server.list_workflow_slots("/tmp/f.json", node=bad)
 
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Target forwarding: `workflow slots` / `set-slot` / `vary` read a live catalog
+# ---------------------------------------------------------------------------
+
+
+def _slot_verb_argvs(calls):
+    return [c["cmd"][4:] for c in calls if c["cmd"][4:5] == ["workflow"]]
+
+
+@pytest.mark.parametrize(
+    ("tool", "verb"),
+    [
+        (lambda: server.list_workflow_slots("/tmp/flux.json"), "slots"),
+        (lambda: server.set_workflow_slot("/tmp/flux.json", ["3.seed=42"]), "set-slot"),
+        (lambda: server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"]), "vary"),
+    ],
+)
+def test_slot_verbs_forward_a_loopback_target(monkeypatch, patched_run, tool, verb):
+    """A loopback target (SSH tunnel) reaches every catalog read, probe included.
+
+    Without `--host/--port` comfy-cli pairs slot names against its default
+    address (or its cached dump) while `run_workflow` runs on the tunnel.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "http://127.0.0.1:9001")
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    tool()
+
+    argvs = _slot_verb_argvs(calls)
+    assert argvs, calls
+    for cmd in argvs:
+        assert cmd[cmd.index("--host") + 1] == "127.0.0.1", cmd
+        assert cmd[cmd.index("--port") + 1] == "9001", cmd
+    assert any(cmd[1] == verb for cmd in argvs)
+
+
+def test_slot_verbs_forward_discovered_desktop_port(monkeypatch, patched_run):
+    """Comfy Desktop's discovered port is forwarded, as `workflow_models` does."""
+    monkeypatch.setattr(
+        server.target,
+        "_forward_target",
+        lambda: ("127.0.0.1", 8003, server.target._COMFY_DESKTOP_PORT_LOCK_SOURCE),
+    )
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    server.set_workflow_slot("/tmp/flux.json", ["3.seed=42"])
+
+    argvs = _slot_verb_argvs(calls)
+    assert [c[1] for c in argvs] == ["slots", "set-slot"]  # probe, then write
+    for cmd in argvs:
+        assert cmd[2:6] == ["--host", "127.0.0.1", "--port", "8003"] or (
+            cmd[-4:] == ["--host", "127.0.0.1", "--port", "8003"]
+        ), cmd
+
+
+def test_slot_verbs_forward_nothing_without_a_target(patched_run):
+    """Nothing configured or discovered: comfy-cli (and COMFY_LOCAL_URL) decide."""
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"])
+
+    for cmd in _slot_verb_argvs(calls):
+        assert "--host" not in cmd and "--port" not in cmd, cmd
+
+
+def test_slot_verbs_do_not_forward_a_non_loopback_remote(monkeypatch, patched_run):
+    """comfy-cli refuses a live catalog from a non-loopback host in local mode.
+
+    Forwarding it would break all three tools, so that case is left as it was.
+    """
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    server.list_workflow_slots("/tmp/flux.json")
+    server.set_workflow_slot("/tmp/flux.json", ["3.seed=42"])
+
+    argvs = _slot_verb_argvs(calls)
+    assert argvs
+    for cmd in argvs:
+        assert "--host" not in cmd and "--port" not in cmd, cmd
+
+
+def test_slot_verbs_keep_working_under_an_unsupported_target(monkeypatch, patched_run):
+    """A target the run tools refuse must not break a local slot edit."""
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    server.set_workflow_slot("/tmp/flux.json", ["3.seed=42"])
+
+    argvs = _slot_verb_argvs(calls)
+    assert [c[1] for c in argvs] == ["slots", "set-slot"]
+    for cmd in argvs:
+        assert "--host" not in cmd, cmd
+
+
+def test_slot_guard_and_write_resolve_the_target_once(monkeypatch, patched_run):
+    """Probe and write read the same ComfyUI even if Desktop's port changes."""
+    ports = iter([8003, 8004, 8005, 8006])
+    monkeypatch.setattr(
+        server.target,
+        "_forward_target",
+        lambda: ("127.0.0.1", next(ports), "desktop"),
+    )
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    server.set_workflow_slot("/tmp/flux.json", ["3.seed=42"])
+    server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"])
+
+    seen = [c[c.index("--port") + 1] for c in _slot_verb_argvs(calls)]
+    assert seen == ["8003", "8003", "8004", "8004"], seen

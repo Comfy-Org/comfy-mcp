@@ -11,6 +11,14 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- `list_workflow_slots`, `set_workflow_slot` and `vary_workflow` now read the
+  node catalog of the ComfyUI the run goes to when that is on this machine:
+  Comfy Desktop's discovered port, or a loopback `COMFYUI_URL` / `COMFYUI_HOST`
+  (an SSH tunnel). Before, they read comfy-cli's default local address (or its
+  cached copy), so slot names, the mis-paired-slot refusal and the write could
+  follow a different ComfyUI's node definitions than the one `run_workflow`
+  runs on. A non-loopback remote is unchanged: comfy-cli reads a live catalog
+  only from this machine.
 - `run_template` with `params` now refuses, before any spend, a param aimed at
   a slot whose name and value comfy-cli paired wrongly (the same refusal
   `set_workflow_slot` and `vary_workflow` give). Skipped under a remote
