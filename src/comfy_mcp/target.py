@@ -732,7 +732,9 @@ def _reject_remote_live_catalog(verb: str, host: str, port: int, source: str) ->
     server's own terms (``object_info_path``), not comfy-cli's flags.
     """
     endpoint = _format_target_endpoint(_redact_target_host(host), port)
-    tool = "validate_workflow" if verb == "validate" else "nodes"
+    tool = {"validate": "validate_workflow", "models": "workflow_models"}.get(
+        verb, "nodes"
+    )
     raise ComfyCliError(
         f"{tool} cannot read the configured remote ComfyUI's live node catalog "
         f"({source} -> {endpoint}): comfy-cli fetches a live catalog only from "

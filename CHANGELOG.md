@@ -11,6 +11,13 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- `workflow_models` with a non-loopback remote ComfyUI (`COMFYUI_URL` /
+  `COMFYUI_HOST`) and no `object_info_path` now refuses up front with the route
+  that works: save the remote's `/object_info` and pass it as
+  `object_info_path`, or use an SSH tunnel. Before, it forwarded the remote to
+  comfy-cli, which refuses a non-loopback live catalog in local mode and told
+  the user to start ComfyUI or pass `--where cloud`, neither of which applies.
+  Same refusal (`code: remote_live_catalog`) `validate_workflow` already gives.
 - `list_workflow_slots`, `set_workflow_slot` and `vary_workflow` now read the
   node catalog of the ComfyUI the run goes to when that is on this machine:
   Comfy Desktop's discovered port, or a loopback `COMFYUI_URL` / `COMFYUI_HOST`
