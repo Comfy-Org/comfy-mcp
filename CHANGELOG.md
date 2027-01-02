@@ -12,6 +12,12 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 ### Fixed
 
 - `fetch_template` and `get_template` no longer tell the user to start ComfyUI
+  with `launch_comfyui` when the configured ComfyUI cannot be checked through an
+  SSH tunnel (a loopback `COMFYUI_URL` / `COMFYUI_HOST`) or `COMFY_LOCAL_URL`:
+  `launch_comfyui` refuses while those are set. `local_check` now names the
+  variable and says to start that ComfyUI or its tunnel, under the new reason
+  `configured_target_unchecked`.
+- `fetch_template` and `get_template` no longer tell the user to start ComfyUI
   with `launch_comfyui` when the template check timed out: ComfyUI may be
   running but busy. `local_check` now says the check did not finish and to
   re-check with `validate_workflow`, under the new reason `check_timed_out`.
