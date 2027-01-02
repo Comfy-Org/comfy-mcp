@@ -280,7 +280,7 @@ _NODE_INSTALL_FAILURE_GATE = "installing"
 #   here: an unnamed failure is still a failure.
 _NODE_INSTALL_FAILURE_RE = re.compile(
     r"An error occurred while installing '(?:(?P<pack>[^']{0,160})'\.?)?"
-    r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while installing).){0,200})"
+    r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while installing).){0,2000})"
 )
 
 # `comfy update all`'s counterpart. cm-cli's `update_node` prints this sentence
@@ -294,12 +294,25 @@ _NODE_UPDATE_FAILURE_GATE = "updating"
 # cm-cli's `update_comfyui()` — which `update all` runs BEFORE the packs —
 # prints this and returns on a failed core `git pull`, and the process still
 # exits 0. Reported as a failure record with pack ``"comfyui"``.
+#
+# Matched on FOLDED text, like the pack sentences, so a console-width wrap —
+# inside the reason, or inside the prefix itself under a narrow inherited
+# `COLUMNS` — neither truncates the reason nor drops the failure (which would
+# leave `ok: True`). Folding removes the newline that used to end the reason,
+# so the window is tempered instead against what cm-cli prints next: a pack's
+# failure sentence, an `ERROR: ` line, another core failure, or a `n/m [ … ]`
+# progress line. The window is wider than the displayed reason on purpose: it
+# is scrubbed WHOLE and only then cut to `_CORE_REASON_MAX`, so a credential URL
+# is never cut before the scrubber sees it.
+_CORE_REASON_MAX = 200  # displayed length of every relayed reason, core and pack
 _CORE_UPDATE_FAILURE_RE = re.compile(
-    r"Updating ComfyUI has failed: ?(?P<reason>[^\n]{0,200})"
+    r"Updating ComfyUI has failed: ?(?P<reason>(?:(?!"
+    r"An error occurred while updating|ERROR: |Updating ComfyUI has failed"
+    r"|\d+/\d+ \[).){0,2000})"
 )
 _NODE_UPDATE_FAILURE_RE = re.compile(
     r"An error occurred while updating '(?:(?P<pack>[^']{0,160})'\.?)?"
-    r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while updating).){0,200})"
+    r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while updating).){0,2000})"
 )
 
 # rich's closing markup tag, which a piped child emits literally. Trimmed off the
@@ -359,14 +372,15 @@ def _extract_update_failures(text: str) -> list[dict[str, str]]:
     Core first: ``update all`` also pulls ComfyUI core, and its failure line
     (:data:`_CORE_UPDATE_FAILURE_RE`) comes back as pack ``"comfyui"``.
     """
+    folded = _PANEL_NOISE_RE.sub(" ", _ANSI_RE.sub("", text))
     core = [
         {
             "pack": "comfyui",
             "reason": failure_log._scrub_text(
                 _trim_install_reason(match.group("reason"))
-            ),
+            )[:_CORE_REASON_MAX].strip(),
         }
-        for match in _CORE_UPDATE_FAILURE_RE.finditer(_ANSI_RE.sub("", text))
+        for match in _CORE_UPDATE_FAILURE_RE.finditer(folded)
     ]
     return core + _extract_install_failures(
         text, gate=_NODE_UPDATE_FAILURE_GATE, pattern=_NODE_UPDATE_FAILURE_RE
@@ -408,10 +422,10 @@ def _extract_install_failures(
     Both fields are scrubbed (:func:`failure_log._scrub_text`) before they are
     returned: ``reason`` relays cm-cli's own message, which for a pack installed
     from a private channel can quote a repository URL carrying credentials. The
-    scrub runs after the window is taken, which is safe in the one direction that
-    matters: the window is cut at its END, and ``_URL_RE`` anchors on the
-    ``https://`` at a URL's HEAD, so a credential URL cut short by the cap is
-    still matched (and its remaining tail is not credential material).
+    scrub runs on the WHOLE (wide) window and the displayed reason is cut to
+    ``_CORE_REASON_MAX`` only afterwards. Cutting first is not safe: a cut that
+    lands inside ``user:password`` leaves no ``@`` for the scrubber to key on,
+    and the password's head is relayed verbatim.
 
     ``pack`` may be ``""`` when the quoted value did not survive the capture
     bound — the failure is still reported, because "something failed and we could
@@ -432,7 +446,7 @@ def _extract_install_failures(
             "pack": failure_log._scrub_text((match.group("pack") or "").strip()),
             "reason": failure_log._scrub_text(
                 _trim_install_reason(match.group("reason"))
-            ),
+            )[:_CORE_REASON_MAX].strip(),
         }
         for match in pattern.finditer(folded)
     )

@@ -6117,6 +6117,52 @@ def test_update_all_core_pull_failure_printed_on_exit_zero_is_not_ok(patched_pla
     assert "local changes" in result["failures"][0]["reason"]
 
 
+def test_update_all_core_failure_survives_console_wrapping(patched_plain_run):
+    """A wrapped core failure line is still a failure, with its whole reason.
+
+    Rich wraps at the console width: at 80 columns a git reason runs onto a
+    second line, and under a narrow inherited `COLUMNS` the prefix itself
+    splits. Neither may drop the `comfyui` record or leak into the next pack's.
+    """
+    stdout = (
+        "Updating ComfyUI\nhas failed:\nYour local changes to the following\n"
+        "files would be overwritten by merge: nodes.py\n"
+        "An error occurred while updating 'broken-pack'.\nmerge conflict\n"
+        "1/2 [  SKIPPED  ]: good-pack => up to date\n"
+    )
+    patched_plain_run(0, stdout=stdout)
+
+    result = _update("all", confirm_update_all=True)
+
+    assert result["ok"] is False
+    assert [f["pack"] for f in result["failures"]] == ["comfyui", "broken-pack"]
+    core = result["failures"][0]["reason"]
+    assert core.endswith("overwritten by merge: nodes.py")
+    assert "broken-pack" not in core
+    assert "merge conflict" in result["failures"][1]["reason"]
+
+
+def test_update_all_core_reason_is_scrubbed_before_it_is_capped():
+    """A credential URL straddling the display cap is redacted, not half-kept.
+
+    The cap lands inside the password, before the `@` the scrubber keys on, so
+    cutting first would relay the password's head verbatim. Same for packs.
+    """
+    secret = "https://<user>:<pass-is-a-long-one>@example.invalid/private/repo.git"
+    core = "Updating ComfyUI has failed: " + "x" * 170 + " " + secret + "\n"
+    pack = "An error occurred while updating 'p'." + "x" * 170 + " " + secret + "\n"
+
+    reasons = [
+        clitext._extract_update_failures(core)[0]["reason"],
+        clitext._extract_update_failures(pack)[0]["reason"],
+    ]
+
+    for reason in reasons:
+        assert "<pass" not in reason
+        assert "example.invalid" in reason  # the useful half survives
+        assert len(reason) <= clitext._CORE_REASON_MAX
+
+
 def test_update_all_clean_run_stays_ok(patched_plain_run):
     """No failure sentence: the update is reported as before."""
     patched_plain_run(0, stdout="1/1 [  UPDATED  ]: good-pack => (a -> b)\n")
