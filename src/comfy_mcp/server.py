@@ -3757,8 +3757,9 @@ def server_info() -> dict[str, Any]:
         - ``compatibility``: this server's own version/envelope compatibility
           check; raises before returning on a hard incompatibility.
         - ``freshness`` (``comfy outdated``): ``core``/``packs`` staleness.
-          If outdated, have the user update FIRST (``comfy update comfy`` /
-          ``comfy node update <pack>``) before concluding a node is missing.
+          If outdated and no ``target_note``, update FIRST
+          (``comfy update comfy`` / ``comfy node update <pack>``) before
+          calling a node missing.
           ``{"unsupported": true}`` or ``{"timed_out": true}`` (killed at our
           deadline; a hang can be the fault): UNKNOWN, read ``error``.
         - ``comfy_bin``: absolute path of the ``comfy`` binary used.
@@ -3828,6 +3829,28 @@ def server_info() -> dict[str, Any]:
                     "state file the submit wrote.)"
                 ),
             }
+    # `comfy outdated` reads THIS machine's install. With a target configured,
+    # that may or may not be the ComfyUI the target names (a loopback
+    # COMFY_LOCAL_URL can be this same install, a loopback COMFYUI_URL can be a
+    # tunnel), and this server cannot tell. So the note reports the possible
+    # divergence without adjudicating it, as `_annotate_comfy_target` does, and
+    # the update tools refuse that configuration either way.
+    try:
+        unplaced = target._unplaceable_target()
+    except ComfyCliError:
+        unplaced = None  # already reported as a malformed `comfy_target` above
+    if unplaced is not None and isinstance(freshness, dict):
+        source, endpoint = unplaced
+        report["freshness"] = {
+            **freshness,
+            "target_note": (
+                f"this is THIS machine's comfy-cli install, possibly not the "
+                f"ComfyUI {source} points at ({endpoint}). Read its staleness "
+                "as that server's only once you have settled both are the same "
+                "install (ask the user if unsure). update_comfyui refuses this "
+                "configuration: update that ComfyUI on its own host."
+            ),
+        }
     return report
 
 
