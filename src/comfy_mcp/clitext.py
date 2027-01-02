@@ -280,7 +280,7 @@ _NODE_INSTALL_FAILURE_GATE = "installing"
 #   here: an unnamed failure is still a failure.
 _NODE_INSTALL_FAILURE_RE = re.compile(
     r"An error occurred while installing '(?:(?P<pack>[^']{0,160})'\.?)?"
-    r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while installing).){0,200})"
+    r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while installing).){0,2000})"
 )
 
 # `comfy update all`'s counterpart. cm-cli's `update_node` prints this sentence
@@ -291,9 +291,37 @@ _NODE_INSTALL_FAILURE_RE = re.compile(
 # the gate is the one mid-sentence word rich cannot break, as there.
 _UPDATE_ALL_ACTION = ("update", "all")
 _NODE_UPDATE_FAILURE_GATE = "updating"
+# cm-cli's `update_comfyui()` — which `update all` runs BEFORE the packs —
+# prints this and returns on a failed core `git pull`, and the process still
+# exits 0. Reported as a failure record with pack ``"comfyui"``.
+#
+# Matched on FOLDED text, like the pack sentences, so a console-width wrap —
+# inside the reason, or inside the prefix itself under a narrow inherited
+# `COLUMNS` — neither truncates the reason nor drops the failure (which would
+# leave `ok: True`). Folding removes the newline that used to end the reason,
+# so the window is tempered instead against what cm-cli prints next: a pack's
+# failure sentence, an `ERROR: ` line, another core failure, or a `n/m [ … ]`
+# progress line. The window is wider than the displayed reason on purpose: it
+# is scrubbed WHOLE and only then cut to `_CORE_REASON_MAX`, so a credential URL
+# is never cut before the scrubber sees it.
+_CORE_REASON_MAX = 200  # displayed length of every relayed reason, core and pack
+# Capture window behind every reason (core and pack). A reason that FILLS it was
+# cut by the window, so its last token may be a URL cut before its `@`; that
+# token is dropped before scrubbing (see `_relayed_reason`) rather than trusted.
+_REASON_WINDOW = 2000
+_TRAILING_URL_FRAGMENT_RE = re.compile(r"\S*://\S*$")
+# ComfyUI-Manager 4.6 and earlier print `Updating ComfyUI has failed.` with no
+# reason; 4.7+ print `…failed: <reason>`. Both are a failure; the period form
+# gets `_CORE_NO_REASON` and captures nothing that follows it.
+_CORE_NO_REASON = "ComfyUI core update failed; the node manager printed no reason."
+_CORE_UPDATE_FAILURE_RE = re.compile(
+    r"Updating ComfyUI has failed(?:\.|: ?(?P<reason>(?:(?!"
+    r"An error occurred while updating|ERROR: |Updating ComfyUI has failed"
+    r"|\d+/\d+ \[).){0,2000}))"
+)
 _NODE_UPDATE_FAILURE_RE = re.compile(
     r"An error occurred while updating '(?:(?P<pack>[^']{0,160})'\.?)?"
-    r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while updating).){0,200})"
+    r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while updating).){0,2000})"
 )
 
 # rich's closing markup tag, which a piped child emits literally. Trimmed off the
@@ -347,9 +375,37 @@ def _trim_install_reason(reason: str) -> str:
     return (reason[: closed.start()] if closed else reason).strip()
 
 
+def _relayed_reason(window: str) -> str:
+    """A captured failure reason, safe to relay: scrubbed whole, then cut.
+
+    Order matters. Cutting before scrubbing can split ``user:password`` ahead of
+    the ``@`` the scrubber keys on and relay the password's head. The capture
+    window itself is such a cut, so a window that is FULL has its trailing
+    URL-looking token dropped first: it may be a credential URL whose ``@`` lies
+    past the window.
+    """
+    if len(window) >= _REASON_WINDOW:
+        window = _TRAILING_URL_FRAGMENT_RE.sub("", window)
+    return failure_log._scrub_text(_trim_install_reason(window))[
+        :_CORE_REASON_MAX
+    ].strip()
+
+
 def _extract_update_failures(text: str) -> list[dict[str, str]]:
-    """Packs ``comfy update all`` reported as FAILED. See :data:`_NODE_UPDATE_FAILURE_RE`."""
-    return _extract_install_failures(
+    """Packs ``comfy update all`` reported as FAILED. See :data:`_NODE_UPDATE_FAILURE_RE`.
+
+    Core first: ``update all`` also pulls ComfyUI core, and its failure line
+    (:data:`_CORE_UPDATE_FAILURE_RE`) comes back as pack ``"comfyui"``.
+    """
+    folded = _PANEL_NOISE_RE.sub(" ", _ANSI_RE.sub("", text))
+    core = [
+        {
+            "pack": "comfyui",
+            "reason": _relayed_reason(match.group("reason") or "") or _CORE_NO_REASON,
+        }
+        for match in _CORE_UPDATE_FAILURE_RE.finditer(folded)
+    ]
+    return core + _extract_install_failures(
         text, gate=_NODE_UPDATE_FAILURE_GATE, pattern=_NODE_UPDATE_FAILURE_RE
     )
 
@@ -389,10 +445,10 @@ def _extract_install_failures(
     Both fields are scrubbed (:func:`failure_log._scrub_text`) before they are
     returned: ``reason`` relays cm-cli's own message, which for a pack installed
     from a private channel can quote a repository URL carrying credentials. The
-    scrub runs after the window is taken, which is safe in the one direction that
-    matters: the window is cut at its END, and ``_URL_RE`` anchors on the
-    ``https://`` at a URL's HEAD, so a credential URL cut short by the cap is
-    still matched (and its remaining tail is not credential material).
+    scrub runs on the WHOLE (wide) window and the displayed reason is cut to
+    ``_CORE_REASON_MAX`` only afterwards. Cutting first is not safe: a cut that
+    lands inside ``user:password`` leaves no ``@`` for the scrubber to key on,
+    and the password's head is relayed verbatim.
 
     ``pack`` may be ``""`` when the quoted value did not survive the capture
     bound — the failure is still reported, because "something failed and we could
@@ -411,9 +467,7 @@ def _extract_install_failures(
     return _dedupe_install_failures(
         {
             "pack": failure_log._scrub_text((match.group("pack") or "").strip()),
-            "reason": failure_log._scrub_text(
-                _trim_install_reason(match.group("reason"))
-            ),
+            "reason": _relayed_reason(match.group("reason")),
         }
         for match in pattern.finditer(folded)
     )

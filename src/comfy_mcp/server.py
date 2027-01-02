@@ -9954,9 +9954,9 @@ async def update_comfyui(
         text here, no JSON envelope).
 
     Gotchas:
-        - ``target="all"``: a named failed pack gives ``ok: False`` +
-          ``failures``; ``ok: True`` is NOT proof, so re-check
-          ``server_info``'s ``freshness.packs``.
+        - ``target="all"``: a failed core pull (pack ``"comfyui"``) or
+          pack gives ``ok: False`` + ``failures``; ``ok: True`` is NOT
+          proof, so re-check ``server_info``'s ``freshness``.
         - Restart afterward: a running ComfyUI keeps the code it loaded at
           boot (``target="cli"`` needs no restart).
         - One update at a time: refused immediately while another update (or

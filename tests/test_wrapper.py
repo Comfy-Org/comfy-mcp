@@ -6102,6 +6102,102 @@ def test_update_all_pack_failure_printed_on_exit_zero_is_not_ok(patched_plain_ru
     assert "FAILED to update" in result["note"]
 
 
+def test_update_all_core_pull_failure_printed_on_exit_zero_is_not_ok(patched_plain_run):
+    """`update all` pulls ComfyUI core first; cm-cli prints its failure, exits 0."""
+    stdout = (
+        "Updating ComfyUI has failed: local changes would be overwritten\n"
+        "1/1 [  SKIPPED  ]: good-pack => up to date\n"
+    )
+    patched_plain_run(0, stdout=stdout)
+
+    result = _update("all", confirm_update_all=True)
+
+    assert result["ok"] is False
+    assert result["failures"][0]["pack"] == "comfyui"
+    assert "local changes" in result["failures"][0]["reason"]
+
+
+def test_update_all_core_failure_survives_console_wrapping(patched_plain_run):
+    """A wrapped core failure line is still a failure, with its whole reason.
+
+    Rich wraps at the console width: at 80 columns a git reason runs onto a
+    second line, and under a narrow inherited `COLUMNS` the prefix itself
+    splits. Neither may drop the `comfyui` record or leak into the next pack's.
+    """
+    stdout = (
+        "Updating ComfyUI\nhas failed:\nYour local changes to the following\n"
+        "files would be overwritten by merge: nodes.py\n"
+        "An error occurred while updating 'broken-pack'.\nmerge conflict\n"
+        "1/2 [  SKIPPED  ]: good-pack => up to date\n"
+    )
+    patched_plain_run(0, stdout=stdout)
+
+    result = _update("all", confirm_update_all=True)
+
+    assert result["ok"] is False
+    assert [f["pack"] for f in result["failures"]] == ["comfyui", "broken-pack"]
+    core = result["failures"][0]["reason"]
+    assert core.endswith("overwritten by merge: nodes.py")
+    assert "broken-pack" not in core
+    assert "merge conflict" in result["failures"][1]["reason"]
+
+
+def test_update_all_core_reason_is_scrubbed_before_it_is_capped():
+    """A credential URL straddling the display cap is redacted, not half-kept.
+
+    The cap lands inside the password, before the `@` the scrubber keys on, so
+    cutting first would relay the password's head verbatim. Same for packs.
+    """
+    secret = "https://<user>:<pass-is-a-long-one>@example.invalid/private/repo.git"
+    core = "Updating ComfyUI has failed: " + "x" * 170 + " " + secret + "\n"
+    pack = "An error occurred while updating 'p'." + "x" * 170 + " " + secret + "\n"
+
+    reasons = [
+        clitext._extract_update_failures(core)[0]["reason"],
+        clitext._extract_update_failures(pack)[0]["reason"],
+    ]
+
+    for reason in reasons:
+        assert "<pass" not in reason
+        assert "example.invalid" in reason  # the useful half survives
+        assert len(reason) <= clitext._CORE_REASON_MAX
+
+
+def test_a_credential_url_cut_by_the_capture_window_is_dropped():
+    """The `@` lies past the capture window: the partial URL is not relayed."""
+    window = clitext._REASON_WINDOW
+    secret = "https://<user>:<pass" + "w" * window + ">@example.invalid/repo.git"
+    core = "Updating ComfyUI has failed: see " + secret + "\n"
+    pack = "An error occurred while updating 'p'. see " + secret + "\n"
+
+    for text in (core, pack):
+        reason = clitext._extract_update_failures(text)[0]["reason"]
+        assert "<pass" not in reason
+        assert "www" not in reason
+
+
+def test_the_capture_window_constant_matches_the_patterns():
+    """`_REASON_WINDOW` is what the reason patterns actually capture."""
+    for pattern in (
+        clitext._CORE_UPDATE_FAILURE_RE,
+        clitext._NODE_UPDATE_FAILURE_RE,
+        clitext._NODE_INSTALL_FAILURE_RE,
+    ):
+        assert "{0,%d}" % clitext._REASON_WINDOW in pattern.pattern
+
+
+def test_update_all_core_failure_without_a_reason_is_not_ok(patched_plain_run):
+    """ComfyUI-Manager 4.6 prints `…has failed.` with no reason: still a failure."""
+    stdout = "Updating ComfyUI has failed.\n1/1 [  UPDATED  ]: good-pack => (a -> b)\n"
+    patched_plain_run(0, stdout=stdout)
+
+    result = _update("all", confirm_update_all=True)
+
+    assert result["ok"] is False
+    assert [f["pack"] for f in result["failures"]] == ["comfyui"]
+    assert result["failures"][0]["reason"] == clitext._CORE_NO_REASON
+
+
 def test_update_all_clean_run_stays_ok(patched_plain_run):
     """No failure sentence: the update is reported as before."""
     patched_plain_run(0, stdout="1/1 [  UPDATED  ]: good-pack => (a -> b)\n")
