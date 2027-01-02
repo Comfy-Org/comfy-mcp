@@ -1024,6 +1024,41 @@ def test_run_template_guard_skipped_under_a_remote_target(patched_run, monkeypat
     assert _verbs(calls) == [["run-template", "api_minimax"]]
 
 
+def test_run_template_guard_probes_a_discovered_desktop(patched_run, monkeypatch):
+    """With nothing configured, run-template goes to a discovered Desktop port;
+    the slots probe must read that ComfyUI's catalog, not comfy-cli's default."""
+    monkeypatch.setattr(server.target, "_discover_comfy_desktop_port", lambda: 8003)
+    calls = patched_run(replies=_guarded_replies())
+
+    _run_template("api_minimax", params={"prompt": "a cat"}, wait=False)
+
+    assert _verbs(calls)[1] == ["workflow", "slots"]
+    assert calls[1]["env"]["COMFY_LOCAL_URL"] == "http://127.0.0.1:8003"
+    assert "--port" not in calls[1]["cmd"]
+    assert "--port" in calls[-1]["cmd"]
+
+
+def test_run_template_guard_probe_keeps_the_default_without_desktop(patched_run):
+    calls = patched_run(replies=_guarded_replies())
+
+    _run_template("api_minimax", params={"prompt": "a cat"}, wait=False)
+
+    assert "COMFY_LOCAL_URL" not in calls[1]["env"]
+
+
+def test_run_template_guard_survives_a_failed_target_lookup(patched_run, monkeypatch):
+    def boom():
+        raise OSError("lock dir unreadable")
+
+    monkeypatch.setattr(server.target, "_forward_target", boom)
+    calls = patched_run(replies=_guarded_replies())
+
+    with pytest.raises(server.ComfyCliError, match="refusing to run 23.seed"):
+        _run_template("api_minimax", params={"seed": 7}, wait=False)
+
+    assert "COMFY_LOCAL_URL" not in calls[1]["env"]
+
+
 def test_run_template_guard_is_charged_to_the_call_budget(patched_run, monkeypatch):
     """One deadline: a slow fetch shrinks the probe's timeout, the run's budget
     and the engine's --timeout by the time it took."""

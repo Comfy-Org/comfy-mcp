@@ -15770,12 +15770,24 @@ def _refuse_mispaired_template_params(
                 fetched = True
         if not fetched or remaining() < 1.0:
             return
+        # run-template is target-aware and goes to a discovered Comfy Desktop
+        # port; `workflow slots` is not, so without this it would pair against
+        # whatever ComfyUI answers at comfy-cli's own default. A configured
+        # remote already returned above, so a forwarded target here is the
+        # Desktop fallback. Lookup is best-effort like the rest of the guard.
+        local_url = None
+        with contextlib.suppress(Exception):
+            forward = target._forward_target()
+            if forward is not None:
+                host, port, _source = forward
+                local_url = f"http://{target._format_target_endpoint(host, port)}"
         _refuse_mispaired_targets(
             path,
             [f"{k}=" for k in keys],
             verb="run",
             resolve_names=True,
             timeout=remaining(),
+            local_url=local_url,
             remedy=(
                 "Fetch the template with fetch_template, edit that workflow "
                 "JSON directly (list_workflow_slots names every affected "
@@ -15794,6 +15806,7 @@ def _refuse_mispaired_targets(
     *,
     resolve_names: bool = False,
     timeout: float = 60.0,
+    local_url: str | None = None,
     remedy: str = (
         "Edit the workflow JSON directly, or use a template without "
         "dynamic-combo partner nodes. list_workflow_slots names every "
@@ -15814,6 +15827,10 @@ def _refuse_mispaired_targets(
     read as a slot NAME, matched case-insensitively, and used only when exactly
     one slot carries it. An unknown or ambiguous name is left as-is; comfy-cli
     rejects it itself.
+
+    ``local_url`` points the probe at the ComfyUI the guarded verb will use
+    (``_run_comfy``'s, via ``COMFY_LOCAL_URL``); ``None`` keeps comfy-cli's own
+    local default.
     """
     # REFUSE to write into a slot whose name and value were mis-paired upstream.
     # This is the half of the mis-pairing bug that actually destroys data: the
@@ -15839,7 +15856,13 @@ def _refuse_mispaired_targets(
     targeted: list[str] = []
     with contextlib.suppress(Exception):
         probe = _flag_mispaired_slots(
-            _run_comfy("workflow", "slots", workflow_path, timeout=timeout)
+            _run_comfy(
+                "workflow",
+                "slots",
+                workflow_path,
+                timeout=timeout,
+                local_url=local_url,
+            )
         )
         if isinstance(probe, dict):
             suspect = {str(a) for a in probe.get("suspect_slots") or []}
