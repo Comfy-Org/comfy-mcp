@@ -15,8 +15,10 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   `COMFYUI_URL` / `COMFYUI_HOST`) or `COMFY_LOCAL_URL` configured no longer tell
   the user to fix a template with missing weights or nodes through
   `download_model` or `update_comfyui`: both refuse while those are set
-  (`download_model` only for `COMFYUI_URL` / `COMFYUI_HOST`). `local_check` now
-  says to install them on that ComfyUI's host. Unchanged with no target set.
+  (`download_model` only for `COMFYUI_URL` / `COMFYUI_HOST` without
+  `COMFY_MCP_REMOTE_SHARED_MODELS=1`). `local_check` now says to install them on
+  that ComfyUI's host, and keeps `download_model` for weights where it still
+  works. Unchanged with no target set.
 - `fetch_template` and `get_template` no longer tell the user to start ComfyUI
   with `launch_comfyui` when the configured ComfyUI cannot be checked through an
   SSH tunnel (a loopback `COMFYUI_URL` / `COMFYUI_HOST`) or `COMFY_LOCAL_URL`:

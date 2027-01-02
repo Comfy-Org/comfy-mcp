@@ -12134,22 +12134,36 @@ def _local_check_remedy(findings: list[Any]) -> str:
     placed = _remedy_target_refusals()
     if placed is not None:
         source, download_refused = placed
-        needs = (
-            "model files and node classes/options"
-            if missing_weights and other
-            else "model files"
-            if missing_weights
-            else "a node class or an input option"
-        )
-        local_only = (
-            "`download_model` and `update_comfyui` refuse"
-            if download_refused
-            else "`update_comfyui` refuses"
-        )
+        parts: list[str] = []
+        if missing_weights:
+            if download_refused:
+                parts.append(
+                    "Install the missing model files on that ComfyUI's host: "
+                    f"`download_model` refuses while {source} is set, because it "
+                    "writes only to this machine."
+                )
+            elif target._remote_shared_models_optin():
+                parts.append(
+                    "Fetch the missing model files with `download_model` (the "
+                    "shared-models opt-in says this machine's models folder is "
+                    "that ComfyUI's)."
+                )
+            else:
+                parts.append(
+                    "Fetch the missing model files with `download_model` if that "
+                    "ComfyUI reads this machine's models folder; otherwise install "
+                    "them on its host."
+                )
+        if other:
+            parts.append(
+                "Install the missing node classes or options on that ComfyUI's "
+                f"host: `update_comfyui` refuses while {source} is set, because it "
+                "changes only this machine."
+            )
         return (
-            f"this template needs {needs} the ComfyUI at {source} does not have. "
-            f"Install them on that ComfyUI's host: {local_only} while {source} is "
-            f"set, because they change only this machine. Or pick another template."
+            f"this template needs what the ComfyUI at {source} does not have. "
+            + " ".join(parts)
+            + " Or pick another template."
         )
     if missing_weights and not other:
         return (
