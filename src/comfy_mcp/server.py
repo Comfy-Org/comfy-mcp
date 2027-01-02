@@ -10453,8 +10453,11 @@ _RUNNING_REFUSAL = (
     "refusing to switch versions while the local ComfyUI is running: the switch "
     "reinstalls Python dependencies underneath the live process, which can leave "
     "it serving half-replaced code. Call `stop_comfyui` first, then this tool, "
-    "then `launch_comfyui` and `server_info` to confirm the new version. Nothing "
-    "was changed."
+    "then `launch_comfyui` and `server_info` to confirm the new version. "
+    "`stop_comfyui` only stops a ComfyUI that `launch_comfyui` started: if it "
+    "says there is no recorded server, this one was started outside comfy-cli "
+    "(the desktop app or a terminal), so ask the user to close it there, then "
+    "call this tool again. Nothing was changed."
 )
 
 # Shared by the advisory pre-consent peek and the authoritative acquire below.
