@@ -1451,7 +1451,7 @@ def test_vary_workflow_refuses_a_mispaired_target(patched_run):
     with pytest.raises(server.ComfyCliError) as exc:
         server.vary_workflow("/tmp/h3.json", ["23.seed=[1,2]"])
 
-    assert "refusing to set 23.seed" in str(exc.value)
+    assert "refusing to vary 23.seed" in str(exc.value)
     assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
 
 
@@ -1460,7 +1460,7 @@ def test_vary_workflow_refuses_a_padded_mispaired_address(patched_run, entry):
     """comfy-cli strips the address before pairing, so padding must not slip past."""
     calls = patched_run(envelope(data=_MISPAIRED))
 
-    with pytest.raises(server.ComfyCliError, match="refusing to set 23.seed"):
+    with pytest.raises(server.ComfyCliError, match="refusing to vary 23.seed"):
         server.vary_workflow("/tmp/h3.json", [entry])
 
     assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
@@ -1477,8 +1477,31 @@ def test_vary_workflow_refuses_a_structured_mispaired_target(patched_run):
     """The structured form renders to the same `ADDR=[...]` and is held to it."""
     calls = patched_run(envelope(data=_MISPAIRED))
 
-    with pytest.raises(server.ComfyCliError, match="refusing to set 23.seed"):
+    with pytest.raises(server.ComfyCliError, match="refusing to vary 23.seed"):
         server.vary_workflow("/tmp/h3.json", [{"address": "23.seed", "values": [1, 2]}])
+
+    assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
+
+
+def test_vary_workflow_refuses_a_sibling_of_a_suspect_slot(patched_run):
+    """A positional shift mis-pairs every later slot on the node, including a
+    sibling whose value happens to fit its type, so the whole node is refused."""
+    data = {
+        **_MISPAIRED,
+        "slots": [
+            *_MISPAIRED["slots"],
+            {
+                "address": "23.prompt",
+                "name": "prompt",
+                "type": "STRING",
+                "current_value": "x",
+            },
+        ],
+    }
+    calls = patched_run(envelope(data=data))
+
+    with pytest.raises(server.ComfyCliError, match="refusing to vary 23.prompt"):
+        server.vary_workflow("/tmp/h3.json", ['23.prompt=["a", "b"]'])
 
     assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
 

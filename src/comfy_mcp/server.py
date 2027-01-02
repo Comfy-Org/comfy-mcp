@@ -15661,7 +15661,9 @@ def list_workflow_notes(workflow_path: str) -> Any:
         }
 
 
-def _refuse_mispaired_targets(workflow_path: str, rendered: list[str]) -> None:
+def _refuse_mispaired_targets(
+    workflow_path: str, rendered: list[str], verb: str = "set"
+) -> None:
     """Raise before a slot write that targets a mis-paired slot.
 
     Shared by ``set_workflow_slot`` and ``vary_workflow``: both reach comfy-cli's
@@ -15700,11 +15702,21 @@ def _refuse_mispaired_targets(workflow_path: str, rendered: list[str]) -> None:
             # comfy-cli splits on the first `=` and strips the address, so
             # `" 23.seed =42"` still writes 23.seed; match the same way.
             addresses = {r.partition("=")[0].strip() for r in rendered}
-            targeted = sorted(suspect & addresses)
+            # A positional mis-pairing shifts every later slot on the node, and
+            # only a type-contradicting value gets flagged, so a sibling holding
+            # a type-compatible value is just as mis-paired. Refuse any target
+            # on a node (address up to the last `.`) that owns a suspect slot.
+            suspect_nodes = {a.rpartition(".")[0] for a in suspect}
+            targeted = sorted(
+                a
+                for a in addresses
+                if a in suspect or a.rpartition(".")[0] in suspect_nodes
+            )
     if targeted:
         raise ComfyCliError(
-            f"refusing to set {', '.join(targeted)}: comfy-cli reports these "
-            "slots with a value that contradicts their declared type, which "
+            f"refusing to {verb} {', '.join(targeted)}: comfy-cli reports "
+            "these slots, or a slot on the same node, "
+            "with a value that contradicts its declared type, which "
             "means their names were paired onto the wrong values (positional "
             "zip against a node whose object_info under-reports its inputs). "
             "The write would land in a different field and validate_workflow "
@@ -15840,7 +15852,7 @@ def vary_workflow(
     # Same guard as `set_workflow_slot`, after every argv guard so a bad entry is
     # still named first: vary writes through comfy-cli's same slot pairing, so a
     # mis-paired address would corrupt every variant file and report success.
-    _refuse_mispaired_targets(workflow_path, rendered)
+    _refuse_mispaired_targets(workflow_path, rendered, verb="vary")
     return _run_comfy(*args, timeout=120.0)
 
 
