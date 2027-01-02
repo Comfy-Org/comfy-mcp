@@ -1010,3 +1010,88 @@ def test_run_template_guard_fails_open_when_fetch_fails(patched_run):
         "prompt_id": "p9"
     }
     assert _verbs(calls)[-1] == ["run-template", "api_minimax"]
+
+
+def test_run_template_guard_skipped_under_a_remote_target(patched_run, monkeypatch):
+    """The probe only has the local catalog; a remote run pairs against the
+    remote's object_info, so a local verdict must not refuse it."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"prompt_id": "p9"}))
+
+    assert _run_template("api_minimax", params={"seed": 7}, wait=False) == {
+        "prompt_id": "p9"
+    }
+    assert _verbs(calls) == [["run-template", "api_minimax"]]
+
+
+def test_run_template_guard_is_charged_to_the_call_budget(patched_run):
+    """One deadline: each guard child gets at most its share of the budget, and
+    the run is handed only what is left of it."""
+    calls = patched_run(replies=_guarded_replies())
+
+    _run_template("api_minimax", params={"prompt": "a cat"}, wait=False)
+
+    share = server._RUN_TEMPLATE_ASYNC_TIMEOUT * server._RUN_TEMPLATE_GUARD_SHARE
+    assert calls[0]["timeout"] <= share
+    assert calls[1]["timeout"] <= share
+    assert (
+        calls[-1]["timeout"]
+        <= server._RUN_TEMPLATE_ASYNC_TIMEOUT + server._RUN_TEMPLATE_TIMEOUT_GRACE
+    )
+
+
+def test_run_template_guard_fails_open_on_an_exhausted_share(patched_run, monkeypatch):
+    calls = patched_run(envelope(data={"prompt_id": "p9"}))
+    monkeypatch.setattr(server, "_RUN_TEMPLATE_GUARD_SHARE", 0.0)
+
+    assert _run_template("api_minimax", params={"seed": 7}, wait=False) == {
+        "prompt_id": "p9"
+    }
+    assert _verbs(calls) == [["run-template", "api_minimax"]]
+
+
+def test_run_template_guard_fails_open_when_scratch_dir_fails(patched_run, monkeypatch):
+    calls = patched_run(envelope(data={"prompt_id": "p9"}))
+
+    def boom(*a, **k):
+        raise OSError("no space")
+
+    monkeypatch.setattr(server.tempfile, "mkdtemp", boom)
+
+    assert _run_template("api_minimax", params={"seed": 7}, wait=False) == {
+        "prompt_id": "p9"
+    }
+    assert _verbs(calls) == [["run-template", "api_minimax"]]
+
+
+def test_run_template_refusal_points_at_fetch_then_run_workflow(patched_run):
+    patched_run(replies=_guarded_replies())
+
+    with pytest.raises(server.ComfyCliError) as err:
+        _run_template("api_minimax", params={"seed": 7}, wait=False)
+
+    assert "fetch_template" in str(err.value)
+    assert "run_workflow" in str(err.value)
+
+
+def test_run_template_guard_runs_on_the_streaming_path(patched_stream, monkeypatch):
+    """`wait=True` is guarded too, with its share of the caller's budget."""
+    seen = []
+    monkeypatch.setattr(
+        server,
+        "_refuse_mispaired_template_params",
+        lambda name, params, budget: seen.append((name, params, budget)),
+    )
+    patched_stream(_OK_STREAM)
+
+    _run_template("api_minimax", params={"seed": 7}, timeout_seconds=200.0)
+
+    assert seen == [
+        ("api_minimax", {"seed": 7}, 200.0 * server._RUN_TEMPLATE_GUARD_SHARE)
+    ]
+
+
+def test_resolve_slot_names_ignores_rows_without_an_address():
+    slots = [{"name": "seed"}, {"address": "23.seed", "name": "seed"}]
+
+    assert server._resolve_slot_names({"seed", "None"}, slots) == {"23.seed", "None"}

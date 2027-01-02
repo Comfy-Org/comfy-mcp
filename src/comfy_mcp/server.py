@@ -6529,6 +6529,10 @@ _RUN_TEMPLATE_ASYNC_TIMEOUT = 60.0
 # of being SIGKILLed mid-write. Mirrors `_GENERATE_TIMEOUT_GRACE`.
 _RUN_TEMPLATE_TIMEOUT_GRACE = 30.0
 
+# Share of a run_template call's budget the mis-pairing guard's fetch + probe may
+# use (`_refuse_mispaired_template_params`); past it the guard fails open.
+_RUN_TEMPLATE_GUARD_SHARE = 0.25
+
 
 class TemplateSpendApproval(BaseModel):
     """What the client returns from the template spend-confirmation prompt.
@@ -6897,8 +6901,20 @@ async def run_template(
     if params:
         # Ahead of the spend prompt: a run that would be refused must not first
         # ask the user to approve spending on it. Off the event loop, since the
-        # fetch + probe are two blocking children.
-        await _in_generate_pool(_refuse_mispaired_template_params, name, params)
+        # fetch + probe are two blocking children, but on a plain worker thread,
+        # not `_GENERATE_EXECUTOR`, which hour-long partner runs hold. The guard
+        # is charged to the caller's ONE budget: it gets at most a quarter of it
+        # (a `wait=False` submit's 60s -> 15s) and the run gets what is left, so
+        # `timeout_seconds` still bounds the whole call.
+        started = time.monotonic()
+        await asyncio.to_thread(
+            _refuse_mispaired_template_params,
+            name,
+            params,
+            budget * _RUN_TEMPLATE_GUARD_SHARE,
+        )
+        # Whole seconds: sub-second bookkeeping is noise next to the grace.
+        budget = max(1.0, budget - math.floor(time.monotonic() - started))
     if await _resolve_template_spend_consent(name, confirm_spend, ctx):
         # comfy-cli's paid-node consent for run-template; a bare boolean flag.
         args.append("--allow-spend")
@@ -15673,13 +15689,17 @@ def _resolve_slot_names(keys: set[str], slots: Any) -> set[str]:
     (case-insensitively) becomes that slot's address. Anything else is kept
     verbatim, so it can still match a suspect address or node below.
     """
-    rows = [s for s in slots if isinstance(s, dict)] if isinstance(slots, list) else []
-    known = {str(s.get("address")) for s in rows}
+    rows = (
+        [s for s in slots if isinstance(s, dict) and isinstance(s.get("address"), str)]
+        if isinstance(slots, list)
+        else []
+    )
+    known = {s["address"] for s in rows}
     by_name: dict[str, list[str]] = {}
     for s in rows:
         n = s.get("name")
         if isinstance(n, str) and n:
-            by_name.setdefault(n.lower(), []).append(str(s.get("address")))
+            by_name.setdefault(n.lower(), []).append(s["address"])
     out: set[str] = set()
     for key in keys:
         candidates = by_name.get(key.lower(), [])
@@ -15687,7 +15707,9 @@ def _resolve_slot_names(keys: set[str], slots: Any) -> set[str]:
     return out
 
 
-def _refuse_mispaired_template_params(name: str, params: dict[str, Any]) -> None:
+def _refuse_mispaired_template_params(
+    name: str, params: dict[str, Any], budget: float = 120.0
+) -> None:
     """``_refuse_mispaired_targets`` for ``run_template``'s ``params``.
 
     ``comfy run-template`` fetches the template and fills ``--param`` through
@@ -15695,31 +15717,61 @@ def _refuse_mispaired_template_params(name: str, params: dict[str, Any]) -> None
     mis-paired dynamic-combo partner node lands in the wrong field and the run
     still executes and spends. The graph is materialized with the same
     ``templates fetch`` ``fetch_template`` uses into a scratch directory that is
-    removed either way. Routing: that fetch is a gallery fetch (this server
-    always passes ``--where local``, and ``templates`` is not a remote-forwarded
-    verb), which is also where run-template gets its graph, so the probed graph
-    is the one the run fills. The slot schema comes from the local comfy-cli
-    catalog rather than a remote ``--host``'s object_info; that is a best-effort
-    approximation, like the rest of this guard. Any failure to fetch or probe
-    falls through and the run proceeds; only the refusal itself raises.
+    removed either way. That fetch is a gallery fetch (this server always passes
+    ``--where local``, and ``templates`` is not a remote-forwarded verb), the
+    same source run-template reads; it is a separate fetch, so a gallery change
+    between the two is not covered.
+
+    Skipped when a remote ComfyUI is configured (``COMFYUI_URL`` /
+    ``COMFYUI_HOST``): run-template pairs slots against the remote's
+    object_info, the probe only has the local catalog, and a local verdict must
+    not refuse a run that would fill correctly there. ``generate_image`` rides
+    the same verb but is not guarded: its slots are this server's own, for a
+    core-node default template; a ``COMFY_T2I_TEMPLATE`` override is the
+    operator's to pair.
+
+    ``budget`` is the seconds the fetch + probe may use together; each child
+    gets the smaller of 60s and what is left. Best-effort: any failure to set
+    up, fetch or probe, or an exhausted budget, falls through and the run
+    proceeds; only the refusal itself raises.
     """
     keys = [k for k, v in params.items() if v is not None]
-    if not keys:
+    if not keys or _remote_target_configured():
         return
-    scratch = tempfile.mkdtemp(prefix="comfy-mcp-run-template-")
+    deadline = time.monotonic() + budget
+
+    def remaining() -> float:
+        return min(60.0, deadline - time.monotonic())
+
+    scratch = None
     try:
-        path = os.path.join(scratch, "template.json")
+        path = ""
         fetched = False
         with contextlib.suppress(Exception):
-            _run_comfy("templates", "fetch", name, "--out", path, timeout=60.0)
-            fetched = True
-        if not fetched:
+            scratch = tempfile.mkdtemp(prefix="comfy-mcp-run-template-")
+            path = os.path.join(scratch, "template.json")
+            if remaining() >= 1.0:
+                _run_comfy(
+                    "templates", "fetch", name, "--out", path, timeout=remaining()
+                )
+                fetched = True
+        if not fetched or remaining() < 1.0:
             return
         _refuse_mispaired_targets(
-            path, [f"{k}=" for k in keys], verb="run", resolve_names=True
+            path,
+            [f"{k}=" for k in keys],
+            verb="run",
+            resolve_names=True,
+            timeout=remaining(),
+            remedy=(
+                "Fetch the template with fetch_template, edit that workflow "
+                "JSON directly (list_workflow_slots names every affected "
+                "slot), then run it with run_workflow."
+            ),
         )
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _refuse_mispaired_targets(
@@ -15728,6 +15780,12 @@ def _refuse_mispaired_targets(
     verb: str = "set",
     *,
     resolve_names: bool = False,
+    timeout: float = 60.0,
+    remedy: str = (
+        "Edit the workflow JSON directly, or use a template without "
+        "dynamic-combo partner nodes. list_workflow_slots names every "
+        "affected slot."
+    ),
 ) -> None:
     """Raise before a slot write that targets a mis-paired slot.
 
@@ -15768,7 +15826,7 @@ def _refuse_mispaired_targets(
     targeted: list[str] = []
     with contextlib.suppress(Exception):
         probe = _flag_mispaired_slots(
-            _run_comfy("workflow", "slots", workflow_path, timeout=60.0)
+            _run_comfy("workflow", "slots", workflow_path, timeout=timeout)
         )
         if isinstance(probe, dict):
             suspect = {str(a) for a in probe.get("suspect_slots") or []}
@@ -15804,9 +15862,7 @@ def _refuse_mispaired_targets(
             "means their names were paired onto the wrong values (positional "
             "zip against a node whose object_info under-reports its inputs). "
             "The write would land in a different field and validate_workflow "
-            "would still say valid: true. Edit the workflow JSON directly, or "
-            "use a template without dynamic-combo partner nodes. "
-            "list_workflow_slots names every affected slot."
+            f"would still say valid: true. {remedy}"
         )
 
 
