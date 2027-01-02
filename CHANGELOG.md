@@ -11,6 +11,9 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- The server instructions' advice for a template that cannot run (update
+  ComfyUI, `install_node` a missing pack) now says both refuse under a remote
+  target or `COMFY_LOCAL_URL`, so the fix goes on that ComfyUI's host.
 - `install_node(names=["all"])` with a remote `COMFYUI_URL` / `COMFYUI_HOST`,
   an SSH tunnel or `COMFY_LOCAL_URL` configured now returns the LOCAL-ONLY
   refusal instead of advising `update_comfyui(target="all")`, which refuses
