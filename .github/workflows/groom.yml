@@ -90,11 +90,11 @@ jobs:
       issues: write
       pull-requests: read
       actions: read
-    uses: Comfy-Org/github-workflows/.github/workflows/groom.yml@9cbbaa9f3b99ec14f80630f0b6e8ad0e1791287e # github-workflows main (9cbbaa9)
+    uses: Comfy-Org/github-workflows/.github/workflows/groom.yml@06a2d012bfb2b299b2e568d3e668c48a5c3ad462 # github-workflows main (06a2d01)
     with:
       # Keep the assets ref (finder/verifier briefs, interval gate, dedup ledger)
       # in lock-step with the `uses:` SHA above. Bump both together.
-      workflows_ref: 9cbbaa9f3b99ec14f80630f0b6e8ad0e1791287e
+      workflows_ref: 06a2d012bfb2b299b2e568d3e668c48a5c3ad462
       # File as cloud-code-bot so groom's issues are a distinct, queryable actor
       # rather than github-actions[bot]. REQUIRED now that `builder: true` is
       # set: unset, `build_select` hard-fails instead of falling back.
