@@ -128,6 +128,38 @@ def test_template_local_check_unchecked_for_a_non_loopback_target(
     assert "object_info_path" in result["summary"]
 
 
+@pytest.mark.parametrize("written", [True, False])
+@pytest.mark.parametrize(
+    ("var", "value"),
+    [
+        ("COMFYUI_URL", "http://127.0.0.1:9001"),
+        ("COMFY_LOCAL_URL", "http://127.0.0.1:8188"),
+    ],
+)
+def test_template_local_check_unreachable_configured_target_no_launch_hint(
+    patched_run, monkeypatch, var, value, written
+):
+    """A tunnel or COMFY_LOCAL_URL that does not answer is not fixed by launch_comfyui.
+
+    launch_comfyui refuses while either variable is set, so the summary must
+    name the configured target instead of sending the user to a tool that refuses.
+    """
+    for name in ("COMFYUI_URL", "COMFYUI_HOST", "COMFYUI_PORT", "COMFY_LOCAL_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(var, value)
+    patched_run(
+        envelope(ok=False, error={"code": "comfyui_unreachable", "message": "down"})
+    )
+
+    result = server._local_template_check("wf.json", written=written)
+
+    assert result["checked"] is False
+    assert result["reason"] == "configured_target_unreachable"
+    assert "`launch_comfyui` cannot start it" in result["summary"]
+    assert "Start ComfyUI with `launch_comfyui`" not in result["summary"]
+    assert var in result["summary"]
+
+
 def test_template_local_check_unreachable_local_still_says_launch(
     patched_run, monkeypatch
 ):
