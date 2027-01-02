@@ -9945,8 +9945,9 @@ async def update_comfyui(
         text here, no JSON envelope).
 
     Gotchas:
-        - ``target="all"``: a failed pack raises on comfy-cli 1.15+; older
-          ones still say ``ok: True``; re-check ``server_info`` packs.
+        - ``target="all"``: a named failed pack gives ``ok: False`` +
+          ``failures``; ``ok: True`` is NOT proof, so re-check
+          ``server_info``'s ``freshness.packs``.
         - Restart afterward: a running ComfyUI keeps the code it loaded at
           boot (``target="cli"`` needs no restart).
         - One update at a time: refused immediately while another update (or
@@ -9998,14 +9999,18 @@ async def update_comfyui(
     # `comfy update all` exits 0 when a pack fails to update unless it is given
     # `--exit-on-fail`: without the flag comfy-cli swallows cm-cli's exit 1, so
     # the `plain_ok` synthesis would report `ok: True` for a failed update. With
-    # it, comfy-cli emits `update_custom_nodes_failed` and this raises. The flag
-    # arrived in comfy-cli 1.15.0, above `_MIN_COMFY_CLI`, so an older CLI (which
-    # would reject it as an unknown option) keeps the old argv. Fails OPEN on an
-    # unreadable version, like the other per-verb floors.
+    # it, comfy-cli emits `update_custom_nodes_failed` and this raises. That only
+    # covers cm-cli itself exiting non-zero: a single pack's failure is printed
+    # and cm-cli still exits 0, which `clitext._extract_update_failures` reads
+    # out of the text instead. The flag arrived in comfy-cli 1.15.0, above
+    # `_MIN_COMFY_CLI`, so it is sent only on a version READ as 1.15+; an
+    # unreadable version keeps the old argv, because Click would reject the
+    # unknown option on a 1.14 CLI and fail an update that used to run. The
+    # probe runs off the event loop, like `job(action="watch")`'s.
     extra: tuple[str, ...] = ()
     if normalized == _UPDATE_ALL_TARGET:
-        version = _checked_comfy_version()
-        if version is None or version >= _MIN_UPDATE_EXIT_ON_FAIL_COMFY_CLI:
+        version = await asyncio.to_thread(_checked_comfy_version)
+        if version is not None and version >= _MIN_UPDATE_EXIT_ON_FAIL_COMFY_CLI:
             extra = ("--exit-on-fail",)
     if not _UPDATE_LOCK.acquire(blocking=False):
         raise ComfyCliError(_UPDATE_BUSY)
@@ -10030,7 +10035,12 @@ async def update_comfyui(
     # spawned, so releasing in a `finally` here would hand the lock to a retry
     # that then runs a second `git`/`pip` against the same workspace and venv.
     job.add_done_callback(lambda _job: _UPDATE_LOCK.release())
-    return await asyncio.wrap_future(job)
+    result = await asyncio.wrap_future(job)
+    if normalized == "cli":
+        # The memoized version is now stale: a later `update all` in this
+        # process must see the upgraded CLI to send `--exit-on-fail`.
+        await asyncio.to_thread(_invalidate_version_cache)
+    return result
 
 
 # ---------------------------------------------------------------------------

@@ -283,6 +283,19 @@ _NODE_INSTALL_FAILURE_RE = re.compile(
     r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while installing).){0,200})"
 )
 
+# `comfy update all`'s counterpart. cm-cli's `update_node` prints this sentence
+# for a pack whose update failed, then `update_parallel` moves on and the
+# process exits 0 — it has no `exit_on_fail` path at all, so comfy-cli's
+# `--exit-on-fail` only catches cm-cli itself crashing. Same shape, same
+# tempered window and same one-directional bias as the install pattern above;
+# the gate is the one mid-sentence word rich cannot break, as there.
+_UPDATE_ALL_ACTION = ("update", "all")
+_NODE_UPDATE_FAILURE_GATE = "updating"
+_NODE_UPDATE_FAILURE_RE = re.compile(
+    r"An error occurred while updating '(?:(?P<pack>[^']{0,160})'\.?)?"
+    r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while updating).){0,200})"
+)
+
 # rich's closing markup tag, which a piped child emits literally. Trimmed off the
 # reason window above. Matched as a TAG (`[/bold red]`, `[/red]`) rather than as a
 # bare `[/`: cm-cli's own message can carry a bracketed absolute path — `not found
@@ -334,7 +347,19 @@ def _trim_install_reason(reason: str) -> str:
     return (reason[: closed.start()] if closed else reason).strip()
 
 
-def _extract_install_failures(text: str) -> list[dict[str, str]]:
+def _extract_update_failures(text: str) -> list[dict[str, str]]:
+    """Packs ``comfy update all`` reported as FAILED. See :data:`_NODE_UPDATE_FAILURE_RE`."""
+    return _extract_install_failures(
+        text, gate=_NODE_UPDATE_FAILURE_GATE, pattern=_NODE_UPDATE_FAILURE_RE
+    )
+
+
+def _extract_install_failures(
+    text: str,
+    *,
+    gate: str = _NODE_INSTALL_FAILURE_GATE,
+    pattern: re.Pattern[str] = _NODE_INSTALL_FAILURE_RE,
+) -> list[dict[str, str]]:
     """Packs ``comfy node install`` reported as FAILED, out of its printed text.
 
     This exists because ``node install``'s exit status is not its verdict, which
@@ -373,7 +398,7 @@ def _extract_install_failures(text: str) -> list[dict[str, str]]:
     bound — the failure is still reported, because "something failed and we could
     not name it" must not read as success.
     """
-    if _NODE_INSTALL_FAILURE_GATE not in text:
+    if gate not in text:
         return []
     # Fold only now, and for the same reason `_normalize_cli_text` folds: rich
     # wraps this sentence at the console width, so a pack id long enough to push
@@ -390,7 +415,7 @@ def _extract_install_failures(text: str) -> list[dict[str, str]]:
                 _trim_install_reason(match.group("reason"))
             ),
         }
-        for match in _NODE_INSTALL_FAILURE_RE.finditer(folded)
+        for match in pattern.finditer(folded)
     )
 
 
@@ -497,6 +522,19 @@ def _synthesize_plain_result(args: tuple[str, ...], stdout: str, stderr: str) ->
             result["note"] = (
                 "comfy-cli emitted no JSON envelope for this command and exited "
                 "0, but its output names packs that FAILED to install — for this "
+                "command the exit status is not the verdict, so the printed "
+                "failure is."
+            )
+    elif tuple(action_parts[:2]) == _UPDATE_ALL_ACTION:
+        failures = _dedupe_install_failures(
+            _extract_update_failures(stdout) + _extract_update_failures(stderr)
+        )
+        if failures:
+            result["ok"] = False
+            result["failures"] = failures
+            result["note"] = (
+                "comfy-cli emitted no JSON envelope for this command and exited "
+                "0, but its output names packs that FAILED to update — for this "
                 "command the exit status is not the verdict, so the printed "
                 "failure is."
             )

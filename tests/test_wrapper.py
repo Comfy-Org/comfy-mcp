@@ -6032,13 +6032,12 @@ def test_update_comfyui_forwards_each_accepted_target(patched_plain_run, target)
     # is gated — so one call shape covers all three.
     _update(target, confirm_update_all=True)
 
-    # `all` also carries `--exit-on-fail` (see the next test); the version is
-    # unreadable under this fake, which fails OPEN to the flag.
-    expected = ["update", target] + (["--exit-on-fail"] if target == "all" else [])
-    assert calls[0]["cmd"][4:] == expected
+    # The version is unreadable under this fake, so `all` gets no
+    # `--exit-on-fail` either: a 1.14 CLI would reject it (see below).
+    assert calls[0]["cmd"][4:] == ["update", target]
 
 
-def test_update_all_failed_pack_raises_instead_of_ok(patched_run):
+def test_update_all_failed_pack_raises_instead_of_ok(patched_run, monkeypatch):
     """A pack that fails to update surfaces as an error, not ``ok: True``.
 
     Without `--exit-on-fail`, `comfy update all` swallows cm-cli's exit 1 and
@@ -6056,6 +6055,7 @@ def test_update_all_failed_pack_raises_instead_of_ok(patched_run):
         },
         returncode=1,
     )
+    monkeypatch.setattr(server, "_checked_comfy_version", lambda: (1, 33, 0))
 
     with pytest.raises(server.ComfyCliError) as excinfo:
         _update("all", confirm_update_all=True)
@@ -6066,7 +6066,7 @@ def test_update_all_failed_pack_raises_instead_of_ok(patched_run):
 
 @pytest.mark.parametrize(
     ("version", "flagged"),
-    [((1, 14, 9), False), ((1, 15, 0), True), ((1, 33, 0), True)],
+    [((1, 14, 9), False), ((1, 15, 0), True), ((1, 33, 0), True), (None, False)],
 )
 def test_update_all_exit_on_fail_respects_cli_floor(
     patched_plain_run, monkeypatch, version, flagged
@@ -6078,6 +6078,60 @@ def test_update_all_exit_on_fail_respects_cli_floor(
     _update("all", confirm_update_all=True)
 
     assert ("--exit-on-fail" in calls[0]["cmd"]) is flagged
+
+
+def test_update_all_pack_failure_printed_on_exit_zero_is_not_ok(patched_plain_run):
+    """cm-cli prints a per-pack update failure and still exits 0.
+
+    `--exit-on-fail` cannot see that (cm-cli's `update_parallel` never exits
+    non-zero for one pack), so the printed sentence is the verdict.
+    """
+    stdout = (
+        "1/3 [  UPDATED  ]: good-pack => (nightly -> abc123)\n"
+        "ERROR: An error occurred while updating 'broken-pack'.\n"
+        "git pull failed: merge conflict\n"
+        "3/3 [  SKIPPED  ]: other-pack => up to date\n"
+    )
+    patched_plain_run(0, stdout=stdout)
+
+    result = _update("all", confirm_update_all=True)
+
+    assert result["ok"] is False
+    assert [f["pack"] for f in result["failures"]] == ["broken-pack"]
+    assert "merge conflict" in result["failures"][0]["reason"]
+    assert "FAILED to update" in result["note"]
+
+
+def test_update_all_clean_run_stays_ok(patched_plain_run):
+    """No failure sentence: the update is reported as before."""
+    patched_plain_run(0, stdout="1/1 [  UPDATED  ]: good-pack => (a -> b)\n")
+
+    result = _update("all", confirm_update_all=True)
+
+    assert result["ok"] is True
+    assert "failures" not in result
+
+
+def test_update_cli_drops_the_version_memo(patched_plain_run, monkeypatch):
+    """After `update cli`, the next `update all` re-reads the upgraded version."""
+    dropped = []
+    monkeypatch.setattr(server, "_invalidate_version_cache", lambda: dropped.append(1))
+    patched_plain_run(0, stderr="done")
+
+    _update("cli")
+
+    assert dropped == [1]
+
+
+def test_install_failure_parse_ignores_update_sentence():
+    """The install parser does not pick up `update all`'s sentence, nor vice versa."""
+    from comfy_mcp import clitext
+
+    update_line = "ERROR: An error occurred while updating 'p'.\nboom\n"
+    install_line = "ERROR: An error occurred while installing 'q'.\nboom\n"
+    assert clitext._extract_install_failures(update_line) == []
+    assert clitext._extract_update_failures(install_line) == []
+    assert [f["pack"] for f in clitext._extract_update_failures(update_line)] == ["p"]
 
 
 @pytest.mark.parametrize("target", ["comfy", "cli"])
