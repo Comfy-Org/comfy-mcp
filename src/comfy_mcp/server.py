@@ -12080,6 +12080,32 @@ def _clean_finding_text(value: Any) -> str:
 _MISSING_WEIGHT_CODES = frozenset({"no_options_available"})
 
 
+def _remedy_target_refusals() -> tuple[str, bool] | None:
+    """``(variable, download_model refuses)`` when the local-only fix tools refuse.
+
+    ``None`` for a purely local session. Reads the same predicates the tools'
+    own guards raise from (:func:`target._unplaceable_target` for
+    ``update_comfyui``, :func:`target._reject_remote_model_download` for
+    ``download_model``), so this advice and those refusals cannot drift. A
+    malformed target is left to the caller's check: advice never raises.
+    """
+    try:
+        placed = target._unplaceable_target()
+    except Exception:  # noqa: BLE001 - advisory text must not fail the check
+        return None
+    if placed is None:
+        return None
+    source = placed[0]
+    try:
+        target._reject_remote_model_download()
+        download_refused = False
+    except ComfyCliError:
+        download_refused = True
+    except Exception:  # noqa: BLE001
+        download_refused = True
+    return source, download_refused
+
+
 def _local_check_remedy(findings: list[Any]) -> str:
     """Advice matched to WHY the template will not run.
 
@@ -12101,6 +12127,44 @@ def _local_check_remedy(findings: list[Any]) -> str:
     codes = {str((f or {}).get("code") or "") for f in findings if isinstance(f, dict)}
     missing_weights = bool(codes & _MISSING_WEIGHT_CODES)
     other = bool(codes - _MISSING_WEIGHT_CODES)
+    # With a tunnel (loopback COMFYUI_URL / COMFYUI_HOST) or COMFY_LOCAL_URL the
+    # check runs against that ComfyUI, but `download_model` and `update_comfyui`
+    # refuse while those are set (the same guards they raise from), so naming
+    # them would send the user to a dead end.
+    placed = _remedy_target_refusals()
+    if placed is not None:
+        source, download_refused = placed
+        parts: list[str] = []
+        if missing_weights:
+            if download_refused:
+                parts.append(
+                    "Install the missing model files on that ComfyUI's host: "
+                    f"`download_model` refuses while {source} is set, because it "
+                    "writes only to this machine."
+                )
+            elif target._remote_shared_models_optin():
+                parts.append(
+                    "Fetch the missing model files with `download_model` (the "
+                    "shared-models opt-in says this machine's models folder is "
+                    "that ComfyUI's)."
+                )
+            else:
+                parts.append(
+                    "Fetch the missing model files with `download_model` if that "
+                    "ComfyUI reads this machine's models folder; otherwise install "
+                    "them on its host."
+                )
+        if other:
+            parts.append(
+                "Install the missing node classes or options on that ComfyUI's "
+                f"host: `update_comfyui` refuses while {source} is set, because it "
+                "changes only this machine."
+            )
+        return (
+            f"this template needs what the ComfyUI at {source} does not have. "
+            + " ".join(parts)
+            + " Or pick another template."
+        )
     if missing_weights and not other:
         return (
             "this template needs model files your install does not have. Fetch "

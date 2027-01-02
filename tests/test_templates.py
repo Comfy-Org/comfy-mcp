@@ -1498,3 +1498,88 @@ def test_search_templates_exclude_api_keeps_the_phrasing_rescue(monkeypatch):
 
     assert _names(result) == ["video_minimax_h3_t2v"]
     assert result["match"] == "all-words"
+
+
+_TARGET_VARS = ("COMFYUI_URL", "COMFYUI_HOST", "COMFYUI_PORT", "COMFY_LOCAL_URL")
+
+
+@pytest.mark.parametrize(
+    "codes",
+    [
+        ["no_options_available"],
+        ["unknown_class_type"],
+        ["no_options_available", "unknown_class_type"],
+    ],
+)
+@pytest.mark.parametrize(
+    ("var", "value"),
+    [("COMFYUI_URL", "http://127.0.0.1:9001"), ("COMFYUI_HOST", "127.0.0.1")],
+)
+def test_remedy_with_a_tunnel_names_no_tool_that_refuses(
+    monkeypatch, var, value, codes
+):
+    """A loopback COMFYUI_URL/HOST is checked, but both fix tools refuse there."""
+    for name in _TARGET_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("COMFY_MCP_REMOTE_SHARED_MODELS", raising=False)
+    monkeypatch.setenv(var, value)
+
+    remedy = _remedy(codes)
+
+    if "no_options_available" in codes:
+        assert f"`download_model` refuses while {var}" in remedy
+    if "unknown_class_type" in codes:
+        assert f"`update_comfyui` refuses while {var}" in remedy
+    assert "Fetch" not in remedy and "Update ComfyUI" not in remedy
+
+
+def test_remedy_with_comfy_local_url_only_flags_update(monkeypatch):
+    """download_model does not refuse for COMFY_LOCAL_URL alone; update_comfyui does."""
+    for name in _TARGET_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://127.0.0.1:8188")
+
+    remedy = _remedy(["unknown_class_type"])
+
+    assert "`update_comfyui` refuses while COMFY_LOCAL_URL" in remedy
+    assert "(`update_comfyui`), or pick" not in remedy
+
+
+def test_remedy_unset_target_is_unchanged(monkeypatch):
+    for name in _TARGET_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+    assert "Fetch them with `download_model`" in _remedy(["no_options_available"])
+    assert "(`update_comfyui`), or pick" in _remedy(["unknown_class_type"])
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        (
+            {"COMFY_LOCAL_URL": "http://127.0.0.1:8188"},
+            "if that ComfyUI reads this machine's models folder",
+        ),
+        (
+            {
+                "COMFYUI_URL": "http://127.0.0.1:9001",
+                "COMFY_MCP_REMOTE_SHARED_MODELS": "1",
+            },
+            "shared-models opt-in",
+        ),
+    ],
+)
+def test_remedy_keeps_download_model_where_it_does_not_refuse(
+    monkeypatch, env, expected
+):
+    """COMFY_LOCAL_URL alone and the shared-models opt-in leave download_model usable."""
+    for name in (*_TARGET_VARS, "COMFY_MCP_REMOTE_SHARED_MODELS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    remedy = _remedy(["no_options_available"])
+
+    assert "Fetch the missing model files with `download_model`" in remedy
+    assert expected in remedy
+    assert "`download_model` refuses" not in remedy
