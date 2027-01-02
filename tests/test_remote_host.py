@@ -2384,6 +2384,30 @@ def _install(**kwargs):
     return asyncio.run(server.install_node(**kwargs))
 
 
+@pytest.mark.parametrize(
+    ("var", "value"),
+    [
+        ("COMFYUI_URL", "http://gpu.example:9001"),
+        ("COMFYUI_URL", "http://127.0.0.1:8188"),  # SSH tunnel
+        ("COMFY_LOCAL_URL", "http://127.0.0.1:8189"),
+    ],
+)
+def test_install_node_all_under_target_does_not_advise_update_comfyui(
+    patched_run, monkeypatch, var, value
+):
+    """`names=["all"]` must not send the agent to update_comfyui, which refuses here."""
+    monkeypatch.setenv(var, value)
+    calls = patched_run(envelope(data={"installed": []}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _install(names=["all"], confirm_install=True)
+
+    message = str(excinfo.value)
+    assert "LOCAL-ONLY" in message
+    assert "update_comfyui" not in message
+    assert calls == []
+
+
 def test_install_node_refuses_configured_url_target(patched_run, monkeypatch):
     """A COMFYUI_URL remote fails the call before any prompt or spawn."""
     monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
