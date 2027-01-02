@@ -178,7 +178,13 @@ _SERVER_SRC = Path(__file__).resolve().parents[1] / "src" / "comfy_mcp" / "serve
 # does not stop a local ComfyUI and only then learn the switch cannot run (and
 # `launch_comfyui` refuses a `COMFYUI_URL` / `COMFYUI_HOST` remote too; a
 # `COMFY_LOCAL_URL` alone sets no remote, so it refuses nothing). It measures 17,322.
-_BUDGET_TOKENS = 17_330
+#
+# 17,330 -> 17,520 when `list_saved_workflows` / `get_saved_workflow` were added: two
+# whole new TOOLS, each docstring cut to its agent contract (what it wraps, that it
+# follows `COMFYUI_URL`, the hand-off to `run_workflow`). On their own they measured
+# 17,344 against a 17,184 main; merged with the remote-workspace refusal above, the
+# tree measures 17,492. Same ~25-token step above that.
+_BUDGET_TOKENS = 17_520
 
 
 def _is_tool_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
