@@ -6232,7 +6232,7 @@ def _require_emit_workflow_capability() -> None:
     if _emit_workflow_capability_probed:
         return
     try:
-        _, stdout, _, returncode, stderr = _run_comfy_raw(
+        probe_envelope, stdout, _, returncode, stderr = _run_comfy_raw(
             "generate", "--help", timeout=30.0
         )
     # Broad on purpose, exactly like `_require_spend_gate`: the probe must fail
@@ -6246,6 +6246,26 @@ def _require_emit_workflow_capability() -> None:
             f"partner generation. (probe: {exc})"
         ) from exc
     if returncode != 0:
+        # Under global `--json` a handled failure can arrive as an envelope
+        # `error.message` on stdout with stderr empty, and Click usage text can
+        # land on stdout too: prefer the envelope, then stderr, then stdout.
+        err_block = (
+            probe_envelope.get("error") if isinstance(probe_envelope, dict) else None
+        )
+        env_msg = err_block.get("message") if isinstance(err_block, dict) else None
+        source = next(
+            (
+                text
+                for text in (env_msg, stderr, stdout)
+                if isinstance(text, str) and text.strip()
+            ),
+            None,
+        )
+        cli_said = (
+            failure_log._scrubbed_stream_tail(source, errors._MAX_ERROR_FIELD_CHARS)
+            if source
+            else "(no output)"
+        )
         # A non-zero `--help` is not evidence the flag is missing: a crash at
         # startup (a traceback, a broken workspace, an interpreter the CLI
         # does not support) exits non-zero too. Say what happened and carry
@@ -6258,7 +6278,8 @@ def _require_emit_workflow_capability() -> None:
             "generation. If comfy-cli says `generate` is not a command, upgrade "
             f'it (`pip install --upgrade "comfy-cli>={_MIN_COMFY_CLI_STR}"`); '
             "otherwise fix the error it reports. comfy-cli said: "
-            f"{failure_log._scrubbed_stream_tail(stderr, errors._MAX_ERROR_FIELD_CHARS)}"
+            f"{cli_said}",
+            returncode=returncode,
         )
     if "--emit-workflow" not in stdout:
         raise ComfyCliError(
