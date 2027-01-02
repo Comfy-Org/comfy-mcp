@@ -6112,15 +6112,21 @@ def test_update_all_clean_run_stays_ok(patched_plain_run):
     assert "failures" not in result
 
 
-def test_update_cli_drops_the_version_memo(patched_plain_run, monkeypatch):
-    """After `update cli`, the next `update all` re-reads the upgraded version."""
-    dropped = []
-    monkeypatch.setattr(server, "_invalidate_version_cache", lambda: dropped.append(1))
+def test_update_cli_drops_the_version_memo_inside_the_rate_limit(patched_plain_run):
+    """After `update cli`, the next `update all` re-reads the upgraded version.
+
+    Even right after a watch refusal's un-latch: the rate limit would otherwise
+    turn this invalidation into a no-op and keep the pre-upgrade version.
+    """
+    import time
+
     patched_plain_run(0, stderr="done")
+    server._version_invalidated_at = time.monotonic()  # conftest restores it
+    assert server._version_checked is True
 
     _update("cli")
 
-    assert dropped == [1]
+    assert server._version_checked is False
 
 
 def test_install_failure_parse_ignores_update_sentence():

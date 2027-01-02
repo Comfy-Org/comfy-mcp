@@ -1253,8 +1253,12 @@ def _probe_comfy_version() -> None:
     _version_checked = True
 
 
-def _invalidate_version_cache() -> None:
+def _invalidate_version_cache(*, force: bool = False) -> None:
     """Un-latch the version memo so the next check re-probes.
+
+    ``force`` skips the rate limit below. Only a successful ``update cli`` passes
+    it: the installed version has genuinely changed, so a refusal's un-latch
+    inside the window must not make this one a no-op.
 
     Called when a PER-VERB floor (today ``_MIN_WATCH_COMFY_CLI``) refuses a
     version the SERVER-WIDE floor accepted. Without it that refusal is permanent
@@ -1308,7 +1312,8 @@ def _invalidate_version_cache() -> None:
     global _version_checked, _version_invalidated_at
     now = time.monotonic()
     if (
-        _version_invalidated_at is not None
+        not force
+        and _version_invalidated_at is not None
         and now - _version_invalidated_at < _VERSION_REPROBE_MIN_INTERVAL
     ):
         return
@@ -10039,7 +10044,9 @@ async def update_comfyui(
     if normalized == "cli":
         # The memoized version is now stale: a later `update all` in this
         # process must see the upgraded CLI to send `--exit-on-fail`.
-        await asyncio.to_thread(_invalidate_version_cache)
+        await asyncio.to_thread(
+            functools.partial(_invalidate_version_cache, force=True)
+        )
     return result
 
 

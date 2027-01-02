@@ -113,7 +113,7 @@ def test_first_party_targets_ignore_the_confirm_flag(
     calls = patched_plain_run(0, stderr="done")
     # `update cli` drops the version memo, so the second call would re-probe
     # `comfy --version` through this fake; keep the memo for this test.
-    monkeypatch.setattr(server, "_invalidate_version_cache", lambda: None)
+    monkeypatch.setattr(server, "_invalidate_version_cache", lambda **_: None)
 
     _update(target, confirm_update_all=False, ctx=_FakeCtx(action="decline"))
     _update(target, confirm_update_all=True, ctx=_FakeCtx(action="decline"))
