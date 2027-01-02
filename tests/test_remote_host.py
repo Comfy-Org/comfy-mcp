@@ -1284,6 +1284,55 @@ def test_server_info_reports_malformed_target_as_data(monkeypatch, patched_run):
     assert result["running"] is False  # local `comfy env` data still returned
 
 
+@pytest.mark.parametrize(
+    ("var", "value", "source"),
+    [
+        ("COMFYUI_URL", "http://gpu.example:9001", "COMFYUI_URL"),
+        # An SSH tunnel: loopback address, server on another host. No carve-out.
+        ("COMFYUI_URL", "http://127.0.0.1:8188", "COMFYUI_URL"),
+        ("COMFY_LOCAL_URL", "http://gpu.example:8188", "COMFY_LOCAL_URL"),
+    ],
+)
+def test_server_info_freshness_says_it_is_this_machine_when_targeted(
+    monkeypatch, patched_run, var, value, source
+):
+    """`comfy outdated` reads the local install; a remote target must not read as its state."""
+    _patch_env_for_server_info(monkeypatch, patched_run)
+    monkeypatch.setattr(
+        server, "_freshness_report", lambda: {"core": {"outdated": True}, "packs": []}
+    )
+    monkeypatch.setenv(var, value)
+
+    result = server.server_info()
+
+    note = result["freshness"]["target_note"]
+    assert "THIS machine" in note and source in note
+    assert "update_comfyui refuses" in note
+    assert result["freshness"]["core"] == {"outdated": True}  # payload preserved
+
+
+def test_server_info_freshness_has_no_target_note_when_local(monkeypatch, patched_run):
+    _patch_env_for_server_info(monkeypatch, patched_run)
+    monkeypatch.setattr(server, "_freshness_report", lambda: {"core": {}, "packs": []})
+
+    result = server.server_info()
+
+    assert "target_note" not in result["freshness"]
+
+
+def test_server_info_freshness_malformed_target_does_not_raise(
+    monkeypatch, patched_run
+):
+    _patch_env_for_server_info(monkeypatch, patched_run)
+    monkeypatch.setattr(server, "_freshness_report", lambda: {"core": {}, "packs": []})
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")
+
+    result = server.server_info()
+
+    assert "error" in result["comfy_target"]
+    assert "target_note" not in result["freshness"]
+
+
 # --- download_model refuses a configured remote ----------------------------
 #
 # `comfy model download` is not target-aware and never can be from here: it has

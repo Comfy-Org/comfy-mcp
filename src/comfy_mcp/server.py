@@ -3757,8 +3757,9 @@ def server_info() -> dict[str, Any]:
         - ``compatibility``: this server's own version/envelope compatibility
           check; raises before returning on a hard incompatibility.
         - ``freshness`` (``comfy outdated``): ``core``/``packs`` staleness.
-          If outdated, have the user update FIRST (``comfy update comfy`` /
-          ``comfy node update <pack>``) before concluding a node is missing.
+          If outdated and no ``target_note``, update FIRST
+          (``comfy update comfy`` / ``comfy node update <pack>``) before
+          calling a node missing.
           ``{"unsupported": true}`` or ``{"timed_out": true}`` (killed at our
           deadline; a hang can be the fault): UNKNOWN, read ``error``.
         - ``comfy_bin``: absolute path of the ``comfy`` binary used.
@@ -3828,6 +3829,26 @@ def server_info() -> dict[str, Any]:
                     "state file the submit wrote.)"
                 ),
             }
+    # `comfy outdated` reads THIS machine's install. With the node and model
+    # checks pointed elsewhere, an "outdated" row here says nothing about the
+    # ComfyUI they read, and the update tools refuse that configuration, so
+    # the docstring's "update FIRST" advice must not be applied to it.
+    try:
+        unplaced = target._unplaceable_target()
+    except ComfyCliError:
+        unplaced = None  # already reported as a malformed `comfy_target` above
+    if unplaced is not None and isinstance(freshness, dict):
+        source, endpoint = unplaced
+        report["freshness"] = {
+            **freshness,
+            "target_note": (
+                f"this is THIS machine's comfy-cli install, not the ComfyUI "
+                f"{source} points at ({endpoint}), which the node and model "
+                "checks read. Its staleness says nothing about which nodes "
+                "that server has, and update_comfyui refuses this "
+                "configuration: update that ComfyUI on its own host."
+            ),
+        }
     return report
 
 

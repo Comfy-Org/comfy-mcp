@@ -11,6 +11,12 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- `server_info` with a remote `COMFYUI_URL` / `COMFYUI_HOST`, an SSH tunnel or
+  `COMFY_LOCAL_URL` configured now marks `freshness` with a `target_note`: the
+  `comfy outdated` report is this machine's install, not the ComfyUI the node
+  and model checks read, so its "update first" advice does not apply and
+  `update_comfyui` refuses there. The docstring says the same.
+
 - `fetch_template` and `get_template` with an SSH tunnel (a loopback
   `COMFYUI_URL` / `COMFYUI_HOST`) or `COMFY_LOCAL_URL` configured no longer tell
   the user to fix a template with missing weights or nodes through
