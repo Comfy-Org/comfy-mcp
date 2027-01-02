@@ -11,6 +11,9 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- `install_comfyui` on a machine that already has ComfyUI, with `COMFY_LOCAL_URL`
+  set, no longer advises `update_comfyui` or `launch_comfyui`, which both refuse
+  there; it says so and names the terminal commands (or the other host) instead.
 - `install_node(names=["all"])` with a remote `COMFYUI_URL` / `COMFYUI_HOST`,
   an SSH tunnel or `COMFY_LOCAL_URL` configured now returns the LOCAL-ONLY
   refusal instead of advising `update_comfyui(target="all")`, which refuses

@@ -10206,12 +10206,27 @@ async def install_comfyui(
     resolved = _detect_install_gpu() if normalized == "auto" else normalized
     existing = await asyncio.to_thread(_existing_comfyui_workspace, workspace)
     if existing:
+        if target._comfy_local_url_is_set():
+            # update_comfyui and launch_comfyui both refuse under COMFY_LOCAL_URL
+            # (target._reject_remote_workspace_change,
+            # target._local_launch_refusal_for_remote_target), so naming them
+            # here would send the caller into a second refusal.
+            next_step = (
+                "update_comfyui and launch_comfyui refuse while COMFY_LOCAL_URL "
+                "is set. If that address is this install, update or start it "
+                "outside this server (`comfy update` / `comfy launch` in a "
+                "terminal); if it names another machine, manage that one on its "
+                "own host."
+            )
+        else:
+            next_step = (
+                "Use update_comfyui to update it, or launch_comfyui to start it."
+            )
         raise ComfyCliError(
             f"ComfyUI is already installed at {_display_caller_text(existing, _ELICIT_PATH_DISPLAY_MAX)}; "
-            "install_comfyui never overwrites a workspace. Use update_comfyui "
-            "to update it, or launch_comfyui to start it. If an earlier install "
-            "failed part-way, ask the user to remove that directory or pass "
-            "another empty workspace. Nothing was installed."
+            f"install_comfyui never overwrites a workspace. {next_step} If an "
+            "earlier install failed part-way, ask the user to remove that "
+            "directory or pass another empty workspace. Nothing was installed."
         )
     if target._comfy_local_url_is_set():
         # After the existing-workspace check, so a user whose COMFY_LOCAL_URL

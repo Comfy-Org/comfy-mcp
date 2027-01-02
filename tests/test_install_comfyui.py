@@ -281,8 +281,45 @@ def test_comfy_local_url_with_existing_install_says_already_installed(
     ctx = _FakeCtx(action="accept", approve=True)
     with pytest.raises(server.ComfyCliError, match="already installed") as err:
         _install("cpu", ctx=ctx)
-    assert "COMFY_LOCAL_URL" not in str(err.value)
+    # Not the "unset COMFY_LOCAL_URL to install here" refusal either.
+    assert "Unset COMFY_LOCAL_URL" not in str(err.value)
     assert ctx.elicitations == [] and calls == []
+
+
+def test_existing_install_advice_names_no_tool_that_refuses_under_comfy_local_url(
+    patched_plain_run, monkeypatch, tmp_path
+):
+    # update_comfyui and launch_comfyui both refuse while COMFY_LOCAL_URL is
+    # set, so "Use update_comfyui ... or launch_comfyui" was a dead end.
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.setenv("COMFY_LOCAL_URL", "http://127.0.0.1:8189")
+    (tmp_path / "main.py").write_text("")
+    monkeypatch.setattr(server, "_workspace_report", lambda: {"path": str(tmp_path)})
+    calls = patched_plain_run(0)
+    with pytest.raises(server.ComfyCliError, match="already installed") as err:
+        _install("cpu", ctx=_FakeCtx(action="accept", approve=True))
+    msg = str(err.value)
+    assert "Use update_comfyui" not in msg
+    assert "refuse while COMFY_LOCAL_URL is set" in msg
+    assert "comfy launch" in msg
+    assert "never overwrites" in msg
+    assert calls == []
+
+
+def test_existing_install_advice_without_a_target_names_the_tools(
+    patched_plain_run, monkeypatch, tmp_path
+):
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.delenv("COMFY_LOCAL_URL", raising=False)
+    (tmp_path / "main.py").write_text("")
+    monkeypatch.setattr(server, "_workspace_report", lambda: {"path": str(tmp_path)})
+    calls = patched_plain_run(0)
+    with pytest.raises(server.ComfyCliError, match="already installed") as err:
+        _install("cpu", ctx=_FakeCtx(action="accept", approve=True))
+    assert "Use update_comfyui to update it, or launch_comfyui" in str(err.value)
+    assert calls == []
 
 
 def test_a_file_at_the_workspace_path_counts_as_taken(tmp_path):
