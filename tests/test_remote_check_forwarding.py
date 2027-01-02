@@ -117,6 +117,30 @@ def test_template_local_check_unchecked_for_a_non_loopback_target(
 
     assert result["checked"] is False
     assert calls == []
+    # The refusal happened before any spawn, so the summary must not claim the
+    # server was unreachable or send the user to launch_comfyui (which refuses
+    # with a remote configured); it must name the route that works.
+    assert result["reason"] == "remote_catalog_unreadable"
+    assert "launch_comfyui" not in result["summary"]
+    assert "unreachable" not in result["summary"]
+    assert "object_info_path" in result["summary"]
+
+
+def test_template_local_check_unreachable_local_still_says_launch(
+    patched_run, monkeypatch
+):
+    """With no remote configured, a failed check keeps the launch_comfyui hint."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.delenv("COMFYUI_PORT", raising=False)
+    patched_run(
+        envelope(ok=False, error={"code": "comfyui_unreachable", "message": "down"})
+    )
+
+    result = server._local_template_check("wf.json")
+
+    assert result["reason"] == "check_unavailable"
+    assert "launch_comfyui" in result["summary"]
 
 
 @pytest.mark.parametrize(

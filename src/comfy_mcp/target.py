@@ -717,6 +717,12 @@ def _with_target(args: tuple[str, ...]) -> tuple[str, ...]:
     return (*args, "--host", host, "--port", str(port))
 
 
+# Local error code on the refusal below, so a caller can tell "the check was
+# never attempted because the target is remote" from "ComfyUI is not running"
+# without string-matching the message.
+REMOTE_LIVE_CATALOG_CODE = "remote_live_catalog"
+
+
 def _reject_remote_live_catalog(verb: str, host: str, port: int, source: str) -> None:
     """Refuse a live catalog check against a non-loopback ComfyUI target.
 
@@ -734,7 +740,8 @@ def _reject_remote_live_catalog(verb: str, host: str, port: int, source: str) ->
         "would answer for a server the run never reaches. Save the remote's "
         "catalog once — fetch http://<that host>:<port>/object_info into a JSON "
         f"file on this machine — and pass it as `object_info_path` to {tool}. "
-        "A loopback address (an SSH tunnel to the remote) also works live."
+        "A loopback address (an SSH tunnel to the remote) also works live.",
+        code=REMOTE_LIVE_CATALOG_CODE,
     )
 
 
