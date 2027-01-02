@@ -453,3 +453,13 @@ def test_the_lock_is_held_until_the_subprocess_finishes(patched_plain_run):
             asyncio.run(_drive())
         finally:
             finish.set()
+
+
+def test_update_all_consent_names_the_core_update():
+    """`cm-cli update all` git-pulls ComfyUI core too, so the approval says so.
+
+    The prompt used to promise core "is not part of this"; the user approved a
+    narrower change than the one that ran.
+    """
+    assert "ComfyUI core" in server._UPDATE_ALL_STAKES
+    assert "not part of this" not in server._UPDATE_ALL_STAKES

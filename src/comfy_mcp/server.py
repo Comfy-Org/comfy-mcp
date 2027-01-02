@@ -9830,8 +9830,13 @@ _UPDATE_ALL_APPROVAL_WORDING = _ApprovalWording(
 # Said in the prompt AND in the cannot-be-prompted refusal, because both have to
 # answer the same question — what is the user actually approving? — and an agent
 # relaying only one of them should not be able to relay a milder version.
+# `comfy update all` runs `cm-cli update all`, and cm-cli's `update` calls its
+# `update_comfyui()` (a `git pull` of ComfyUI core) whenever `all` is among the
+# targets, before the packs. So this target updates core too; the prompt says
+# so rather than promising it does not.
 _UPDATE_ALL_STAKES = (
-    "This runs `git pull` and `pip install` for EVERY third-party custom node "
+    "This also updates ComfyUI core (`git pull`), then runs `git pull` and "
+    "`pip install` for EVERY third-party custom node "
     "pack installed in this ComfyUI, into its Python environment — so it executes "
     "code those packs' own authors have published since you installed them. It "
     "can take a long time, and it can move a pack (or a shared dependency) to a "
@@ -9849,9 +9854,8 @@ async def _elicit_update_all_consent(ctx: Context) -> bool:
     return await _elicit_approval(
         ctx,
         (
-            "Update every custom node pack installed in the local ComfyUI? "
-            f"{_UPDATE_ALL_STAKES} Updating ComfyUI core or comfy-cli itself is a "
-            "different call and is not part of this. The running server keeps "
+            "Update ComfyUI core and every custom node pack in the local ComfyUI? "
+            f"{_UPDATE_ALL_STAKES} The running server keeps "
             "executing the OLD code until it is restarted. Declining cancels it "
             "and updates nothing."
         ),
@@ -9903,7 +9907,7 @@ async def _resolve_update_all_consent(
             'confirmation prompt, so target="all" requires '
             f"confirm_update_all=True. {_UPDATE_ALL_STAKES} Ask the USER first "
             "and pass it only once they have actually agreed, never just to "
-            'clear this error. Updating ComfyUI core (target="comfy") or '
+            'clear this error. Updating only ComfyUI core (target="comfy") or '
             'comfy-cli (target="cli") needs no confirmation. Nothing was updated.'
         )
 
@@ -9930,7 +9934,7 @@ async def update_comfyui(
     Args:
         target: ``"comfy"`` (default) updates ComfyUI core (``git pull`` +
             reinstall). ``"all"`` updates every installed custom node pack via
-            the node manager — NOT core, and the only target that prompts.
+            the node manager, AND core first; the only target that prompts.
             ``"cli"`` updates comfy-cli itself.
         confirm_update_all: only read for ``target="all"``. The user is always
             prompted by name on a client that supports MCP elicitation
@@ -9959,7 +9963,7 @@ async def update_comfyui(
         raise ComfyCliError(
             f"invalid update target: {target!r} — expected one of "
             f"{', '.join(repr(name) for name in _UPDATE_TARGETS)} "
-            "('comfy' = ComfyUI core, 'all' = installed custom node packs, "
+            "('comfy' = ComfyUI core, 'all' = core plus installed custom node packs, "
             "'cli' = comfy-cli itself)."
         )
     # `comfy update comfy|all` takes no --host/--port and rewrites THIS machine's
