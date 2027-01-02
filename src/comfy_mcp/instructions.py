@@ -27,20 +27,20 @@ flows:
 - Large model downloads: `download_model` submits to a background worker and
   returns a `download_id`; poll `download(action="wait")` /
   `download(action="status")`, or `download(action="cancel")` to stop one.
-  With a remote target configured, `download_model` refuses outright — see
-  the VRAM/remote note below.
+  It refuses under a remote target (see the remote note below).
 - Start from a template: `search_templates(query=...)` to find one, then
   `fetch_template` to save its workflow JSON, then — only once `local_check`
   (returned by `fetch_template`/`get_template`) has CLEARED — `run_workflow`
   on `result["path"]`. The gallery catalog is CACHED by comfy-cli,
   independent of the install, so clearing `local_check` is MANDATORY, not
-  advisory — the fetch succeeding is not a substitute. On
+  advisory. On
   `{"checked": true, "runnable": false}` tell the USER what is missing
-  (update ComfyUI/nodes, `install_node` a missing pack, or pick another
-  template) instead of running it; `{"checked": false}` means "could not
-  compare", not a verdict — run `validate_workflow(result["path"])` yourself
-  first. Read with `.get("runnable")`; a `checked: false` block has no
-  `runnable` key.
+  (update ComfyUI/nodes, `install_node` a missing pack — both refuse if
+  `COMFYUI_URL`/`_HOST`, even loopback, or `COMFY_LOCAL_URL` is set: fix that
+  host — or pick another template)
+  instead of running it; `{"checked": false}` means "could not compare", not
+  a verdict — run `validate_workflow(result["path"])` first. Read
+  with `.get("runnable")` (absent when unchecked).
   To tweak the prompt/seed/steps/model before running, inspect slots with
   `list_workflow_slots` and edit with `set_workflow_slot`: the loop is
   `fetch_template` -> `set_workflow_slot` -> `run_workflow`. A template's own
@@ -197,8 +197,9 @@ through these steps IN ORDER — a later step never overrides an earlier one:
   job-SUBMITTING tool — `run_workflow`, `generate_image`, `run_template` —
   plus the `job` tool (`fetch_outputs` still works against a remote
   job; see its docstring) and `list_saved_workflows`/`get_saved_workflow`
-  (that machine's library), so the thresholds below govern generation only
-  while the target is THIS machine. Count the target as another machine only
+  (that machine's library); `nodes` / `validate_workflow` need
+  `object_info_path` for a non-loopback one. So the thresholds below govern
+  generation only while the target is THIS machine. Count the target as another machine only
   when its `host` is neither a loopback address (`127.0.0.0/8`, `localhost`,
   IPv6 `::1`) nor this host's own name or address; an ERROR-shaped
   `comfy_target` (`{"error": …}` from a malformed config) resolves no remote

@@ -106,9 +106,14 @@ def test_first_party_targets_are_never_prompted(patched_plain_run, target):
 
 
 @pytest.mark.parametrize("target", ["comfy", "cli"])
-def test_first_party_targets_ignore_the_confirm_flag(patched_plain_run, target):
+def test_first_party_targets_ignore_the_confirm_flag(
+    patched_plain_run, monkeypatch, target
+):
     """`confirm_update_all` is inert off the `"all"` path, in both positions."""
     calls = patched_plain_run(0, stderr="done")
+    # `update cli` drops the version memo, so the second call would re-probe
+    # `comfy --version` through this fake; keep the memo for this test.
+    monkeypatch.setattr(server, "_invalidate_version_cache", lambda **_: None)
 
     _update(target, confirm_update_all=False, ctx=_FakeCtx(action="decline"))
     _update(target, confirm_update_all=True, ctx=_FakeCtx(action="decline"))
@@ -140,7 +145,7 @@ def test_approved_pack_update_runs_the_command(patched_plain_run):
     assert len(calls) == 1
     cmd = calls[0]["cmd"]
     assert cmd[1:4] == ["--json", "--where", "local"]  # global flags still first
-    assert cmd[4:] == ["update", "all"]
+    assert cmd[4:] == ["update", "all"]  # version unreadable: no flag
     assert result["ok"] is True
 
 
@@ -251,7 +256,10 @@ def test_a_client_that_errors_on_the_prompt_names_the_manual_route(patched_plain
         _update("all", confirm_update_all=True, ctx=_BoomCtx())
 
     message = str(excinfo.value)
-    assert "could not confirm updating the installed custom node packs" in message
+    assert (
+        "could not confirm updating ComfyUI core and the installed custom node packs"
+        in message
+    )
     assert "comfy update all" in message
     assert "Nothing was updated." in message
     assert calls == []
@@ -453,3 +461,35 @@ def test_the_lock_is_held_until_the_subprocess_finishes(patched_plain_run):
             asyncio.run(_drive())
         finally:
             finish.set()
+
+
+def test_update_all_consent_names_the_core_update(patched_plain_run):
+    """`cm-cli update all` git-pulls ComfyUI core too, so the approval says so.
+
+    The prompt used to promise core "is not part of this"; the user approved a
+    narrower change than the one that ran. Checked on the prompt the user sees.
+    """
+    patched_plain_run(0, stderr="done")
+    ctx = _FakeCtx(action="decline")
+
+    with pytest.raises(server.ComfyCliError):
+        _update("all", ctx=ctx)
+
+    (prompt,) = ctx.elicitations
+    assert "ComfyUI core" in prompt
+    assert "not part of this" not in prompt
+
+
+def test_approval_field_names_the_core_update():
+    """The field a client may render as the question also says core is updated.
+
+    `update all` runs a `git pull` of ComfyUI core before the packs, so a client
+    that shows the schema's title or description instead of the prompt must not
+    present a narrower action than the one being approved.
+    """
+    from comfy_mcp.server import _UPDATE_ALL_APPROVAL_WORDING, UpdateAllApproval
+
+    field = UpdateAllApproval.model_fields["approve"]
+    assert "ComfyUI core" in field.title
+    assert "ComfyUI core" in field.description
+    assert "ComfyUI core" in _UPDATE_ALL_APPROVAL_WORDING.what

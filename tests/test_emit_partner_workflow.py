@@ -337,6 +337,50 @@ def test_emit_refuses_when_comfy_cli_lacks_the_emit_workflow_flag(
     assert server._emit_workflow_capability_probed is False  # not latched
 
 
+def test_emit_probe_crash_reports_the_cli_error_not_a_missing_flag(
+    monkeypatch, patched_run
+):
+    """A `generate --help` that crashes is not a comfy-cli without the flag.
+
+    Telling the user to upgrade a comfy-cli that may already carry
+    `--emit-workflow` sends them after the wrong fix and hides the real one,
+    which comfy-cli printed on stderr. Still refuses, still not latched.
+    """
+    monkeypatch.setattr(server, "_emit_workflow_capability_probed", False)
+    calls = patched_run(
+        "",
+        returncode=1,
+        stderr="Traceback (most recent call last):\nRuntimeError: no current event loop",
+    )
+
+    with pytest.raises(server.ComfyCliError) as err:
+        _emit("flux-pro", "/tmp/flux.json", params={"prompt": "a cat"})
+
+    msg = str(err.value)
+    assert "no current event loop" in msg
+    assert "exited 1" in msg
+    assert "does not recognise" not in msg
+    assert len(calls) == 1  # only the probe ran — never the spending call
+    assert server._emit_workflow_capability_probed is False
+
+
+def test_emit_probe_crash_reports_a_stdout_envelope_error(monkeypatch, patched_run):
+    """Under `--json` the failure can be an envelope on stdout, stderr empty."""
+    monkeypatch.setattr(server, "_emit_workflow_capability_probed", False)
+    patched_run(
+        envelope(
+            ok=False, error={"code": "config_error", "message": "workspace is broken"}
+        ),
+        returncode=1,
+    )
+
+    with pytest.raises(server.ComfyCliError) as err:
+        _emit("flux-pro", "/tmp/flux.json")
+
+    assert "workspace is broken" in str(err.value)
+    assert err.value.returncode == 1
+
+
 def test_emit_capability_probe_uses_generate_help_not_a_real_emit_call(
     monkeypatch, patched_run
 ):
@@ -594,3 +638,68 @@ def test_stamping_never_destroys_the_emitted_workflow(tmp_path, monkeypatch):
     assert out.read_text() == original
     # And no temp file is left behind.
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+# --- the stamp lands on the file comfy-cli wrote ------------------------------
+
+
+def _write_emitted_under(root: Path, rel: str):
+    """An ``on_spawn`` that writes the graph where a child with ``cwd=root`` would."""
+
+    def on_spawn(cmd):
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(_EMITTED))
+
+    return on_spawn
+
+
+def test_relative_out_path_is_stamped_under_comfy_project(
+    patched_run, tmp_path, monkeypatch
+):
+    """comfy-cli runs in COMFY_PROJECT, so the stamp must read the file THERE.
+
+    Read against this server's own cwd, the stamp missed the file and the
+    graph reached `run_workflow` with no on-disk spend warning and no
+    `provenance` in the reply.
+    """
+    proj = tmp_path / "proj"
+    elsewhere = tmp_path / "elsewhere"
+    proj.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.setenv("COMFY_PROJECT", str(proj))
+    monkeypatch.chdir(elsewhere)
+    calls = patched_run(
+        envelope(data={"out": "wf/flux.json", "model": "flux-2", "nodes": 2}),
+        on_spawn=_write_emitted_under(proj, "wf/flux.json"),
+    )
+
+    result = _emit("flux-2", "wf/flux.json")
+
+    assert calls[-1]["cwd"] == str(proj)
+    assert result["provenance"]["spends_credits"] is True
+    written = json.loads((proj / "wf" / "flux.json").read_text())
+    assert written["1"]["_meta"]["comfy_mcp"]["spends_credits"] is True
+
+
+def test_same_named_file_in_server_cwd_is_left_alone(
+    patched_run, tmp_path, monkeypatch
+):
+    """An unrelated file sharing the relative name must not be rewritten."""
+    proj = tmp_path / "proj"
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "wf").mkdir(parents=True)
+    proj.mkdir()
+    bystander = elsewhere / "wf" / "flux.json"
+    original = json.dumps(_EMITTED)
+    bystander.write_text(original)
+    monkeypatch.setenv("COMFY_PROJECT", str(proj))
+    monkeypatch.chdir(elsewhere)
+    patched_run(
+        envelope(data={"out": "wf/flux.json", "model": "flux-2", "nodes": 2}),
+        on_spawn=_write_emitted_under(proj, "wf/flux.json"),
+    )
+
+    _emit("flux-2", "wf/flux.json")
+
+    assert bystander.read_text() == original

@@ -232,7 +232,11 @@ def _is_no_recorded_server(exc: ComfyCliError) -> bool:
 # message. Validation failures carry either comfy-cli's ``errors`` list or
 # ComfyUI's ``node_errors`` map; the hint alone cannot identify what to fix.
 # Keep the set small and each value bounded, as with ``partner_nodes``.
-_SURFACED_DETAIL_KEYS = ("partner_nodes", "errors", "node_errors")
+# `body` is the server's own reply on comfy-cli's `client_error` and cloud HTTP
+# failures, whose hints say "check `details.body` for the server's message".
+# Dropping it left that hint pointing at a field the caller never received, and
+# a ComfyUI 400 naming the missing node read as a bare "HTTP 400".
+_SURFACED_DETAIL_KEYS = ("partner_nodes", "errors", "node_errors", "body")
 
 # Per-field cap for the rendered error message (mirrors the stderr cap) so a
 # multi-KB `message`/`hint` or a huge `partner_nodes` array can't produce an

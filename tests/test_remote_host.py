@@ -1284,6 +1284,62 @@ def test_server_info_reports_malformed_target_as_data(monkeypatch, patched_run):
     assert result["running"] is False  # local `comfy env` data still returned
 
 
+@pytest.mark.parametrize(
+    ("var", "value", "source"),
+    [
+        ("COMFYUI_URL", "http://gpu.example:9001", "COMFYUI_URL"),
+        # An SSH tunnel: loopback address, server on another host. No carve-out.
+        ("COMFYUI_URL", "http://127.0.0.1:8188", "COMFYUI_URL"),
+        ("COMFY_LOCAL_URL", "http://gpu.example:8188", "COMFY_LOCAL_URL"),
+        # The README's documented case: a ComfyUI on THIS machine, other port.
+        # It can be the very install `comfy outdated` read, so no "not".
+        ("COMFY_LOCAL_URL", "http://127.0.0.1:8189", "COMFY_LOCAL_URL"),
+    ],
+)
+def test_server_info_freshness_says_it_is_this_machine_when_targeted(
+    monkeypatch, patched_run, var, value, source
+):
+    """`comfy outdated` reads the local install; a remote target must not read as its state."""
+    _patch_env_for_server_info(monkeypatch, patched_run)
+    monkeypatch.setattr(
+        server, "_freshness_report", lambda: {"core": {"outdated": True}, "packs": []}
+    )
+    monkeypatch.setenv(var, value)
+
+    result = server.server_info()
+
+    note = result["freshness"]["target_note"]
+    assert "THIS machine" in note and source in note
+    # Reports a POSSIBLE divergence; never asserts one it cannot know.
+    assert "possibly not" in note and "same install" in note
+    assert ", not the ComfyUI" not in note
+    assert "node and model checks" not in note  # check_template reads local
+    assert "update_comfyui refuses" in note
+    assert result["freshness"]["core"] == {"outdated": True}  # payload preserved
+
+
+def test_server_info_freshness_has_no_target_note_when_local(monkeypatch, patched_run):
+    _patch_env_for_server_info(monkeypatch, patched_run)
+    monkeypatch.setattr(server, "_freshness_report", lambda: {"core": {}, "packs": []})
+
+    result = server.server_info()
+
+    assert "target_note" not in result["freshness"]
+
+
+def test_server_info_freshness_malformed_target_does_not_raise(
+    monkeypatch, patched_run
+):
+    _patch_env_for_server_info(monkeypatch, patched_run)
+    monkeypatch.setattr(server, "_freshness_report", lambda: {"core": {}, "packs": []})
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")
+
+    result = server.server_info()
+
+    assert "error" in result["comfy_target"]
+    assert "target_note" not in result["freshness"]
+
+
 # --- download_model refuses a configured remote ----------------------------
 #
 # `comfy model download` is not target-aware and never can be from here: it has
@@ -2326,6 +2382,30 @@ def test_resource_tool_malformed_target_error_redacts_a_query_secret(
 def _install(**kwargs):
     """Drive the async ``install_node`` tool from these synchronous tests."""
     return asyncio.run(server.install_node(**kwargs))
+
+
+@pytest.mark.parametrize(
+    ("var", "value"),
+    [
+        ("COMFYUI_URL", "http://gpu.example:9001"),
+        ("COMFYUI_URL", "http://127.0.0.1:8188"),  # SSH tunnel
+        ("COMFY_LOCAL_URL", "http://127.0.0.1:8189"),
+    ],
+)
+def test_install_node_all_under_target_does_not_advise_update_comfyui(
+    patched_run, monkeypatch, var, value
+):
+    """`names=["all"]` must not send the agent to update_comfyui, which refuses here."""
+    monkeypatch.setenv(var, value)
+    calls = patched_run(envelope(data={"installed": []}))
+
+    with pytest.raises(server.ComfyCliError) as excinfo:
+        _install(names=["all"], confirm_install=True)
+
+    message = str(excinfo.value)
+    assert "LOCAL-ONLY" in message
+    assert "update_comfyui" not in message
+    assert calls == []
 
 
 def test_install_node_refuses_configured_url_target(patched_run, monkeypatch):

@@ -492,6 +492,8 @@ _STREAM_LINE_LIMIT = 1024 * 1024
 # message for a raw Click usage dump.
 _MIN_COMFY_CLI = (1, 14, 0)
 _MIN_COMFY_CLI_STR = "1.14.0"
+# First comfy-cli whose `comfy update` takes `--exit-on-fail` (comfy-cli #676).
+_MIN_UPDATE_EXIT_ON_FAIL_COMFY_CLI = (1, 15, 0)
 
 # comfy-cli's unstamped placeholder, exempted from the floor above.
 #
@@ -1251,8 +1253,12 @@ def _probe_comfy_version() -> None:
     _version_checked = True
 
 
-def _invalidate_version_cache() -> None:
+def _invalidate_version_cache(*, force: bool = False) -> None:
     """Un-latch the version memo so the next check re-probes.
+
+    ``force`` skips the rate limit below. Only a successful ``update cli`` passes
+    it: the installed version has genuinely changed, so a refusal's un-latch
+    inside the window must not make this one a no-op.
 
     Called when a PER-VERB floor (today ``_MIN_WATCH_COMFY_CLI``) refuses a
     version the SERVER-WIDE floor accepted. Without it that refusal is permanent
@@ -1306,7 +1312,8 @@ def _invalidate_version_cache() -> None:
     global _version_checked, _version_invalidated_at
     now = time.monotonic()
     if (
-        _version_invalidated_at is not None
+        not force
+        and _version_invalidated_at is not None
         and now - _version_invalidated_at < _VERSION_REPROBE_MIN_INTERVAL
     ):
         return
@@ -3757,8 +3764,9 @@ def server_info() -> dict[str, Any]:
         - ``compatibility``: this server's own version/envelope compatibility
           check; raises before returning on a hard incompatibility.
         - ``freshness`` (``comfy outdated``): ``core``/``packs`` staleness.
-          If outdated, have the user update FIRST (``comfy update comfy`` /
-          ``comfy node update <pack>``) before concluding a node is missing.
+          If outdated and no ``target_note``, update FIRST
+          (``comfy update comfy`` / ``comfy node update <pack>``) before
+          calling a node missing.
           ``{"unsupported": true}`` or ``{"timed_out": true}`` (killed at our
           deadline; a hang can be the fault): UNKNOWN, read ``error``.
         - ``comfy_bin``: absolute path of the ``comfy`` binary used.
@@ -3828,6 +3836,28 @@ def server_info() -> dict[str, Any]:
                     "state file the submit wrote.)"
                 ),
             }
+    # `comfy outdated` reads THIS machine's install. With a target configured,
+    # that may or may not be the ComfyUI the target names (a loopback
+    # COMFY_LOCAL_URL can be this same install, a loopback COMFYUI_URL can be a
+    # tunnel), and this server cannot tell. So the note reports the possible
+    # divergence without adjudicating it, as `_annotate_comfy_target` does, and
+    # the update tools refuse that configuration either way.
+    try:
+        unplaced = target._unplaceable_target()
+    except ComfyCliError:
+        unplaced = None  # already reported as a malformed `comfy_target` above
+    if unplaced is not None and isinstance(freshness, dict):
+        source, endpoint = unplaced
+        report["freshness"] = {
+            **freshness,
+            "target_note": (
+                f"this is THIS machine's comfy-cli install, possibly not the "
+                f"ComfyUI {source} points at ({endpoint}). Read its staleness "
+                "as that server's only once you have settled both are the same "
+                "install (ask the user if unsure). update_comfyui refuses this "
+                "configuration: update that ComfyUI on its own host."
+            ),
+        }
     return report
 
 
@@ -6209,7 +6239,9 @@ def _require_emit_workflow_capability() -> None:
     if _emit_workflow_capability_probed:
         return
     try:
-        _, stdout, _, returncode, _ = _run_comfy_raw("generate", "--help", timeout=30.0)
+        probe_envelope, stdout, _, returncode, stderr = _run_comfy_raw(
+            "generate", "--help", timeout=30.0
+        )
     # Broad on purpose, exactly like `_require_spend_gate`: the probe must fail
     # CLOSED with THIS explanation, not leak a raw OSError/UnicodeDecodeError
     # from a present-but-unusable binary.
@@ -6220,7 +6252,43 @@ def _require_emit_workflow_capability() -> None:
             "a comfy-cli without the flag silently running a real, spending "
             f"partner generation. (probe: {exc})"
         ) from exc
-    if returncode != 0 or "--emit-workflow" not in stdout:
+    if returncode != 0:
+        # Under global `--json` a handled failure can arrive as an envelope
+        # `error.message` on stdout with stderr empty, and Click usage text can
+        # land on stdout too: prefer the envelope, then stderr, then stdout.
+        err_block = (
+            probe_envelope.get("error") if isinstance(probe_envelope, dict) else None
+        )
+        env_msg = err_block.get("message") if isinstance(err_block, dict) else None
+        source = next(
+            (
+                text
+                for text in (env_msg, stderr, stdout)
+                if isinstance(text, str) and text.strip()
+            ),
+            None,
+        )
+        cli_said = (
+            failure_log._scrubbed_stream_tail(source, errors._MAX_ERROR_FIELD_CHARS)
+            if source
+            else "(no output)"
+        )
+        # A non-zero `--help` is not evidence the flag is missing: a crash at
+        # startup (a traceback, a broken workspace, an interpreter the CLI
+        # does not support) exits non-zero too. Say what happened and carry
+        # comfy-cli's own words, rather than telling the user to upgrade a
+        # comfy-cli that may already have the flag. Still fails CLOSED.
+        raise ComfyCliError(
+            f"`comfy generate --help` exited {returncode}, so this comfy-cli's "
+            "support for `--emit-workflow` could not be confirmed — refusing "
+            "emit_partner_workflow rather than risk a real, spending partner "
+            "generation. If comfy-cli says `generate` is not a command, upgrade "
+            f'it (`pip install --upgrade "comfy-cli>={_MIN_COMFY_CLI_STR}"`); '
+            "otherwise fix the error it reports. comfy-cli said: "
+            f"{cli_said}",
+            returncode=returncode,
+        )
+    if "--emit-workflow" not in stdout:
         raise ComfyCliError(
             "this comfy-cli's `comfy generate` does not recognise "
             "`--emit-workflow`, so emit_partner_workflow would forward it as a "
@@ -6335,7 +6403,23 @@ async def emit_partner_workflow(
     # produced it. Its whole purpose is to be handed to `run_workflow`, where the
     # billing actually happens, quite possibly by someone who never saw this
     # reply; on disk the only hint was a class name.
-    stamped = await asyncio.to_thread(_stamp_partner_provenance, out_path, model)
+    #
+    # Stamp the file comfy-cli actually WROTE, not `out_path` read against this
+    # server's cwd: the child runs with `cwd=_project_root()`, so a relative
+    # path lands under COMFY_PROJECT. Reading it here without the same anchor
+    # missed the file (no warning anywhere) or, worse, stamped an unrelated file
+    # of the same name in this server's cwd. Prefer comfy-cli's own reported
+    # `out`; an absolute one passes through `os.path.join` unchanged. Joined,
+    # never normalized, for the reason `fetch_template` gives.
+    written = out_path
+    if (
+        isinstance(result, dict)
+        and isinstance(result.get("out"), str)
+        and result["out"]
+    ):
+        written = result["out"]
+    stamp_path = os.path.join(_project_root() or os.getcwd(), written)
+    stamped = await asyncio.to_thread(_stamp_partner_provenance, stamp_path, model)
     if isinstance(result, dict) and stamped:
         result["provenance"] = stamped
     return result
@@ -9714,7 +9798,7 @@ _UPDATE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="comfy-u
 
 
 class UpdateAllApproval(BaseModel):
-    """What the client returns from the custom-node-pack update prompt.
+    """What the client returns from the core-plus-custom-node-pack update prompt.
 
     Same affirmative-answer design as :class:`SpendApproval` and
     :class:`VersionSwitchApproval`, for the same reason: an accept that never
@@ -9725,19 +9809,19 @@ class UpdateAllApproval(BaseModel):
 
     approve: bool = Field(
         default=False,
-        title="Update every custom node pack installed in this ComfyUI?",
+        title="Update ComfyUI core and every custom node pack installed in this ComfyUI?",
         description=(
-            "Yes git-pulls and pip-installs every third-party node pack into "
-            "ComfyUI's Python environment, running code their authors have "
-            "published since you installed them. No cancels it and updates "
-            "nothing."
+            "Yes git-pulls ComfyUI core, then git-pulls and pip-installs every "
+            "third-party node pack into ComfyUI's Python environment, running "
+            "code their authors have published since you installed them. No "
+            "cancels it and updates nothing."
         ),
     )
 
 
 _UPDATE_ALL_APPROVAL_WORDING = _ApprovalWording(
     subject="node pack update",
-    what="updating the installed custom node packs",
+    what="updating ComfyUI core and the installed custom node packs",
     nothing_done="Nothing was updated.",
     # The route out for a client this server cannot prompt. As with the version
     # switch and the launch flags there is no engine-side durable consent to point
@@ -9753,8 +9837,13 @@ _UPDATE_ALL_APPROVAL_WORDING = _ApprovalWording(
 # Said in the prompt AND in the cannot-be-prompted refusal, because both have to
 # answer the same question — what is the user actually approving? — and an agent
 # relaying only one of them should not be able to relay a milder version.
+# `comfy update all` runs `cm-cli update all`, and cm-cli's `update` calls its
+# `update_comfyui()` (a `git pull` of ComfyUI core) whenever `all` is among the
+# targets, before the packs. So this target updates core too; the prompt says
+# so rather than promising it does not.
 _UPDATE_ALL_STAKES = (
-    "This runs `git pull` and `pip install` for EVERY third-party custom node "
+    "This also updates ComfyUI core (`git pull`), then runs `git pull` and "
+    "`pip install` for EVERY third-party custom node "
     "pack installed in this ComfyUI, into its Python environment — so it executes "
     "code those packs' own authors have published since you installed them. It "
     "can take a long time, and it can move a pack (or a shared dependency) to a "
@@ -9772,9 +9861,8 @@ async def _elicit_update_all_consent(ctx: Context) -> bool:
     return await _elicit_approval(
         ctx,
         (
-            "Update every custom node pack installed in the local ComfyUI? "
-            f"{_UPDATE_ALL_STAKES} Updating ComfyUI core or comfy-cli itself is a "
-            "different call and is not part of this. The running server keeps "
+            "Update ComfyUI core and every custom node pack in the local ComfyUI? "
+            f"{_UPDATE_ALL_STAKES} The running server keeps "
             "executing the OLD code until it is restarted. Declining cancels it "
             "and updates nothing."
         ),
@@ -9826,7 +9914,7 @@ async def _resolve_update_all_consent(
             'confirmation prompt, so target="all" requires '
             f"confirm_update_all=True. {_UPDATE_ALL_STAKES} Ask the USER first "
             "and pass it only once they have actually agreed, never just to "
-            'clear this error. Updating ComfyUI core (target="comfy") or '
+            'clear this error. Updating only ComfyUI core (target="comfy") or '
             'comfy-cli (target="cli") needs no confirmation. Nothing was updated.'
         )
 
@@ -9853,7 +9941,7 @@ async def update_comfyui(
     Args:
         target: ``"comfy"`` (default) updates ComfyUI core (``git pull`` +
             reinstall). ``"all"`` updates every installed custom node pack via
-            the node manager — NOT core, and the only target that prompts.
+            the node manager, AND core first; the only target that prompts.
             ``"cli"`` updates comfy-cli itself.
         confirm_update_all: only read for ``target="all"``. The user is always
             prompted by name on a client that supports MCP elicitation
@@ -9866,9 +9954,9 @@ async def update_comfyui(
         text here, no JSON envelope).
 
     Gotchas:
-        - For ``target="all"``, ``ok: True`` is NOT proof every pack updated —
-          the node manager swallows a per-pack failure and still exits 0. Read
-          ``message`` and re-check ``server_info``'s ``freshness.packs``.
+        - ``target="all"``: a failed core pull (pack ``"comfyui"``) or
+          pack gives ``ok: False`` + ``failures``; ``ok: True`` is NOT
+          proof, so re-check ``server_info``'s ``freshness``.
         - Restart afterward: a running ComfyUI keeps the code it loaded at
           boot (``target="cli"`` needs no restart).
         - One update at a time: refused immediately while another update (or
@@ -9882,7 +9970,7 @@ async def update_comfyui(
         raise ComfyCliError(
             f"invalid update target: {target!r} — expected one of "
             f"{', '.join(repr(name) for name in _UPDATE_TARGETS)} "
-            "('comfy' = ComfyUI core, 'all' = installed custom node packs, "
+            "('comfy' = ComfyUI core, 'all' = core plus installed custom node packs, "
             "'cli' = comfy-cli itself)."
         )
     # `comfy update comfy|all` takes no --host/--port and rewrites THIS machine's
@@ -9917,6 +10005,22 @@ async def update_comfyui(
     # caller. Acquired AFTER target validation so a bad target is still rejected
     # while an update is running, and after consent so a declined call never
     # blocks an update that is legitimately in flight.
+    # `comfy update all` exits 0 when a pack fails to update unless it is given
+    # `--exit-on-fail`: without the flag comfy-cli swallows cm-cli's exit 1, so
+    # the `plain_ok` synthesis would report `ok: True` for a failed update. With
+    # it, comfy-cli emits `update_custom_nodes_failed` and this raises. That only
+    # covers cm-cli itself exiting non-zero: a single pack's failure is printed
+    # and cm-cli still exits 0, which `clitext._extract_update_failures` reads
+    # out of the text instead. The flag arrived in comfy-cli 1.15.0, above
+    # `_MIN_COMFY_CLI`, so it is sent only on a version READ as 1.15+; an
+    # unreadable version keeps the old argv, because Click would reject the
+    # unknown option on a 1.14 CLI and fail an update that used to run. The
+    # probe runs off the event loop, like `job(action="watch")`'s.
+    extra: tuple[str, ...] = ()
+    if normalized == _UPDATE_ALL_TARGET:
+        version = await asyncio.to_thread(_checked_comfy_version)
+        if version is not None and version >= _MIN_UPDATE_EXIT_ON_FAIL_COMFY_CLI:
+            extra = ("--exit-on-fail",)
     if not _UPDATE_LOCK.acquire(blocking=False):
         raise ComfyCliError(_UPDATE_BUSY)
     try:
@@ -9927,6 +10031,7 @@ async def update_comfyui(
             _run_comfy,
             "update",
             normalized,
+            *extra,
             timeout=_UPDATE_TIMEOUT,
             plain_ok=True,
         )
@@ -9939,7 +10044,14 @@ async def update_comfyui(
     # spawned, so releasing in a `finally` here would hand the lock to a retry
     # that then runs a second `git`/`pip` against the same workspace and venv.
     job.add_done_callback(lambda _job: _UPDATE_LOCK.release())
-    return await asyncio.wrap_future(job)
+    result = await asyncio.wrap_future(job)
+    if normalized == "cli":
+        # The memoized version is now stale: a later `update all` in this
+        # process must see the upgraded CLI to send `--exit-on-fail`.
+        await asyncio.to_thread(
+            functools.partial(_invalidate_version_cache, force=True)
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -10167,12 +10279,30 @@ async def install_comfyui(
     resolved = _detect_install_gpu() if normalized == "auto" else normalized
     existing = await asyncio.to_thread(_existing_comfyui_workspace, workspace)
     if existing:
+        if target._comfy_local_url_is_set():
+            # update_comfyui and launch_comfyui both refuse under COMFY_LOCAL_URL
+            # (target._reject_remote_workspace_change,
+            # target._local_launch_refusal_for_remote_target), so naming them
+            # here would send the caller into a second refusal.
+            next_step = (
+                "update_comfyui and launch_comfyui refuse while COMFY_LOCAL_URL "
+                "is set. If that address is this install, update or start it "
+                "from a terminal, naming this workspace and the port "
+                'COMFY_LOCAL_URL uses: `comfy --workspace "<path above>" '
+                'update comfy` / `comfy --workspace "<path above>" launch -- '
+                "--port <that port>` (the full path if the one shown is "
+                "shortened). If it names another machine, manage that one on its "
+                "own host."
+            )
+        else:
+            next_step = (
+                "Use update_comfyui to update it, or launch_comfyui to start it."
+            )
         raise ComfyCliError(
             f"ComfyUI is already installed at {_display_caller_text(existing, _ELICIT_PATH_DISPLAY_MAX)}; "
-            "install_comfyui never overwrites a workspace. Use update_comfyui "
-            "to update it, or launch_comfyui to start it. If an earlier install "
-            "failed part-way, ask the user to remove that directory or pass "
-            "another empty workspace. Nothing was installed."
+            f"install_comfyui never overwrites a workspace. {next_step} If an "
+            "earlier install failed part-way, ask the user to remove that "
+            "directory or pass another empty workspace. Nothing was installed."
         )
     if target._comfy_local_url_is_set():
         # After the existing-workspace check, so a user whose COMFY_LOCAL_URL
@@ -10396,8 +10526,13 @@ _RUNNING_REFUSAL = (
     "refusing to switch versions while the local ComfyUI is running: the switch "
     "reinstalls Python dependencies underneath the live process, which can leave "
     "it serving half-replaced code. Call `stop_comfyui` first, then this tool, "
-    "then `launch_comfyui` and `server_info` to confirm the new version. Nothing "
-    "was changed."
+    "then `launch_comfyui` and `server_info` to confirm the new version. "
+    "`stop_comfyui` only stops a ComfyUI that `launch_comfyui` started: if it "
+    'fails with "No ComfyUI is running in the background" (or '
+    "`no_recorded_server`) while ComfyUI is still up, it was started outside "
+    "comfy-cli "
+    "(the desktop app or a terminal), so ask the user to close it there, then "
+    "call this tool again. Nothing was changed."
 )
 
 # Shared by the advisory pre-consent peek and the authoritative acquire below.
@@ -11072,13 +11207,15 @@ async def install_node(
         - A pack failure is often reported PER PACK in ``failed`` rather than
           raised — a 0 exit does not mean every pack landed.
     """
-    guarded = argv._guard_node_names(names)
-    names_display = ", ".join(guarded)
     # `comfy node install` takes no --host/--port: with a remote configured it
     # would install third-party code into THIS machine's workspace while the
     # remote never gets the pack. Refused before the prompt and before any spawn.
-    # See `target._reject_remote_node_install`.
+    # See `target._reject_remote_node_install`. Also refused BEFORE the name
+    # guard: its `names=["all"]` advice points at update_comfyui(target="all"),
+    # which refuses this same configuration.
     target._reject_remote_node_install()
+    guarded = argv._guard_node_names(names)
+    names_display = ", ".join(guarded)
     # Everything before the prompt answers one question: could this install
     # proceed at all? A user should not be asked to approve something that is then
     # refused. This peek is advisory — the authoritative, race-free acquire is
@@ -11224,7 +11361,10 @@ def get_logs(tail: int = 200, port: int | None = None) -> Any:
         data = _run_comfy(*args, timeout=60.0)
     except ComfyCliError as exc:
         if exc.code == _NO_LOG_FILE_CODE:
-            return {"error": _NO_LOG_FILE_CODE, "message": str(exc)}
+            return target._annotate_comfy_target(
+                {"error": _NO_LOG_FILE_CODE, "message": str(exc)},
+                target._LOG_TARGET_NOTE,
+            )
         if guarded_port is not None and clitext._is_missing_option_error(exc, "--port"):
             # Deliberately NOT a retry without the flag: the whole point of the
             # hint is that the default resolution can serve another instance's
@@ -11257,7 +11397,7 @@ def get_logs(tail: int = 200, port: int | None = None) -> Any:
             _cap_text(failure_log._scrub_text(line), content_limit)
             for line in data["lines"]
         ]
-    return data
+    return target._annotate_comfy_target(data, target._LOG_TARGET_NOTE)
 
 
 @mcp.tool(
@@ -12061,6 +12201,32 @@ def _clean_finding_text(value: Any) -> str:
 _MISSING_WEIGHT_CODES = frozenset({"no_options_available"})
 
 
+def _remedy_target_refusals() -> tuple[str, bool] | None:
+    """``(variable, download_model refuses)`` when the local-only fix tools refuse.
+
+    ``None`` for a purely local session. Reads the same predicates the tools'
+    own guards raise from (:func:`target._unplaceable_target` for
+    ``update_comfyui``, :func:`target._reject_remote_model_download` for
+    ``download_model``), so this advice and those refusals cannot drift. A
+    malformed target is left to the caller's check: advice never raises.
+    """
+    try:
+        placed = target._unplaceable_target()
+    except Exception:  # noqa: BLE001 - advisory text must not fail the check
+        return None
+    if placed is None:
+        return None
+    source = placed[0]
+    try:
+        target._reject_remote_model_download()
+        download_refused = False
+    except ComfyCliError:
+        download_refused = True
+    except Exception:  # noqa: BLE001
+        download_refused = True
+    return source, download_refused
+
+
 def _local_check_remedy(findings: list[Any]) -> str:
     """Advice matched to WHY the template will not run.
 
@@ -12082,6 +12248,44 @@ def _local_check_remedy(findings: list[Any]) -> str:
     codes = {str((f or {}).get("code") or "") for f in findings if isinstance(f, dict)}
     missing_weights = bool(codes & _MISSING_WEIGHT_CODES)
     other = bool(codes - _MISSING_WEIGHT_CODES)
+    # With a tunnel (loopback COMFYUI_URL / COMFYUI_HOST) or COMFY_LOCAL_URL the
+    # check runs against that ComfyUI, but `download_model` and `update_comfyui`
+    # refuse while those are set (the same guards they raise from), so naming
+    # them would send the user to a dead end.
+    placed = _remedy_target_refusals()
+    if placed is not None:
+        source, download_refused = placed
+        parts: list[str] = []
+        if missing_weights:
+            if download_refused:
+                parts.append(
+                    "Install the missing model files on that ComfyUI's host: "
+                    f"`download_model` refuses while {source} is set, because it "
+                    "writes only to this machine."
+                )
+            elif target._remote_shared_models_optin():
+                parts.append(
+                    "Fetch the missing model files with `download_model` (the "
+                    "shared-models opt-in says this machine's models folder is "
+                    "that ComfyUI's)."
+                )
+            else:
+                parts.append(
+                    "Fetch the missing model files with `download_model` if that "
+                    "ComfyUI reads this machine's models folder; otherwise install "
+                    "them on its host."
+                )
+        if other:
+            parts.append(
+                "Install the missing node classes or options on that ComfyUI's "
+                f"host: `update_comfyui` refuses while {source} is set, because it "
+                "changes only this machine."
+            )
+        return (
+            f"this template needs what the ComfyUI at {source} does not have. "
+            + " ".join(parts)
+            + " Or pick another template."
+        )
     if missing_weights and not other:
         return (
             "this template needs model files your install does not have. Fetch "
@@ -12132,7 +12336,7 @@ def _unchecked(summary: str, reason: str) -> dict:
     return {"checked": False, "reason": reason, "summary": summary}
 
 
-def _local_template_check(workflow_path: str) -> dict:
+def _local_template_check(workflow_path: str, *, written: bool = True) -> dict:
     """Cross-check a fetched template against the LOCAL install's ``object_info``.
 
     The gallery is served fresh from ``Comfy-Org/workflow_templates`` while the
@@ -12150,7 +12354,21 @@ def _local_template_check(workflow_path: str) -> dict:
     (never a hardcoded list of "unsupported" things here), and anything that
     stops the comparison from happening — no ComfyUI running, so no
     ``object_info`` — comes back ``checked: False`` rather than a denial.
+
+    ``written=False`` is ``get_template``'s scratch copy, which is deleted
+    afterwards: the "could not check" summaries then say nothing was kept and
+    route the retry through ``fetch_template`` rather than a path that is gone.
     """
+    kept = (
+        "The template was still written."
+        if written
+        else "Nothing was kept (get_template only reads)."
+    )
+    recheck = (
+        "`validate_workflow(workflow_path=...)`"
+        if written
+        else "`fetch_template`, then `validate_workflow(workflow_path=...)`"
+    )
     try:
         result = _run_comfy("validate", "--workflow", workflow_path, timeout=60.0)
     except ComfyCliError as exc:
@@ -12159,13 +12377,58 @@ def _local_template_check(workflow_path: str) -> dict:
         # branch covers BOTH "the template does not fit this install" and "the
         # check could not run at all". The payload is what tells them apart.
         result = exc.data
+        if exc.code == target.REMOTE_LIVE_CATALOG_CODE:
+            # Refused before spawning: the configured ComfyUI is remote, so
+            # "start it with launch_comfyui" is wrong twice over (the server
+            # was never contacted, and launch_comfyui refuses with a remote).
+            return _unchecked(
+                "did not check this template against the configured remote "
+                "ComfyUI: its live node catalog cannot be read from this "
+                f"machine. {kept} To check it, save "
+                "the remote's catalog (http://<that host>:<port>/object_info) "
+                "to a JSON file here and pass it as `object_info_path` to "
+                "`validate_workflow`, or point COMFYUI_URL at an SSH tunnel "
+                "(a loopback address).",
+                "remote_catalog_unreadable",
+            )
+        if exc.timed_out:
+            # The check ran out of time, so ComfyUI may well be running (busy
+            # or hung); "start it with launch_comfyui" would be the wrong fix.
+            return _unchecked(
+                "could not check this template against your ComfyUI install: "
+                "`comfy validate` did not finish in time (ComfyUI may be busy "
+                f"or not responding). {kept} Re-check with {recheck} once it "
+                "responds.",
+                "check_timed_out",
+            )
         if _validation_report(result) is None:
+            try:
+                refusal = target._local_launch_refusal_for_remote_target()
+            except ComfyCliError:
+                # A malformed target already failed the check above; keep the
+                # advisory result rather than raising out of fetch/get_template.
+                refusal = None
+            if refusal is not None:
+                # A loopback COMFYUI_URL (an SSH tunnel) or COMFY_LOCAL_URL passes
+                # the remote refusal above, so the check ran and failed.
+                # launch_comfyui refuses while that variable is set, so sending
+                # the user there is a dead end.
+                source = refusal["remote_target"]["source"]
+                return _unchecked(
+                    "could not check this template against the ComfyUI this "
+                    f"server is configured to use ({source}). {kept} If it is "
+                    "not answering, start that ComfyUI or the SSH tunnel to it "
+                    "(`launch_comfyui` cannot: it only starts a local ComfyUI, "
+                    f"and refuses while {source} is set), then re-check with "
+                    f"{recheck}. "
+                    f"Details: {str(exc)[: errors._MAX_ERROR_FIELD_CHARS]}",
+                    "configured_target_unchecked",
+                )
             return _unchecked(
                 "could not check this template against your ComfyUI install "
                 "(the live node catalog was unreachable — the server may not be "
-                "running). The template was still written. Start ComfyUI with "
-                "`launch_comfyui`, then re-check with "
-                "`validate_workflow(workflow_path=...)`. "
+                f"running). {kept} Start ComfyUI with `launch_comfyui`, then "
+                f"re-check with {recheck}. "
                 f"Details: {str(exc)[: errors._MAX_ERROR_FIELD_CHARS]}",
                 "check_unavailable",
             )
@@ -12175,7 +12438,7 @@ def _local_template_check(workflow_path: str) -> dict:
         return _unchecked(
             "could not check this template against your ComfyUI install: "
             "`comfy validate` returned an unexpected payload, so its output "
-            "shape may have drifted. The template was still written.",
+            f"shape may have drifted. {kept}",
             "unexpected_payload",
         )
 
@@ -12257,7 +12520,7 @@ def _check_template_by_name(name: str) -> dict:
                 f"Details: {str(exc)[: errors._MAX_ERROR_FIELD_CHARS]}",
                 "template_fetch_failed",
             )
-        return _local_template_check(path)
+        return _local_template_check(path, written=False)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -13363,10 +13626,10 @@ async def workflow_deps(workflow_path: str) -> Any:
     an embedded workflow. Nothing is installed or changed.
 
     Returns:
-        ComfyUI-Manager's manifest verbatim: ``{"custom_nodes": {"<pack-id-or-
-        repo-url>": {"state": "installed"|"not-installed"|..., ...}},
-        "unknown_nodes": [...]}``. ``not-installed`` keys are the
-        ``install_node`` list; ``unknown_nodes`` need a human.
+        Manager's manifest: ``{"custom_nodes": {"<pack-id-or-repo-url>":
+        {"state": "installed"|"not-installed"|...}}, "unknown_nodes": [...]}``.
+        ``not-installed`` keys are the ``install_node`` list (see
+        ``target_note``); ``unknown_nodes`` need a human.
 
     Gotchas:
         - A key with ``/``, ``:`` or ``@`` is a repo URL, NOT a registry id —
@@ -13494,7 +13757,34 @@ async def workflow_deps(workflow_path: str) -> Any:
             with contextlib.suppress(BaseException):
                 await read_task
             raise
-    return manifest
+    return _with_deps_target_note(manifest)
+
+
+def _with_deps_target_note(manifest: Any) -> Any:
+    """Add ``target_note`` when the pack states may not describe the target.
+
+    ``deps-in-workflow`` runs ``--where local``: its ``state`` values are THIS
+    machine's custom nodes, and ``install_node`` (the documented next step for
+    ``not-installed``) refuses whenever :func:`target._unplaceable_target` names
+    a target. Without the note an agent installs nothing and keeps looping, or
+    tells the user packs are missing that the target may already have.
+    """
+    try:
+        unplaced = target._unplaceable_target()
+    except ComfyCliError:
+        unplaced = None  # a malformed value is reported by the tools that use it
+    if unplaced is None or not isinstance(manifest, dict):
+        return manifest
+    source, endpoint = unplaced
+    return {
+        **manifest,
+        "target_note": (
+            "these install states are THIS machine's custom nodes, possibly not "
+            f"those of the ComfyUI {source} points at ({endpoint}). install_node "
+            "refuses this configuration, so install a missing pack on that "
+            "ComfyUI's own host (its Manager or comfy-cli)."
+        ),
+    }
 
 
 # `--host` / `--port` landed on `comfy models` in comfy-cli 1.27.0 (`5f381e57`,

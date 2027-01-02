@@ -481,3 +481,18 @@ def test_server_info_flags_comfy_local_url(patched_run, monkeypatch, value, flag
     assert value not in str(result) or not value
     doc = " ".join((server.server_info.__doc__ or "").split())
     assert "``comfy_target`` or ``comfy_local_url``" in doc
+
+
+def test_template_fix_advice_says_install_and_update_refuse_under_a_target():
+    """`install_node` and `update_comfyui` both refuse under a remote target or
+    `COMFY_LOCAL_URL`, so the `runnable: false` advice must say so rather than
+    send an agent into that refusal."""
+    start = FLAT.find('On `{"checked": true, "runnable": false}`')
+    assert start != -1
+    clause = FLAT[start : FLAT.find("instead of running it", start)]
+    assert "update ComfyUI/nodes" in clause
+    assert "`install_node` a missing pack" in clause
+    assert (
+        "both refuse if `COMFYUI_URL`/`_HOST`, even loopback, or "
+        "`COMFY_LOCAL_URL` is set: fix that host"
+    ) in clause

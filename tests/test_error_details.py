@@ -101,3 +101,53 @@ def test_validation_details_do_not_change_partner_node_rendering():
         == "partner_nodes: ExampleNode, OtherNode"
     )
     assert errors._render_error_details({"unrelated": "omit me"}) is None
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_http_body_survives_cli_failure(patched_run, patched_stream, streaming):
+    """comfy-cli's `client_error` hint says to read `details.body`; it must be there."""
+    body = json.dumps(
+        {
+            "error": {
+                "type": "missing_node_type",
+                "message": "Node 'ImpactWildcardProcessor' not found. "
+                "The custom node may not be installed.",
+                "details": "Node ID '#2'",
+            },
+            "node_errors": {},
+        }
+    )
+    failed = envelope(
+        ok=False,
+        error={
+            "code": "client_error",
+            "message": "Error running workflow (HTTP 400)",
+            "hint": "check `details.body` for the server's message",
+            "details": {"status": 400, "body": body},
+        },
+    )
+    if streaming:
+        patched_stream(json.dumps(failed) + "\n")
+    else:
+        patched_run(failed, returncode=1)
+
+    with pytest.raises(server.ComfyCliError) as caught:
+        if streaming:
+            asyncio.run(server._run_comfy_streaming("run", "--workflow", "wf.json"))
+        else:
+            server._run_comfy("run", "--workflow", "wf.json")
+
+    message = str(caught.value)
+    assert "body:" in message
+    assert "ImpactWildcardProcessor" in message
+    assert "custom node may not be installed" in message
+
+
+def test_http_body_is_scrubbed_and_capped():
+    url = "https://<user>:<pass>@example.com/x?token=SECRET_QUERY"
+    rendered = errors._render_error_details(
+        {"status": 401, "body": f"denied {url} " + "y" * 2000}
+    )
+    assert rendered is not None and rendered.startswith("body: denied https://")
+    assert "<pass>" not in rendered and "SECRET_QUERY" not in rendered
+    assert len(rendered) <= len("body") + 2 + errors._MAX_ERROR_FIELD_CHARS

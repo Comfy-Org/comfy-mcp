@@ -332,6 +332,11 @@ def test_refuses_while_a_local_comfyui_is_running(patched_plain_run, monkeypatch
     assert calls == []  # no switch was run
     assert ctx.elicitations == []  # and nobody was asked to approve the impossible
     assert "Nothing was changed" in str(excinfo.value)
+    # `stop_comfyui` cannot stop a ComfyUI comfy-cli did not launch (the desktop
+    # app, a terminal), so the refusal must not leave the agent looping between
+    # two refusals: it names that case and hands the stop to the user.
+    assert "No ComfyUI is running in the background" in str(excinfo.value)
+    assert "ask the user to close it" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
