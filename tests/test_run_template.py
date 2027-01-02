@@ -147,6 +147,12 @@ def patched_streamed_run(patched_stream, monkeypatch):
         elif isinstance(stdout, dict):
             stdout = json.dumps(stdout) + "\n"
         procs = patched_stream(stdout)
+        # The mis-pairing guard's fetch + probe go through `subprocess.Popen`,
+        # which `patched_stream` does not fake; with a real `comfy` on PATH they
+        # would spawn it. The guard has its own tests on `patched_run`.
+        monkeypatch.setattr(
+            server, "_refuse_mispaired_template_params", lambda *a, **k: None
+        )
         calls: list[dict] = []
         real_streaming = server._run_comfy_streaming
 
@@ -1133,6 +1139,26 @@ def test_run_template_guard_runs_on_the_streaming_path(patched_stream, monkeypat
     assert seen == [
         ("api_minimax", {"seed": 7}, 200.0 * server._RUN_TEMPLATE_GUARD_SHARE)
     ]
+
+
+@pytest.mark.parametrize(
+    ("listed", "key"), [("115:75.seed", "115/75.seed"), ("115/75.seed", "115:75.seed")]
+)
+def test_run_template_guard_matches_either_subgraph_separator(patched_run, listed, key):
+    slots = {
+        "count": 1,
+        "slots": [
+            {"address": listed, "name": "seed", "type": "INT", "current_value": "x"}
+        ],
+    }
+    calls = patched_run(
+        replies=[envelope(data={}), envelope(data=slots), envelope(data={})]
+    )
+
+    with pytest.raises(server.ComfyCliError, match="refusing to run 115/75.seed"):
+        _run_template("api_minimax", params={key: 7}, wait=False)
+
+    assert _verbs(calls) == [["templates", "fetch"], ["workflow", "slots"]]
 
 
 def test_resolve_slot_names_ignores_rows_without_an_address():

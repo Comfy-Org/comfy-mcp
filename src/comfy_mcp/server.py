@@ -1669,10 +1669,10 @@ def _run_comfy_raw(
     ``local_url`` names the target through comfy-cli's own ``COMFY_LOCAL_URL``
     instead of the forwarded ``--host`` / ``--port``: set, it goes into the
     CHILD's environment only (the server's own ``COMFYUI_URL`` and the guards
-    keyed off it are untouched) and the flags are not appended. It exists for
-    the one verb whose flags are newer than this server's floor —
-    ``search_models``' retry on a comfy-cli whose ``comfy models`` rejects
-    ``--host``.
+    keyed off it are untouched) and the flags are not appended. It serves verbs
+    that cannot take the flags: ``search_models``' retry on a comfy-cli whose
+    ``comfy models`` rejects ``--host``, and ``run_template``'s ``workflow
+    slots`` probe (not a target-aware verb) aimed at a discovered Desktop.
     """
     _require_comfy_bin()
     _check_comfy_version()
@@ -15799,6 +15799,12 @@ def _refuse_mispaired_template_params(
             shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _norm_slot_node(address: str) -> str:
+    """``address`` with its node part's subgraph separator as ``/`` (``:`` too)."""
+    node, dot, rest = address.partition(".")
+    return node.replace(":", "/") + dot + rest
+
+
 def _refuse_mispaired_targets(
     workflow_path: str,
     rendered: list[str],
@@ -15865,12 +15871,17 @@ def _refuse_mispaired_targets(
             )
         )
         if isinstance(probe, dict):
-            suspect = {str(a) for a in probe.get("suspect_slots") or []}
+            # comfy-cli main lists subgraph nodes as `115:75` and still accepts
+            # `115/75`; compare on one form so either spelling is caught.
+            suspect = {
+                _norm_slot_node(str(a)) for a in probe.get("suspect_slots") or []
+            }
             # comfy-cli splits on the first `=` and strips the address, so
             # `" 23.seed =42"` still writes 23.seed; match the same way.
             addresses = {r.partition("=")[0].strip() for r in rendered}
             if resolve_names:
                 addresses = _resolve_slot_names(addresses, probe.get("slots"))
+            addresses = {_norm_slot_node(a) for a in addresses}
             # A positional mis-pairing shifts every later slot on the node, and
             # only a type-contradicting value gets flagged, so a sibling holding
             # a type-compatible value is just as mis-paired. Refuse any target
