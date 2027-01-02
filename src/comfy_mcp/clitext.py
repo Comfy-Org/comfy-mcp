@@ -310,10 +310,14 @@ _CORE_REASON_MAX = 200  # displayed length of every relayed reason, core and pac
 # token is dropped before scrubbing (see `_relayed_reason`) rather than trusted.
 _REASON_WINDOW = 2000
 _TRAILING_URL_FRAGMENT_RE = re.compile(r"\S*://\S*$")
+# ComfyUI-Manager 4.6 and earlier print `Updating ComfyUI has failed.` with no
+# reason; 4.7+ print `…failed: <reason>`. Both are a failure; the period form
+# gets `_CORE_NO_REASON` and captures nothing that follows it.
+_CORE_NO_REASON = "ComfyUI core update failed; the node manager printed no reason."
 _CORE_UPDATE_FAILURE_RE = re.compile(
-    r"Updating ComfyUI has failed: ?(?P<reason>(?:(?!"
+    r"Updating ComfyUI has failed(?:\.|: ?(?P<reason>(?:(?!"
     r"An error occurred while updating|ERROR: |Updating ComfyUI has failed"
-    r"|\d+/\d+ \[).){0,2000})"
+    r"|\d+/\d+ \[).){0,2000}))"
 )
 _NODE_UPDATE_FAILURE_RE = re.compile(
     r"An error occurred while updating '(?:(?P<pack>[^']{0,160})'\.?)?"
@@ -395,7 +399,10 @@ def _extract_update_failures(text: str) -> list[dict[str, str]]:
     """
     folded = _PANEL_NOISE_RE.sub(" ", _ANSI_RE.sub("", text))
     core = [
-        {"pack": "comfyui", "reason": _relayed_reason(match.group("reason"))}
+        {
+            "pack": "comfyui",
+            "reason": _relayed_reason(match.group("reason") or "") or _CORE_NO_REASON,
+        }
         for match in _CORE_UPDATE_FAILURE_RE.finditer(folded)
     ]
     return core + _extract_install_failures(

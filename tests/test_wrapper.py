@@ -6186,6 +6186,18 @@ def test_the_capture_window_constant_matches_the_patterns():
         assert "{0,%d}" % clitext._REASON_WINDOW in pattern.pattern
 
 
+def test_update_all_core_failure_without_a_reason_is_not_ok(patched_plain_run):
+    """ComfyUI-Manager 4.6 prints `…has failed.` with no reason: still a failure."""
+    stdout = "Updating ComfyUI has failed.\n1/1 [  UPDATED  ]: good-pack => (a -> b)\n"
+    patched_plain_run(0, stdout=stdout)
+
+    result = _update("all", confirm_update_all=True)
+
+    assert result["ok"] is False
+    assert [f["pack"] for f in result["failures"]] == ["comfyui"]
+    assert result["failures"][0]["reason"] == clitext._CORE_NO_REASON
+
+
 def test_update_all_clean_run_stays_ok(patched_plain_run):
     """No failure sentence: the update is reported as before."""
     patched_plain_run(0, stdout="1/1 [  UPDATED  ]: good-pack => (a -> b)\n")
