@@ -10214,8 +10214,11 @@ async def install_comfyui(
             next_step = (
                 "update_comfyui and launch_comfyui refuse while COMFY_LOCAL_URL "
                 "is set. If that address is this install, update or start it "
-                "outside this server (`comfy update` / `comfy launch` in a "
-                "terminal); if it names another machine, manage that one on its "
+                "from a terminal, naming this workspace and the port "
+                'COMFY_LOCAL_URL uses: `comfy --workspace "<path above>" '
+                'update comfy` / `comfy --workspace "<path above>" launch -- '
+                "--port <that port>` (the full path if the one shown is "
+                "shortened). If it names another machine, manage that one on its "
                 "own host."
             )
         else:

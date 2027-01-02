@@ -282,7 +282,7 @@ def test_comfy_local_url_with_existing_install_says_already_installed(
     with pytest.raises(server.ComfyCliError, match="already installed") as err:
         _install("cpu", ctx=ctx)
     # Not the "unset COMFY_LOCAL_URL to install here" refusal either.
-    assert "Unset COMFY_LOCAL_URL" not in str(err.value)
+    assert "unset comfy_local_url" not in str(err.value).lower()
     assert ctx.elicitations == [] and calls == []
 
 
@@ -302,7 +302,9 @@ def test_existing_install_advice_names_no_tool_that_refuses_under_comfy_local_ur
     msg = str(err.value)
     assert "Use update_comfyui" not in msg
     assert "refuse while COMFY_LOCAL_URL is set" in msg
-    assert "comfy launch" in msg
+    assert "launch -- --port <that port>" in msg
+    assert "--workspace" in msg
+    assert "unset comfy_local_url" not in msg.lower()
     assert "never overwrites" in msg
     assert calls == []
 
