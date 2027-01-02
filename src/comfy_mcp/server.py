@@ -12192,6 +12192,16 @@ def _local_template_check(workflow_path: str) -> dict:
                 "(a loopback address).",
                 "remote_catalog_unreadable",
             )
+        if exc.timed_out:
+            # The check ran out of time, so ComfyUI may well be running (busy
+            # or hung); "start it with launch_comfyui" would be the wrong fix.
+            return _unchecked(
+                "could not check this template against your ComfyUI install: "
+                "`comfy validate` did not finish in time (ComfyUI may be busy "
+                "or not responding). The template was still written. Re-check "
+                "with `validate_workflow(workflow_path=...)` once it responds.",
+                "check_timed_out",
+            )
         if _validation_report(result) is None:
             return _unchecked(
                 "could not check this template against your ComfyUI install "

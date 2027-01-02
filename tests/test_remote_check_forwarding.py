@@ -171,3 +171,19 @@ def test_checks_unchanged_without_a_target(patched_run):
 
     assert calls[0]["cmd"][4:] == ["validate", "--workflow", "wf.json"]
     assert calls[1]["cmd"][4:] == ["nodes", "search", "KSampler"]
+
+
+def test_template_local_check_timeout_does_not_say_launch(monkeypatch):
+    """A validate that ran out of time must not tell the user to start ComfyUI."""
+
+    def _timeout(*_a, **_k):
+        raise ComfyCliError("comfy validate timed out", timed_out=True)
+
+    monkeypatch.setattr(server, "_run_comfy", _timeout)
+
+    result = server._local_template_check("wf.json")
+
+    assert result["checked"] is False
+    assert result["reason"] == "check_timed_out"
+    assert "launch_comfyui" not in result["summary"]
+    assert "validate_workflow" in result["summary"]
