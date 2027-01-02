@@ -7,7 +7,16 @@ behaviour changes, even though that would be a major bump after 1.0 — while th
 project is pre-1.0, minor is the strongest signal available, so read it as
 "check the notes before upgrading".
 
-## Unreleased
+## 0.15.0
+
+Node checks and several machine-changing tools now respect the ComfyUI your
+runs go to. Live node checks read a configured target only on a loopback
+address (a Desktop port, an SSH tunnel); for other hosts they refuse and ask for
+a saved `object_info_path`. `launch_comfyui`, `restart_comfyui`,
+`update_comfyui` (except `target="cli"`) and `switch_comfyui_version` refuse in
+the remote-target configurations described below. Failed CLI calls show the
+server's own error text. Minor rather than patch: those four tools now refuse
+in configurations where they used to run.
 
 ### Fixed
 
@@ -31,6 +40,25 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   `set_workflow_slot` and `vary_workflow` give). Skipped under a remote
   `COMFYUI_URL` / `COMFYUI_HOST`; best-effort, with at most a quarter of the
   call's time budget.
+- `vary_workflow` over a slot that `list_workflow_slots` flags in
+  `suspect_slots` now refuses with the message `set_workflow_slot` gives. Before,
+  it wrote every variant with the value in a different field of the node and
+  reported success.
+- `update_comfyui(target="all")` no longer reports `ok: True` when something
+  failed to update. cm-cli prints the failure and still exits 0, so a pack it
+  names as failed, or a failed ComfyUI core `git pull`, now comes back as
+  `ok: False` with a `failures` list (pack, or `comfyui` for core, and the
+  reason).
+- The `update_comfyui(target="all")` approval prompt now says it also updates
+  ComfyUI core (`cm-cli update all` pulls core first). Before, it said core was
+  not part of it.
+- `switch_comfyui_version`, refusing while ComfyUI runs, now says `stop_comfyui`
+  only stops a server `launch_comfyui` started. With ComfyUI open from the
+  desktop app or a terminal, the agent asks the user to close it there instead
+  of looping between two refusals.
+- `emit_partner_workflow` now reports comfy-cli's own error when
+  `comfy generate --help` crashes, instead of saying comfy-cli lacks
+  `--emit-workflow` and should be upgraded. It still refuses before any spend.
 - The server instructions' advice for a template that cannot run (update
   ComfyUI, `install_node` a missing pack) now says both refuse under a remote
   target or `COMFY_LOCAL_URL`, so the fix goes on that ComfyUI's host.
@@ -87,19 +115,6 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   reply) into the workflow comfy-cli wrote under the project. It read the path
   against the server's own directory instead, so the warning was silently
   missing, or landed on an unrelated file of the same name there.
-
-## 0.15.0
-
-Node checks and several machine-changing tools now respect the ComfyUI your
-runs go to. Live node checks read a configured target only on a loopback
-address (a Desktop port, an SSH tunnel); for other hosts they refuse and ask for
-a saved `object_info_path`. `launch_comfyui`, `restart_comfyui`,
-`update_comfyui` (except `target="cli"`) and `switch_comfyui_version` refuse in
-the remote-target configurations described below. Failed CLI calls show the
-server's own error text. Minor rather than patch: those four tools now refuse
-in configurations where they used to run.
-
-### Fixed
 
 - **A failed CLI call now carries the server's own reply.** comfy-cli's
   `client_error` and Cloud HTTP failures say "check `details.body` for the
