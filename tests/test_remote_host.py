@@ -432,7 +432,11 @@ def test_run_template_tool_submit_forwards_host_port(patched_run, monkeypatch):
         server.run_template("image_flux2", params={"prompt": "a cat"}, wait=False)
     )
 
-    assert calls[0]["cmd"][4:] == [
+    # The mis-pairing guard's gallery fetch is not a server verb: it carries no
+    # --host/--port. The run itself is the last spawn.
+    assert calls[0]["cmd"][4:6] == ["templates", "fetch"]
+    assert "--host" not in calls[0]["cmd"]
+    assert calls[-1]["cmd"][4:] == [
         "run-template",
         "image_flux2",
         '--param=prompt="a cat"',

@@ -6894,6 +6894,11 @@ async def run_template(
         wait=wait,
         timeout_seconds=timeout_seconds,
     )
+    if params:
+        # Ahead of the spend prompt: a run that would be refused must not first
+        # ask the user to approve spending on it. Off the event loop, since the
+        # fetch + probe are two blocking children.
+        await _in_generate_pool(_refuse_mispaired_template_params, name, params)
     if await _resolve_template_spend_consent(name, confirm_spend, ctx):
         # comfy-cli's paid-node consent for run-template; a bare boolean flag.
         args.append("--allow-spend")
@@ -15661,15 +15666,83 @@ def list_workflow_notes(workflow_path: str) -> Any:
         }
 
 
+def _resolve_slot_names(keys: set[str], slots: Any) -> set[str]:
+    """Map bare slot NAMES in ``keys`` onto addresses, as run-template does.
+
+    An exact address wins; otherwise a name matching exactly one slot
+    (case-insensitively) becomes that slot's address. Anything else is kept
+    verbatim, so it can still match a suspect address or node below.
+    """
+    rows = [s for s in slots if isinstance(s, dict)] if isinstance(slots, list) else []
+    known = {str(s.get("address")) for s in rows}
+    by_name: dict[str, list[str]] = {}
+    for s in rows:
+        n = s.get("name")
+        if isinstance(n, str) and n:
+            by_name.setdefault(n.lower(), []).append(str(s.get("address")))
+    out: set[str] = set()
+    for key in keys:
+        candidates = by_name.get(key.lower(), [])
+        out.add(candidates[0] if key not in known and len(candidates) == 1 else key)
+    return out
+
+
+def _refuse_mispaired_template_params(name: str, params: dict[str, Any]) -> None:
+    """``_refuse_mispaired_targets`` for ``run_template``'s ``params``.
+
+    ``comfy run-template`` fetches the template and fills ``--param`` through
+    the same ``apply_slots`` pairing as ``set_workflow_slot``, so a param on a
+    mis-paired dynamic-combo partner node lands in the wrong field and the run
+    still executes and spends. The graph is materialized with the same
+    ``templates fetch`` ``fetch_template`` uses into a scratch directory that is
+    removed either way. Routing: that fetch is a gallery fetch (this server
+    always passes ``--where local``, and ``templates`` is not a remote-forwarded
+    verb), which is also where run-template gets its graph, so the probed graph
+    is the one the run fills. The slot schema comes from the local comfy-cli
+    catalog rather than a remote ``--host``'s object_info; that is a best-effort
+    approximation, like the rest of this guard. Any failure to fetch or probe
+    falls through and the run proceeds; only the refusal itself raises.
+    """
+    keys = [k for k, v in params.items() if v is not None]
+    if not keys:
+        return
+    scratch = tempfile.mkdtemp(prefix="comfy-mcp-run-template-")
+    try:
+        path = os.path.join(scratch, "template.json")
+        fetched = False
+        with contextlib.suppress(Exception):
+            _run_comfy("templates", "fetch", name, "--out", path, timeout=60.0)
+            fetched = True
+        if not fetched:
+            return
+        _refuse_mispaired_targets(
+            path, [f"{k}=" for k in keys], verb="run", resolve_names=True
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def _refuse_mispaired_targets(
-    workflow_path: str, rendered: list[str], verb: str = "set"
+    workflow_path: str,
+    rendered: list[str],
+    verb: str = "set",
+    *,
+    resolve_names: bool = False,
 ) -> None:
     """Raise before a slot write that targets a mis-paired slot.
 
-    Shared by ``set_workflow_slot`` and ``vary_workflow``: both reach comfy-cli's
-    same ``apply_slots`` pairing, so a vary over a mis-paired address writes the
-    value into the wrong field of EVERY variant, exactly as a set-slot would.
-    ``rendered`` entries are ``ADDR=...`` strings in either tool's form.
+    Shared by ``set_workflow_slot``, ``vary_workflow`` and ``run_template``: all
+    reach comfy-cli's same ``apply_slots`` pairing, so a vary over a mis-paired
+    address writes the value into the wrong field of EVERY variant, exactly as a
+    set-slot would, and a run-template param lands in the wrong field of a run
+    that then executes (and, on a partner node, spends). ``rendered`` entries
+    are ``ADDR=...`` strings in any of those tools' forms.
+
+    ``resolve_names`` mirrors ``comfy run-template``'s ``--param`` KEY lookup
+    (comfy-cli ``_resolve_param_addresses``): a key that is not an address is
+    read as a slot NAME, matched case-insensitively, and used only when exactly
+    one slot carries it. An unknown or ambiguous name is left as-is; comfy-cli
+    rejects it itself.
     """
     # REFUSE to write into a slot whose name and value were mis-paired upstream.
     # This is the half of the mis-pairing bug that actually destroys data: the
@@ -15702,6 +15775,8 @@ def _refuse_mispaired_targets(
             # comfy-cli splits on the first `=` and strips the address, so
             # `" 23.seed =42"` still writes 23.seed; match the same way.
             addresses = {r.partition("=")[0].strip() for r in rendered}
+            if resolve_names:
+                addresses = _resolve_slot_names(addresses, probe.get("slots"))
             # A positional mis-pairing shifts every later slot on the node, and
             # only a type-contradicting value gets flagged, so a sibling holding
             # a type-compatible value is just as mis-paired. Refuse any target
