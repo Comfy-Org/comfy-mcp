@@ -13530,10 +13530,10 @@ async def workflow_deps(workflow_path: str) -> Any:
     an embedded workflow. Nothing is installed or changed.
 
     Returns:
-        ComfyUI-Manager's manifest verbatim: ``{"custom_nodes": {"<pack-id-or-
-        repo-url>": {"state": "installed"|"not-installed"|..., ...}},
-        "unknown_nodes": [...]}``. ``not-installed`` keys are the
-        ``install_node`` list; ``unknown_nodes`` need a human.
+        Manager's manifest: ``{"custom_nodes": {"<pack-id-or-repo-url>":
+        {"state": "installed"|"not-installed"|...}}, "unknown_nodes": [...]}``.
+        ``not-installed`` keys are the ``install_node`` list (see
+        ``target_note``); ``unknown_nodes`` need a human.
 
     Gotchas:
         - A key with ``/``, ``:`` or ``@`` is a repo URL, NOT a registry id —
