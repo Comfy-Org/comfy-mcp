@@ -15473,7 +15473,12 @@ def _workflow_catalog_args() -> tuple[str, ...]:
     case keeps today's behaviour; ``validate_workflow`` has the same limit
     (``target._reject_remote_live_catalog``).
     """
-    forward = target._forward_target()
+    try:
+        forward = target._forward_target()
+    except ComfyCliError:
+        # An unsupported or malformed target is refused by the run tools; a
+        # local file edit keeps comfy-cli's default catalog, as before.
+        return ()
     if forward is None:
         return ()
     host, port, _source = forward
@@ -15849,6 +15854,7 @@ def _refuse_mispaired_targets(
     resolve_names: bool = False,
     timeout: float = 60.0,
     local_url: str | None = None,
+    catalog: tuple[str, ...] | None = None,
     remedy: str = (
         "Edit the workflow JSON directly, or use a template without "
         "dynamic-combo partner nodes. list_workflow_slots names every "
@@ -15901,12 +15907,15 @@ def _refuse_mispaired_targets(
         # ComfyUI; otherwise forward the target the write itself will read.
         # A failed lookup probes comfy-cli's default, as before, rather than
         # skipping the probe (the probe, not the forwarding, is the guard).
-        catalog: tuple[str, ...] = ()
-        if local_url is None:
-            try:
-                catalog = _workflow_catalog_args()
-            except Exception:  # noqa: BLE001 - best-effort, like the probe
-                catalog = ()
+        # `catalog` is the caller's once-resolved argv, so probe and write read
+        # the same ComfyUI even if Desktop's port lock changes in between.
+        if catalog is None:
+            catalog = ()
+            if local_url is None:
+                try:
+                    catalog = _workflow_catalog_args()
+                except Exception:  # noqa: BLE001 - best-effort, like the probe
+                    catalog = ()
         probe = _flag_mispaired_slots(
             _run_comfy(
                 "workflow",
@@ -16012,8 +16021,9 @@ def set_workflow_slot(
         )
         argv._reject_nul("override", o)
         rendered.append(o)
-    _refuse_mispaired_targets(workflow_path, rendered)
-    args = ["workflow", "set-slot", *_workflow_catalog_args(), workflow_path, *rendered]
+    catalog = _workflow_catalog_args()
+    _refuse_mispaired_targets(workflow_path, rendered, catalog=catalog)
+    args = ["workflow", "set-slot", *catalog, workflow_path, *rendered]
     if stdout:
         args.append("--stdout")
     return _run_comfy(*args, timeout=60.0)
@@ -16056,7 +16066,8 @@ def vary_workflow(
     # already injection-safe; they are guarded below as input hygiene, matching
     # `search_templates`' filters. See `argv._reject_option_like` for the two cases.
     argv._guard_workflow_path(workflow_path, frontend=True)
-    args = ["workflow", "vary", *_workflow_catalog_args(), workflow_path]
+    catalog = _workflow_catalog_args()
+    args = ["workflow", "vary", *catalog, workflow_path]
     rendered: list[str] = []
     for index, item in enumerate(slots):
         # Rendered first so every guard below reads what actually reaches argv,
@@ -16086,7 +16097,7 @@ def vary_workflow(
     # Same guard as `set_workflow_slot`, after every argv guard so a bad entry is
     # still named first: vary writes through comfy-cli's same slot pairing, so a
     # mis-paired address would corrupt every variant file and report success.
-    _refuse_mispaired_targets(workflow_path, rendered, verb="vary")
+    _refuse_mispaired_targets(workflow_path, rendered, verb="vary", catalog=catalog)
     return _run_comfy(*args, timeout=120.0)
 
 

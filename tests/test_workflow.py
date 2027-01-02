@@ -1740,3 +1740,33 @@ def test_slot_verbs_do_not_forward_a_non_loopback_remote(monkeypatch, patched_ru
     assert argvs
     for cmd in argvs:
         assert "--host" not in cmd and "--port" not in cmd, cmd
+
+
+def test_slot_verbs_keep_working_under_an_unsupported_target(monkeypatch, patched_run):
+    """A target the run tools refuse must not break a local slot edit."""
+    monkeypatch.setenv("COMFYUI_URL", "https://gpu.example")
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    server.set_workflow_slot("/tmp/flux.json", ["3.seed=42"])
+
+    argvs = _slot_verb_argvs(calls)
+    assert [c[1] for c in argvs] == ["slots", "set-slot"]
+    for cmd in argvs:
+        assert "--host" not in cmd, cmd
+
+
+def test_slot_guard_and_write_resolve_the_target_once(monkeypatch, patched_run):
+    """Probe and write read the same ComfyUI even if Desktop's port changes."""
+    ports = iter([8003, 8004, 8005, 8006])
+    monkeypatch.setattr(
+        server.target,
+        "_forward_target",
+        lambda: ("127.0.0.1", next(ports), "desktop"),
+    )
+    calls = patched_run(envelope(data={"slots": [], "suspect_slots": []}))
+
+    server.set_workflow_slot("/tmp/flux.json", ["3.seed=42"])
+    server.vary_workflow("/tmp/flux.json", ["3.seed=[1,2]"])
+
+    seen = [c[c.index("--port") + 1] for c in _slot_verb_argvs(calls)]
+    assert seen == ["8003", "8003", "8004", "8004"], seen
