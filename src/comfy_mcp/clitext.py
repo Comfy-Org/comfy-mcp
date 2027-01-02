@@ -291,6 +291,12 @@ _NODE_INSTALL_FAILURE_RE = re.compile(
 # the gate is the one mid-sentence word rich cannot break, as there.
 _UPDATE_ALL_ACTION = ("update", "all")
 _NODE_UPDATE_FAILURE_GATE = "updating"
+# cm-cli's `update_comfyui()` — which `update all` runs BEFORE the packs —
+# prints this and returns on a failed core `git pull`, and the process still
+# exits 0. Reported as a failure record with pack ``"comfyui"``.
+_CORE_UPDATE_FAILURE_RE = re.compile(
+    r"Updating ComfyUI has failed: ?(?P<reason>[^\n]{0,200})"
+)
 _NODE_UPDATE_FAILURE_RE = re.compile(
     r"An error occurred while updating '(?:(?P<pack>[^']{0,160})'\.?)?"
     r"(?P<reason>(?:(?!(?:ERROR: )?An error occurred while updating).){0,200})"
@@ -348,8 +354,21 @@ def _trim_install_reason(reason: str) -> str:
 
 
 def _extract_update_failures(text: str) -> list[dict[str, str]]:
-    """Packs ``comfy update all`` reported as FAILED. See :data:`_NODE_UPDATE_FAILURE_RE`."""
-    return _extract_install_failures(
+    """Packs ``comfy update all`` reported as FAILED. See :data:`_NODE_UPDATE_FAILURE_RE`.
+
+    Core first: ``update all`` also pulls ComfyUI core, and its failure line
+    (:data:`_CORE_UPDATE_FAILURE_RE`) comes back as pack ``"comfyui"``.
+    """
+    core = [
+        {
+            "pack": "comfyui",
+            "reason": failure_log._scrub_text(
+                _trim_install_reason(match.group("reason"))
+            ),
+        }
+        for match in _CORE_UPDATE_FAILURE_RE.finditer(_ANSI_RE.sub("", text))
+    ]
+    return core + _extract_install_failures(
         text, gate=_NODE_UPDATE_FAILURE_GATE, pattern=_NODE_UPDATE_FAILURE_RE
     )
 

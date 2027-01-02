@@ -6102,6 +6102,21 @@ def test_update_all_pack_failure_printed_on_exit_zero_is_not_ok(patched_plain_ru
     assert "FAILED to update" in result["note"]
 
 
+def test_update_all_core_pull_failure_printed_on_exit_zero_is_not_ok(patched_plain_run):
+    """`update all` pulls ComfyUI core first; cm-cli prints its failure, exits 0."""
+    stdout = (
+        "Updating ComfyUI has failed: local changes would be overwritten\n"
+        "1/1 [  SKIPPED  ]: good-pack => up to date\n"
+    )
+    patched_plain_run(0, stdout=stdout)
+
+    result = _update("all", confirm_update_all=True)
+
+    assert result["ok"] is False
+    assert result["failures"][0]["pack"] == "comfyui"
+    assert "local changes" in result["failures"][0]["reason"]
+
+
 def test_update_all_clean_run_stays_ok(patched_plain_run):
     """No failure sentence: the update is reported as before."""
     patched_plain_run(0, stdout="1/1 [  UPDATED  ]: good-pack => (a -> b)\n")
