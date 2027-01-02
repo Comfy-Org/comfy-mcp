@@ -6163,6 +6163,29 @@ def test_update_all_core_reason_is_scrubbed_before_it_is_capped():
         assert len(reason) <= clitext._CORE_REASON_MAX
 
 
+def test_a_credential_url_cut_by_the_capture_window_is_dropped():
+    """The `@` lies past the capture window: the partial URL is not relayed."""
+    window = clitext._REASON_WINDOW
+    secret = "https://<user>:<pass" + "w" * window + ">@example.invalid/repo.git"
+    core = "Updating ComfyUI has failed: see " + secret + "\n"
+    pack = "An error occurred while updating 'p'. see " + secret + "\n"
+
+    for text in (core, pack):
+        reason = clitext._extract_update_failures(text)[0]["reason"]
+        assert "<pass" not in reason
+        assert "www" not in reason
+
+
+def test_the_capture_window_constant_matches_the_patterns():
+    """`_REASON_WINDOW` is what the reason patterns actually capture."""
+    for pattern in (
+        clitext._CORE_UPDATE_FAILURE_RE,
+        clitext._NODE_UPDATE_FAILURE_RE,
+        clitext._NODE_INSTALL_FAILURE_RE,
+    ):
+        assert "{0,%d}" % clitext._REASON_WINDOW in pattern.pattern
+
+
 def test_update_all_clean_run_stays_ok(patched_plain_run):
     """No failure sentence: the update is reported as before."""
     patched_plain_run(0, stdout="1/1 [  UPDATED  ]: good-pack => (a -> b)\n")

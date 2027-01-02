@@ -305,6 +305,11 @@ _NODE_UPDATE_FAILURE_GATE = "updating"
 # is scrubbed WHOLE and only then cut to `_CORE_REASON_MAX`, so a credential URL
 # is never cut before the scrubber sees it.
 _CORE_REASON_MAX = 200  # displayed length of every relayed reason, core and pack
+# Capture window behind every reason (core and pack). A reason that FILLS it was
+# cut by the window, so its last token may be a URL cut before its `@`; that
+# token is dropped before scrubbing (see `_relayed_reason`) rather than trusted.
+_REASON_WINDOW = 2000
+_TRAILING_URL_FRAGMENT_RE = re.compile(r"\S*://\S*$")
 _CORE_UPDATE_FAILURE_RE = re.compile(
     r"Updating ComfyUI has failed: ?(?P<reason>(?:(?!"
     r"An error occurred while updating|ERROR: |Updating ComfyUI has failed"
@@ -366,6 +371,22 @@ def _trim_install_reason(reason: str) -> str:
     return (reason[: closed.start()] if closed else reason).strip()
 
 
+def _relayed_reason(window: str) -> str:
+    """A captured failure reason, safe to relay: scrubbed whole, then cut.
+
+    Order matters. Cutting before scrubbing can split ``user:password`` ahead of
+    the ``@`` the scrubber keys on and relay the password's head. The capture
+    window itself is such a cut, so a window that is FULL has its trailing
+    URL-looking token dropped first: it may be a credential URL whose ``@`` lies
+    past the window.
+    """
+    if len(window) >= _REASON_WINDOW:
+        window = _TRAILING_URL_FRAGMENT_RE.sub("", window)
+    return failure_log._scrub_text(_trim_install_reason(window))[
+        :_CORE_REASON_MAX
+    ].strip()
+
+
 def _extract_update_failures(text: str) -> list[dict[str, str]]:
     """Packs ``comfy update all`` reported as FAILED. See :data:`_NODE_UPDATE_FAILURE_RE`.
 
@@ -374,12 +395,7 @@ def _extract_update_failures(text: str) -> list[dict[str, str]]:
     """
     folded = _PANEL_NOISE_RE.sub(" ", _ANSI_RE.sub("", text))
     core = [
-        {
-            "pack": "comfyui",
-            "reason": failure_log._scrub_text(
-                _trim_install_reason(match.group("reason"))
-            )[:_CORE_REASON_MAX].strip(),
-        }
+        {"pack": "comfyui", "reason": _relayed_reason(match.group("reason"))}
         for match in _CORE_UPDATE_FAILURE_RE.finditer(folded)
     ]
     return core + _extract_install_failures(
@@ -444,9 +460,7 @@ def _extract_install_failures(
     return _dedupe_install_failures(
         {
             "pack": failure_log._scrub_text((match.group("pack") or "").strip()),
-            "reason": failure_log._scrub_text(
-                _trim_install_reason(match.group("reason"))
-            )[:_CORE_REASON_MAX].strip(),
+            "reason": _relayed_reason(match.group("reason")),
         }
         for match in pattern.finditer(folded)
     )
