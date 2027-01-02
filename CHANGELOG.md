@@ -11,6 +11,11 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- `install_node(names=["all"])` with a remote `COMFYUI_URL` / `COMFYUI_HOST`,
+  an SSH tunnel or `COMFY_LOCAL_URL` configured now returns the LOCAL-ONLY
+  refusal instead of advising `update_comfyui(target="all")`, which refuses
+  in that configuration too.
+
 - `server_info` with a remote `COMFYUI_URL` / `COMFYUI_HOST`, an SSH tunnel or
   `COMFY_LOCAL_URL` configured now marks `freshness` with a `target_note`: the
   `comfy outdated` report is this machine's install, possibly not the
