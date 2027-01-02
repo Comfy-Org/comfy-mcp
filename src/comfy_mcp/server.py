@@ -12178,6 +12178,20 @@ def _local_template_check(workflow_path: str) -> dict:
         # branch covers BOTH "the template does not fit this install" and "the
         # check could not run at all". The payload is what tells them apart.
         result = exc.data
+        if exc.code == target.REMOTE_LIVE_CATALOG_CODE:
+            # Refused before spawning: the configured ComfyUI is remote, so
+            # "start it with launch_comfyui" is wrong twice over (the server
+            # was never contacted, and launch_comfyui refuses with a remote).
+            return _unchecked(
+                "did not check this template against the configured remote "
+                "ComfyUI: its live node catalog cannot be read from this "
+                "machine. The template was still written. To check it, save "
+                "the remote's catalog (http://<that host>:<port>/object_info) "
+                "to a JSON file here and pass it as `object_info_path` to "
+                "`validate_workflow`, or point COMFYUI_URL at an SSH tunnel "
+                "(a loopback address).",
+                "remote_catalog_unreadable",
+            )
         if _validation_report(result) is None:
             return _unchecked(
                 "could not check this template against your ComfyUI install "

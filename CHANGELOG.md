@@ -11,6 +11,13 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- `fetch_template` and `get_template` with a remote ComfyUI configured
+  (`COMFYUI_URL` / `COMFYUI_HOST`) no longer say in `local_check` that the
+  node catalog was unreachable and to start ComfyUI with `launch_comfyui`. The
+  check was never attempted (the remote's live catalog cannot be read from this
+  machine) and `launch_comfyui` refuses with a remote. The summary now names the
+  route that works, a saved catalog passed as `object_info_path` to
+  `validate_workflow`, under the new reason `remote_catalog_unreadable`.
 - `get_logs` with a remote ComfyUI configured (`COMFYUI_URL` / `COMFYUI_HOST`)
   now carries a `comfy_target_note`: `comfy logs` reads this machine's log file,
   so an agent diagnosing a failed remote run no longer reads a local log, or a
