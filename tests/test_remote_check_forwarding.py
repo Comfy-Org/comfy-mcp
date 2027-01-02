@@ -14,6 +14,8 @@ front with the ``object_info_path`` route; a saved catalog is never forwarded.
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 from conftest import envelope
 
@@ -117,6 +119,74 @@ def test_template_local_check_unchecked_for_a_non_loopback_target(
 
     assert result["checked"] is False
     assert calls == []
+    # The refusal happened before any spawn, so the summary must not claim the
+    # server was unreachable or send the user to launch_comfyui (which refuses
+    # with a remote configured); it must name the route that works.
+    assert result["reason"] == "remote_catalog_unreadable"
+    assert "launch_comfyui" not in result["summary"]
+    assert "unreachable" not in result["summary"]
+    assert "object_info_path" in result["summary"]
+
+
+@pytest.mark.parametrize("written", [True, False])
+@pytest.mark.parametrize(
+    ("var", "value"),
+    [
+        ("COMFYUI_URL", "http://127.0.0.1:9001"),
+        ("COMFY_LOCAL_URL", "http://127.0.0.1:8188"),
+    ],
+)
+def test_template_local_check_unreachable_configured_target_no_launch_hint(
+    patched_run, monkeypatch, var, value, written
+):
+    """A tunnel or COMFY_LOCAL_URL that does not answer is not fixed by launch_comfyui.
+
+    launch_comfyui refuses while either variable is set, so the summary must
+    name the configured target instead of sending the user to a tool that refuses.
+    """
+    for name in ("COMFYUI_URL", "COMFYUI_HOST", "COMFYUI_PORT", "COMFY_LOCAL_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(var, value)
+    patched_run(
+        envelope(ok=False, error={"code": "comfyui_unreachable", "message": "down"})
+    )
+
+    result = server._local_template_check("wf.json", written=written)
+
+    assert result["checked"] is False
+    assert result["reason"] == "configured_target_unchecked"
+    assert "`launch_comfyui` cannot" in result["summary"]
+    assert "Start ComfyUI with `launch_comfyui`" not in result["summary"]
+    assert var in result["summary"]
+
+
+def test_template_local_check_malformed_target_stays_advisory(patched_run, monkeypatch):
+    """A malformed COMFYUI_URL never raises out of the advisory template check."""
+    monkeypatch.setenv("COMFYUI_URL", "http://127.0.0.1:notaport")
+    patched_run(
+        envelope(ok=False, error={"code": "comfyui_unreachable", "message": "down"})
+    )
+
+    result = server._local_template_check("wf.json")
+
+    assert result["checked"] is False
+
+
+def test_template_local_check_unreachable_local_still_says_launch(
+    patched_run, monkeypatch
+):
+    """With no remote configured, a failed check keeps the launch_comfyui hint."""
+    monkeypatch.delenv("COMFYUI_URL", raising=False)
+    monkeypatch.delenv("COMFYUI_HOST", raising=False)
+    monkeypatch.delenv("COMFYUI_PORT", raising=False)
+    patched_run(
+        envelope(ok=False, error={"code": "comfyui_unreachable", "message": "down"})
+    )
+
+    result = server._local_template_check("wf.json")
+
+    assert result["reason"] == "check_unavailable"
+    assert "launch_comfyui" in result["summary"]
 
 
 @pytest.mark.parametrize(
@@ -147,3 +217,26 @@ def test_checks_unchanged_without_a_target(patched_run):
 
     assert calls[0]["cmd"][4:] == ["validate", "--workflow", "wf.json"]
     assert calls[1]["cmd"][4:] == ["nodes", "search", "KSampler"]
+
+
+def test_template_local_check_timeout_does_not_say_launch(patched_run):
+    """A validate that ran out of time must not tell the user to start ComfyUI."""
+    patched_run(raises=subprocess.TimeoutExpired(cmd="comfy", timeout=60))
+
+    result = server._local_template_check("wf.json")
+
+    assert result["checked"] is False
+    assert result["reason"] == "check_timed_out"
+    assert "launch_comfyui" not in result["summary"]
+    assert "still written" in result["summary"]
+    assert "validate_workflow" in result["summary"]
+
+
+def test_get_template_timeout_routes_retry_through_fetch_template(patched_run):
+    """get_template's scratch copy is deleted, so the retry cannot name its path."""
+    patched_run(raises=subprocess.TimeoutExpired(cmd="comfy", timeout=60))
+
+    result = server._local_template_check("wf.json", written=False)
+
+    assert "still written" not in result["summary"]
+    assert "fetch_template" in result["summary"]

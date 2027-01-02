@@ -21,6 +21,35 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   older one gets an upgrade message and nothing is searched. `openWorldHint` on
   `search_models` is now `true`.
 
+### Fixed
+
+- `fetch_template` and `get_template` no longer tell the user to start ComfyUI
+  with `launch_comfyui` when the configured ComfyUI cannot be checked through an
+  SSH tunnel (a loopback `COMFYUI_URL` / `COMFYUI_HOST`) or `COMFY_LOCAL_URL`:
+  `launch_comfyui` refuses while those are set. `local_check` now names the
+  variable and says to start that ComfyUI or its tunnel, under the new reason
+  `configured_target_unchecked`.
+- `fetch_template` and `get_template` no longer tell the user to start ComfyUI
+  with `launch_comfyui` when the template check timed out: ComfyUI may be
+  running but busy. `local_check` now says the check did not finish and to
+  re-check with `validate_workflow`, under the new reason `check_timed_out`.
+- `fetch_template` and `get_template` with a remote ComfyUI configured
+  (`COMFYUI_URL` / `COMFYUI_HOST`) no longer say in `local_check` that the
+  node catalog was unreachable and to start ComfyUI with `launch_comfyui`. The
+  check was never attempted (the remote's live catalog cannot be read from this
+  machine) and `launch_comfyui` refuses with a remote. The summary now names the
+  route that works, a saved catalog passed as `object_info_path` to
+  `validate_workflow`, under the new reason `remote_catalog_unreadable`.
+- `get_logs` with a remote ComfyUI configured (`COMFYUI_URL` / `COMFYUI_HOST`)
+  now carries a `comfy_target_note`: `comfy logs` reads this machine's log file,
+  so an agent diagnosing a failed remote run no longer reads a local log, or a
+  local "no log file", as the remote's. Unchanged with no remote configured.
+- `emit_partner_workflow` with `COMFY_PROJECT` set and a relative `out_path`
+  now stamps the spend warning (`_meta.comfy_mcp`, and `provenance` in the
+  reply) into the workflow comfy-cli wrote under the project. It read the path
+  against the server's own directory instead, so the warning was silently
+  missing, or landed on an unrelated file of the same name there.
+
 ## 0.15.0
 
 Node checks and several machine-changing tools now respect the ComfyUI your

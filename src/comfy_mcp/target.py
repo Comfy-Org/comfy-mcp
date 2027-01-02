@@ -717,6 +717,12 @@ def _with_target(args: tuple[str, ...]) -> tuple[str, ...]:
     return (*args, "--host", host, "--port", str(port))
 
 
+# Local error code on the refusal below, so a caller can tell "the check was
+# never attempted because the target is remote" from "ComfyUI is not running"
+# without string-matching the message.
+REMOTE_LIVE_CATALOG_CODE = "remote_live_catalog"
+
+
 def _reject_remote_live_catalog(verb: str, host: str, port: int, source: str) -> None:
     """Refuse a live catalog check against a non-loopback ComfyUI target.
 
@@ -734,7 +740,8 @@ def _reject_remote_live_catalog(verb: str, host: str, port: int, source: str) ->
         "would answer for a server the run never reaches. Save the remote's "
         "catalog once — fetch http://<that host>:<port>/object_info into a JSON "
         f"file on this machine — and pass it as `object_info_path` to {tool}. "
-        "A loopback address (an SSH tunnel to the remote) also works live."
+        "A loopback address (an SSH tunnel to the remote) also works live.",
+        code=REMOTE_LIVE_CATALOG_CODE,
     )
 
 
@@ -1044,6 +1051,21 @@ _TEMPLATE_TARGET_NOTE = (
     "server does not verify which, so do not tell the user to download, or that "
     "nothing is missing, until you have settled that, and ask the user when the "
     "host is one you cannot place."
+)
+
+
+# `get_logs`: `comfy logs` takes no --host (only --port), so it reads the log file
+# comfy-cli wrote on THIS machine when it background-launched ComfyUI. With a
+# remote configured, an agent diagnosing a failed remote run would otherwise read
+# a local log (or a local "no log file") as the remote's.
+_LOG_TARGET_NOTE = (
+    "these lines come from the log file comfy-cli wrote on THIS machine for a "
+    "ComfyUI it launched here — `comfy logs` takes no --host — and NOT "
+    "necessarily from the host/port above, which is where run_workflow and the "
+    "job tools submit. A remote ComfyUI's log can only be read on that host; do "
+    "not conclude the remote is healthy, down, or error-free from these lines "
+    "(or from a missing log file) until you have settled that both are the same "
+    "ComfyUI, and ask the user when the host is one you cannot place."
 )
 
 

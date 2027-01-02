@@ -6335,7 +6335,23 @@ async def emit_partner_workflow(
     # produced it. Its whole purpose is to be handed to `run_workflow`, where the
     # billing actually happens, quite possibly by someone who never saw this
     # reply; on disk the only hint was a class name.
-    stamped = await asyncio.to_thread(_stamp_partner_provenance, out_path, model)
+    #
+    # Stamp the file comfy-cli actually WROTE, not `out_path` read against this
+    # server's cwd: the child runs with `cwd=_project_root()`, so a relative
+    # path lands under COMFY_PROJECT. Reading it here without the same anchor
+    # missed the file (no warning anywhere) or, worse, stamped an unrelated file
+    # of the same name in this server's cwd. Prefer comfy-cli's own reported
+    # `out`; an absolute one passes through `os.path.join` unchanged. Joined,
+    # never normalized, for the reason `fetch_template` gives.
+    written = out_path
+    if (
+        isinstance(result, dict)
+        and isinstance(result.get("out"), str)
+        and result["out"]
+    ):
+        written = result["out"]
+    stamp_path = os.path.join(_project_root() or os.getcwd(), written)
+    stamped = await asyncio.to_thread(_stamp_partner_provenance, stamp_path, model)
     if isinstance(result, dict) and stamped:
         result["provenance"] = stamped
     return result
@@ -11224,7 +11240,10 @@ def get_logs(tail: int = 200, port: int | None = None) -> Any:
         data = _run_comfy(*args, timeout=60.0)
     except ComfyCliError as exc:
         if exc.code == _NO_LOG_FILE_CODE:
-            return {"error": _NO_LOG_FILE_CODE, "message": str(exc)}
+            return target._annotate_comfy_target(
+                {"error": _NO_LOG_FILE_CODE, "message": str(exc)},
+                target._LOG_TARGET_NOTE,
+            )
         if guarded_port is not None and clitext._is_missing_option_error(exc, "--port"):
             # Deliberately NOT a retry without the flag: the whole point of the
             # hint is that the default resolution can serve another instance's
@@ -11257,7 +11276,7 @@ def get_logs(tail: int = 200, port: int | None = None) -> Any:
             _cap_text(failure_log._scrub_text(line), content_limit)
             for line in data["lines"]
         ]
-    return data
+    return target._annotate_comfy_target(data, target._LOG_TARGET_NOTE)
 
 
 @mcp.tool(
@@ -12132,7 +12151,7 @@ def _unchecked(summary: str, reason: str) -> dict:
     return {"checked": False, "reason": reason, "summary": summary}
 
 
-def _local_template_check(workflow_path: str) -> dict:
+def _local_template_check(workflow_path: str, *, written: bool = True) -> dict:
     """Cross-check a fetched template against the LOCAL install's ``object_info``.
 
     The gallery is served fresh from ``Comfy-Org/workflow_templates`` while the
@@ -12150,7 +12169,21 @@ def _local_template_check(workflow_path: str) -> dict:
     (never a hardcoded list of "unsupported" things here), and anything that
     stops the comparison from happening — no ComfyUI running, so no
     ``object_info`` — comes back ``checked: False`` rather than a denial.
+
+    ``written=False`` is ``get_template``'s scratch copy, which is deleted
+    afterwards: the "could not check" summaries then say nothing was kept and
+    route the retry through ``fetch_template`` rather than a path that is gone.
     """
+    kept = (
+        "The template was still written."
+        if written
+        else "Nothing was kept (get_template only reads)."
+    )
+    recheck = (
+        "`validate_workflow(workflow_path=...)`"
+        if written
+        else "`fetch_template`, then `validate_workflow(workflow_path=...)`"
+    )
     try:
         result = _run_comfy("validate", "--workflow", workflow_path, timeout=60.0)
     except ComfyCliError as exc:
@@ -12159,13 +12192,58 @@ def _local_template_check(workflow_path: str) -> dict:
         # branch covers BOTH "the template does not fit this install" and "the
         # check could not run at all". The payload is what tells them apart.
         result = exc.data
+        if exc.code == target.REMOTE_LIVE_CATALOG_CODE:
+            # Refused before spawning: the configured ComfyUI is remote, so
+            # "start it with launch_comfyui" is wrong twice over (the server
+            # was never contacted, and launch_comfyui refuses with a remote).
+            return _unchecked(
+                "did not check this template against the configured remote "
+                "ComfyUI: its live node catalog cannot be read from this "
+                f"machine. {kept} To check it, save "
+                "the remote's catalog (http://<that host>:<port>/object_info) "
+                "to a JSON file here and pass it as `object_info_path` to "
+                "`validate_workflow`, or point COMFYUI_URL at an SSH tunnel "
+                "(a loopback address).",
+                "remote_catalog_unreadable",
+            )
+        if exc.timed_out:
+            # The check ran out of time, so ComfyUI may well be running (busy
+            # or hung); "start it with launch_comfyui" would be the wrong fix.
+            return _unchecked(
+                "could not check this template against your ComfyUI install: "
+                "`comfy validate` did not finish in time (ComfyUI may be busy "
+                f"or not responding). {kept} Re-check with {recheck} once it "
+                "responds.",
+                "check_timed_out",
+            )
         if _validation_report(result) is None:
+            try:
+                refusal = target._local_launch_refusal_for_remote_target()
+            except ComfyCliError:
+                # A malformed target already failed the check above; keep the
+                # advisory result rather than raising out of fetch/get_template.
+                refusal = None
+            if refusal is not None:
+                # A loopback COMFYUI_URL (an SSH tunnel) or COMFY_LOCAL_URL passes
+                # the remote refusal above, so the check ran and failed.
+                # launch_comfyui refuses while that variable is set, so sending
+                # the user there is a dead end.
+                source = refusal["remote_target"]["source"]
+                return _unchecked(
+                    "could not check this template against the ComfyUI this "
+                    f"server is configured to use ({source}). {kept} If it is "
+                    "not answering, start that ComfyUI or the SSH tunnel to it "
+                    "(`launch_comfyui` cannot: it only starts a local ComfyUI, "
+                    f"and refuses while {source} is set), then re-check with "
+                    f"{recheck}. "
+                    f"Details: {str(exc)[: errors._MAX_ERROR_FIELD_CHARS]}",
+                    "configured_target_unchecked",
+                )
             return _unchecked(
                 "could not check this template against your ComfyUI install "
                 "(the live node catalog was unreachable — the server may not be "
-                "running). The template was still written. Start ComfyUI with "
-                "`launch_comfyui`, then re-check with "
-                "`validate_workflow(workflow_path=...)`. "
+                f"running). {kept} Start ComfyUI with `launch_comfyui`, then "
+                f"re-check with {recheck}. "
                 f"Details: {str(exc)[: errors._MAX_ERROR_FIELD_CHARS]}",
                 "check_unavailable",
             )
@@ -12175,7 +12253,7 @@ def _local_template_check(workflow_path: str) -> dict:
         return _unchecked(
             "could not check this template against your ComfyUI install: "
             "`comfy validate` returned an unexpected payload, so its output "
-            "shape may have drifted. The template was still written.",
+            f"shape may have drifted. {kept}",
             "unexpected_payload",
         )
 
@@ -12257,7 +12335,7 @@ def _check_template_by_name(name: str) -> dict:
                 f"Details: {str(exc)[: errors._MAX_ERROR_FIELD_CHARS]}",
                 "template_fetch_failed",
             )
-        return _local_template_check(path)
+        return _local_template_check(path, written=False)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
