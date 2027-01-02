@@ -13,9 +13,10 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 - `server_info` with a remote `COMFYUI_URL` / `COMFYUI_HOST`, an SSH tunnel or
   `COMFY_LOCAL_URL` configured now marks `freshness` with a `target_note`: the
-  `comfy outdated` report is this machine's install, not the ComfyUI the node
-  and model checks read, so its "update first" advice does not apply and
-  `update_comfyui` refuses there. The docstring says the same.
+  `comfy outdated` report is this machine's install, possibly not the
+  configured ComfyUI, so its "update first" advice applies only once both are
+  known to be the same install, and `update_comfyui` refuses there. The
+  docstring says the same.
 
 - `fetch_template` and `get_template` with an SSH tunnel (a loopback
   `COMFYUI_URL` / `COMFYUI_HOST`) or `COMFY_LOCAL_URL` configured no longer tell

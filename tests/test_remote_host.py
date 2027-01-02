@@ -1291,6 +1291,9 @@ def test_server_info_reports_malformed_target_as_data(monkeypatch, patched_run):
         # An SSH tunnel: loopback address, server on another host. No carve-out.
         ("COMFYUI_URL", "http://127.0.0.1:8188", "COMFYUI_URL"),
         ("COMFY_LOCAL_URL", "http://gpu.example:8188", "COMFY_LOCAL_URL"),
+        # The README's documented case: a ComfyUI on THIS machine, other port.
+        # It can be the very install `comfy outdated` read, so no "not".
+        ("COMFY_LOCAL_URL", "http://127.0.0.1:8189", "COMFY_LOCAL_URL"),
     ],
 )
 def test_server_info_freshness_says_it_is_this_machine_when_targeted(
@@ -1307,6 +1310,10 @@ def test_server_info_freshness_says_it_is_this_machine_when_targeted(
 
     note = result["freshness"]["target_note"]
     assert "THIS machine" in note and source in note
+    # Reports a POSSIBLE divergence; never asserts one it cannot know.
+    assert "possibly not" in note and "same install" in note
+    assert ", not the ComfyUI" not in note
+    assert "node and model checks" not in note  # check_template reads local
     assert "update_comfyui refuses" in note
     assert result["freshness"]["core"] == {"outdated": True}  # payload preserved
 

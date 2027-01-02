@@ -3829,10 +3829,12 @@ def server_info() -> dict[str, Any]:
                     "state file the submit wrote.)"
                 ),
             }
-    # `comfy outdated` reads THIS machine's install. With the node and model
-    # checks pointed elsewhere, an "outdated" row here says nothing about the
-    # ComfyUI they read, and the update tools refuse that configuration, so
-    # the docstring's "update FIRST" advice must not be applied to it.
+    # `comfy outdated` reads THIS machine's install. With a target configured,
+    # that may or may not be the ComfyUI the target names (a loopback
+    # COMFY_LOCAL_URL can be this same install, a loopback COMFYUI_URL can be a
+    # tunnel), and this server cannot tell. So the note reports the possible
+    # divergence without adjudicating it, as `_annotate_comfy_target` does, and
+    # the update tools refuse that configuration either way.
     try:
         unplaced = target._unplaceable_target()
     except ComfyCliError:
@@ -3842,10 +3844,10 @@ def server_info() -> dict[str, Any]:
         report["freshness"] = {
             **freshness,
             "target_note": (
-                f"this is THIS machine's comfy-cli install, not the ComfyUI "
-                f"{source} points at ({endpoint}), which the node and model "
-                "checks read. Its staleness says nothing about which nodes "
-                "that server has, and update_comfyui refuses this "
+                f"this is THIS machine's comfy-cli install, possibly not the "
+                f"ComfyUI {source} points at ({endpoint}). Read its staleness "
+                "as that server's only once you have settled both are the same "
+                "install (ask the user if unsure). update_comfyui refuses this "
                 "configuration: update that ComfyUI on its own host."
             ),
         }
