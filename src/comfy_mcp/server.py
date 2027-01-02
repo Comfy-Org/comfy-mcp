@@ -15697,9 +15697,10 @@ def _refuse_mispaired_targets(workflow_path: str, rendered: list[str]) -> None:
         )
         if isinstance(probe, dict):
             suspect = {str(a) for a in probe.get("suspect_slots") or []}
-            targeted = sorted(
-                a for a in suspect if any(r.startswith(f"{a}=") for r in rendered)
-            )
+            # comfy-cli splits on the first `=` and strips the address, so
+            # `" 23.seed =42"` still writes 23.seed; match the same way.
+            addresses = {r.partition("=")[0].strip() for r in rendered}
+            targeted = sorted(suspect & addresses)
     if targeted:
         raise ComfyCliError(
             f"refusing to set {', '.join(targeted)}: comfy-cli reports these "

@@ -1452,24 +1452,48 @@ def test_vary_workflow_refuses_a_mispaired_target(patched_run):
         server.vary_workflow("/tmp/h3.json", ["23.seed=[1,2]"])
 
     assert "refusing to set 23.seed" in str(exc.value)
-    assert not any(c["cmd"][4:][:2] == ["workflow", "vary"] for c in calls)
+    assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
+
+
+@pytest.mark.parametrize("entry", [" 23.seed=[1,2]", "23.seed =[1,2]"])
+def test_vary_workflow_refuses_a_padded_mispaired_address(patched_run, entry):
+    """comfy-cli strips the address before pairing, so padding must not slip past."""
+    calls = patched_run(envelope(data=_MISPAIRED))
+
+    with pytest.raises(server.ComfyCliError, match="refusing to set 23.seed"):
+        server.vary_workflow("/tmp/h3.json", [entry])
+
+    assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
+
+
+def test_set_workflow_slot_refuses_a_padded_mispaired_address(patched_run):
+    patched_run(envelope(data=_MISPAIRED))
+
+    with pytest.raises(server.ComfyCliError, match="refusing to set 23.seed"):
+        server.set_workflow_slot("/tmp/h3.json", ["23.seed =42"])
 
 
 def test_vary_workflow_refuses_a_structured_mispaired_target(patched_run):
     """The structured form renders to the same `ADDR=[...]` and is held to it."""
-    patched_run(envelope(data=_MISPAIRED))
+    calls = patched_run(envelope(data=_MISPAIRED))
 
     with pytest.raises(server.ComfyCliError, match="refusing to set 23.seed"):
         server.vary_workflow("/tmp/h3.json", [{"address": "23.seed", "values": [1, 2]}])
+
+    assert [c["cmd"][4:] for c in calls] == [["workflow", "slots", "/tmp/h3.json"]]
 
 
 def test_vary_workflow_allows_an_unaffected_slot(patched_run):
     """Only the mis-paired addresses are blocked."""
     calls = patched_run(envelope(data=_MISPAIRED))
 
-    server.vary_workflow("/tmp/h3.json", ['8.filename_prefix=["a", "b"]'])
+    slot = '8.filename_prefix=["a", "b"]'
+    server.vary_workflow("/tmp/h3.json", [slot])
 
-    assert calls[-1]["cmd"][4:][:2] == ["workflow", "vary"]
+    assert [c["cmd"][4:] for c in calls] == [
+        ["workflow", "slots", "/tmp/h3.json"],
+        ["workflow", "vary", "/tmp/h3.json", "--slot", slot],
+    ]
 
 
 # ---------------------------------------------------------------------------
