@@ -11,6 +11,9 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ### Fixed
 
+- The server instructions' advice for a template that cannot run (update
+  ComfyUI, `install_node` a missing pack) now says both refuse under a remote
+  target or `COMFY_LOCAL_URL`, so the fix goes on that ComfyUI's host.
 - `workflow_deps` with a remote `COMFYUI_URL` / `COMFYUI_HOST`, an SSH tunnel
   or `COMFY_LOCAL_URL` configured now adds a `target_note`: its install states
   are this machine's, and `install_node` refuses there, so missing packs go on
