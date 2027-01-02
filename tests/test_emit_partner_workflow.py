@@ -594,3 +594,68 @@ def test_stamping_never_destroys_the_emitted_workflow(tmp_path, monkeypatch):
     assert out.read_text() == original
     # And no temp file is left behind.
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+# --- the stamp lands on the file comfy-cli wrote ------------------------------
+
+
+def _write_emitted_under(root: Path, rel: str):
+    """An ``on_spawn`` that writes the graph where a child with ``cwd=root`` would."""
+
+    def on_spawn(cmd):
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(_EMITTED))
+
+    return on_spawn
+
+
+def test_relative_out_path_is_stamped_under_comfy_project(
+    patched_run, tmp_path, monkeypatch
+):
+    """comfy-cli runs in COMFY_PROJECT, so the stamp must read the file THERE.
+
+    Read against this server's own cwd, the stamp missed the file and the
+    graph reached `run_workflow` with no on-disk spend warning and no
+    `provenance` in the reply.
+    """
+    proj = tmp_path / "proj"
+    elsewhere = tmp_path / "elsewhere"
+    proj.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.setenv("COMFY_PROJECT", str(proj))
+    monkeypatch.chdir(elsewhere)
+    calls = patched_run(
+        envelope(data={"out": "wf/flux.json", "model": "flux-2", "nodes": 2}),
+        on_spawn=_write_emitted_under(proj, "wf/flux.json"),
+    )
+
+    result = _emit("flux-2", "wf/flux.json")
+
+    assert calls[-1]["cwd"] == str(proj)
+    assert result["provenance"]["spends_credits"] is True
+    written = json.loads((proj / "wf" / "flux.json").read_text())
+    assert written["1"]["_meta"]["comfy_mcp"]["spends_credits"] is True
+
+
+def test_same_named_file_in_server_cwd_is_left_alone(
+    patched_run, tmp_path, monkeypatch
+):
+    """An unrelated file sharing the relative name must not be rewritten."""
+    proj = tmp_path / "proj"
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "wf").mkdir(parents=True)
+    proj.mkdir()
+    bystander = elsewhere / "wf" / "flux.json"
+    original = json.dumps(_EMITTED)
+    bystander.write_text(original)
+    monkeypatch.setenv("COMFY_PROJECT", str(proj))
+    monkeypatch.chdir(elsewhere)
+    patched_run(
+        envelope(data={"out": "wf/flux.json", "model": "flux-2", "nodes": 2}),
+        on_spawn=_write_emitted_under(proj, "wf/flux.json"),
+    )
+
+    _emit("flux-2", "wf/flux.json")
+
+    assert bystander.read_text() == original
