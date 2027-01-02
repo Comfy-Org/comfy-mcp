@@ -455,11 +455,18 @@ def test_the_lock_is_held_until_the_subprocess_finishes(patched_plain_run):
             finish.set()
 
 
-def test_update_all_consent_names_the_core_update():
+def test_update_all_consent_names_the_core_update(patched_plain_run):
     """`cm-cli update all` git-pulls ComfyUI core too, so the approval says so.
 
     The prompt used to promise core "is not part of this"; the user approved a
-    narrower change than the one that ran.
+    narrower change than the one that ran. Checked on the prompt the user sees.
     """
-    assert "ComfyUI core" in server._UPDATE_ALL_STAKES
-    assert "not part of this" not in server._UPDATE_ALL_STAKES
+    patched_plain_run(0, stderr="done")
+    ctx = _FakeCtx(action="decline")
+
+    with pytest.raises(server.ComfyCliError):
+        _update("all", ctx=ctx)
+
+    (prompt,) = ctx.elicitations
+    assert "ComfyUI core" in prompt
+    assert "not part of this" not in prompt
