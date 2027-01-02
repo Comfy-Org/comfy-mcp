@@ -6335,7 +6335,23 @@ async def emit_partner_workflow(
     # produced it. Its whole purpose is to be handed to `run_workflow`, where the
     # billing actually happens, quite possibly by someone who never saw this
     # reply; on disk the only hint was a class name.
-    stamped = await asyncio.to_thread(_stamp_partner_provenance, out_path, model)
+    #
+    # Stamp the file comfy-cli actually WROTE, not `out_path` read against this
+    # server's cwd: the child runs with `cwd=_project_root()`, so a relative
+    # path lands under COMFY_PROJECT. Reading it here without the same anchor
+    # missed the file (no warning anywhere) or, worse, stamped an unrelated file
+    # of the same name in this server's cwd. Prefer comfy-cli's own reported
+    # `out`; an absolute one passes through `os.path.join` unchanged. Joined,
+    # never normalized, for the reason `fetch_template` gives.
+    written = out_path
+    if (
+        isinstance(result, dict)
+        and isinstance(result.get("out"), str)
+        and result["out"]
+    ):
+        written = result["out"]
+    stamp_path = os.path.join(_project_root() or os.getcwd(), written)
+    stamped = await asyncio.to_thread(_stamp_partner_provenance, stamp_path, model)
     if isinstance(result, dict) and stamped:
         result["provenance"] = stamped
     return result

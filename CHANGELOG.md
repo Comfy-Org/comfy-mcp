@@ -15,6 +15,11 @@ project is pre-1.0, minor is the strongest signal available, so read it as
   now carries a `comfy_target_note`: `comfy logs` reads this machine's log file,
   so an agent diagnosing a failed remote run no longer reads a local log, or a
   local "no log file", as the remote's. Unchanged with no remote configured.
+- `emit_partner_workflow` with `COMFY_PROJECT` set and a relative `out_path`
+  now stamps the spend warning (`_meta.comfy_mcp`, and `provenance` in the
+  reply) into the workflow comfy-cli wrote under the project. It read the path
+  against the server's own directory instead, so the warning was silently
+  missing, or landed on an unrelated file of the same name there.
 
 ## 0.15.0
 
