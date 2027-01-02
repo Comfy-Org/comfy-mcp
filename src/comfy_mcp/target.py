@@ -1047,6 +1047,21 @@ _TEMPLATE_TARGET_NOTE = (
 )
 
 
+# `get_logs`: `comfy logs` takes no --host (only --port), so it reads the log file
+# comfy-cli wrote on THIS machine when it background-launched ComfyUI. With a
+# remote configured, an agent diagnosing a failed remote run would otherwise read
+# a local log (or a local "no log file") as the remote's.
+_LOG_TARGET_NOTE = (
+    "these lines come from the log file comfy-cli wrote on THIS machine for a "
+    "ComfyUI it launched here — `comfy logs` takes no --host — and NOT "
+    "necessarily from the host/port above, which is where run_workflow and the "
+    "job tools submit. A remote ComfyUI's log can only be read on that host; do "
+    "not conclude the remote is healthy, down, or error-free from these lines "
+    "(or from a missing log file) until you have settled that both are the same "
+    "ComfyUI, and ask the user when the host is one you cannot place."
+)
+
+
 def _annotate_comfy_target(payload: Any, note: str = _RESOURCE_TARGET_NOTE) -> Any:
     """Return *payload* tagged with the configured remote, for a LOCAL-only tool.
 

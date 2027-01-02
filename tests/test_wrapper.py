@@ -1545,6 +1545,50 @@ def test_get_logs_no_log_file_returned_not_raised(patched_run):
     assert "no log file" in result["message"]
 
 
+def test_get_logs_notes_a_configured_remote(patched_run, monkeypatch):
+    """`comfy logs` takes no --host: with a remote configured the lines are still
+    THIS machine's log, so the payload says so instead of reading as the remote's."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    calls = patched_run(envelope(data={"lines": ["boot ok"], "path": "/l.log"}))
+
+    result = server.get_logs()
+
+    note = result["comfy_target_note"]
+    assert (note["host"], note["port"], note["source"]) == (
+        "gpu.example",
+        9001,
+        "COMFYUI_URL",
+    )
+    assert "comfy logs" in note["note"]
+    assert result["lines"] == ["boot ok"]
+    # The log verb is never forwarded to the remote.
+    assert "--host" not in calls[0]["cmd"]
+
+
+def test_get_logs_no_log_file_notes_a_configured_remote(patched_run, monkeypatch):
+    """A local "no log file" must not read as the remote having none."""
+    monkeypatch.setenv("COMFYUI_URL", "http://gpu.example:9001")
+    patched_run(
+        {
+            "type": "envelope",
+            "ok": False,
+            "error": {"code": "no_log_file", "message": "no log file for local yet"},
+        }
+    )
+
+    result = server.get_logs()
+
+    assert result["error"] == "no_log_file"
+    assert result["comfy_target_note"]["host"] == "gpu.example"
+
+
+def test_get_logs_without_remote_has_no_note(patched_run):
+    """Nothing configured: the payload is exactly comfy-cli's, no note key."""
+    patched_run(envelope(data={"lines": ["boot ok"]}))
+
+    assert "comfy_target_note" not in server.get_logs()
+
+
 def test_get_logs_other_error_still_raises(patched_run):
     """Any other error code keeps raising — only `no_log_file` is swallowed."""
     patched_run(

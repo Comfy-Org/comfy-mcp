@@ -11224,7 +11224,10 @@ def get_logs(tail: int = 200, port: int | None = None) -> Any:
         data = _run_comfy(*args, timeout=60.0)
     except ComfyCliError as exc:
         if exc.code == _NO_LOG_FILE_CODE:
-            return {"error": _NO_LOG_FILE_CODE, "message": str(exc)}
+            return target._annotate_comfy_target(
+                {"error": _NO_LOG_FILE_CODE, "message": str(exc)},
+                target._LOG_TARGET_NOTE,
+            )
         if guarded_port is not None and clitext._is_missing_option_error(exc, "--port"):
             # Deliberately NOT a retry without the flag: the whole point of the
             # hint is that the default resolution can serve another instance's
@@ -11257,7 +11260,7 @@ def get_logs(tail: int = 200, port: int | None = None) -> Any:
             _cap_text(failure_log._scrub_text(line), content_limit)
             for line in data["lines"]
         ]
-    return data
+    return target._annotate_comfy_target(data, target._LOG_TARGET_NOTE)
 
 
 @mcp.tool(

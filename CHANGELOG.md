@@ -9,6 +9,13 @@ project is pre-1.0, minor is the strongest signal available, so read it as
 
 ## Unreleased
 
+### Fixed
+
+- `get_logs` with a remote ComfyUI configured (`COMFYUI_URL` / `COMFYUI_HOST`)
+  now carries a `comfy_target_note`: `comfy logs` reads this machine's log file,
+  so an agent diagnosing a failed remote run no longer reads a local log, or a
+  local "no log file", as the remote's. Unchanged with no remote configured.
+
 ## 0.15.0
 
 Node checks and several machine-changing tools now respect the ComfyUI your
